@@ -1,10 +1,12 @@
 """Szene aus schwierigen Formen, für Pyrit und Blender dieselbe Datei.
 
-python shapes.py Ausgabe.bin      Suzanne holt sich das Skript aus einem Blender ohne Fenster
+python shapes.py Ausgabe.bin [round]   Suzanne holt sich das Skript aus einem Blender ohne Fenster
+round: Gitterwerk, Korallen, Seeigel und Knäuel aus runden Strecken statt Dreiecken (nicht für cycles.py)
 Danach: pyrit-demo --shapes Ausgabe.bin --out bild.ppm und cycles.py mit der Datei als Szene.
 
 Aufbau (alles 4 Byte breit): Zahl der Stoffe, Netze, Instanzen, Zellen;
 Stoffe: r g b, Art (0 matt, 2 Metall); Netze: Formzelle?, Dreiecke, Ecken 3x3, Normalen 3x3, Stoff;
+Runde Netze: 2 (3 = Formzelle), Punkte, Strecken, Punkte x y z Radius, erster Punkt je Strecke, Stoff;
 Instanzen: Netz, Matrix 3x4; Zellen: x y z, Netz."""
 import subprocess, sys, tempfile
 import numpy as np
@@ -79,8 +81,12 @@ def grid(p, n):
     return clean(q(p), q(n))
 
 
+strands = []  # was tube zuletzt gezeichnet hat, als runde Strecken
+
+
 def tube(path, radius, sides=8):
     """Schlauch um einen Linienzug (n, 3), Radius fest oder je Punkt"""
+    strands.append(np.c_[path, np.broadcast_to(np.asarray(radius), len(path))])
     d = unit(np.gradient(path, axis=0))
     up = np.where(abs(d[:, 1:2]) < 0.9, [[0, 1, 0]], [[1, 0, 0]])
     a = unit(np.cross(d, up)); b = np.cross(d, a)
@@ -116,6 +122,7 @@ def truss():
     k = [np.array(x, float) for x in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0), (1, 0, 1), (0, 1, 1), (1, 1, 1))]
     m = [np.array(x, float) for x in ((.5, .5, 0), (.5, .5, 1), (.5, 0, .5), (.5, 1, .5), (0, .5, .5), (1, .5, .5))]
     rods = [(a, b) for a in k for b in m if abs(np.linalg.norm(a - b) - .5 ** .5) < 1e-6] + [(a, b) for i, a in enumerate(m) for b in m[i + 1:] if abs(np.linalg.norm(a - b) - .5 ** .5) < 1e-6]
+    strands.extend([np.c_[[a, b], [.035, .035]] for a, b in rods] + [np.c_[[a, a + [0, 1e-3, 0]], [.075, .075]] for a in k + m])
     def f(p):
         d = np.full(p.shape[:-1], 9.0, np.float32)
         for a, b in rods:
@@ -141,6 +148,7 @@ def coral():
     t, n = join(parts)
     lo, hi = t.min((0, 1)), t.max((0, 1))
     s = 1 / max((hi - lo).max(), 1)
+    for q in strands: q[:] = np.c_[(q[:, :3] - [(lo[0] + hi[0]) / 2, 0, (lo[2] + hi[2]) / 2]) * s + [.5, 0, .5], q[:, 3] * s]
     return (((t - [(lo[0] + hi[0]) / 2, 0, (lo[2] + hi[2]) / 2]) * s + [.5, 0, .5]).clip(0, 1).astype(np.float32), n)
 
 
@@ -151,6 +159,7 @@ def urchin():
     parts = [tube(np.array([.5, .5, .5]) + e * np.linspace(.2, .49, 5)[:, None], np.linspace(.011, .0005, 5), 7) for e in d]
     u, v = np.meshgrid(np.linspace(0, np.pi, 33), np.linspace(0, 2 * np.pi, 65), indexing="ij")
     n = np.stack([np.sin(u) * np.cos(v), np.cos(u), np.sin(u) * np.sin(v)], -1)
+    strands.append(np.array([[.5, .4995, .5, .22], [.5, .5005, .5, .22]]))
     return join(parts + [grid(.5 + .22 * n, n)])
 
 
@@ -212,8 +221,16 @@ def turn(a):
 
 stuff = [(.52, .47, .40, 0), (.78, .74, .68, 0), (.62, .16, .09, 0), (.08, .30, .42, 0), (.75, .33, .30, 0), (.16, .12, .22, 0), (.45, .50, .20, 0), (.95, .66, .27, 2), (.72, .70, .66, 0), (.80, .42, .10, 0)]
 gyroid = lambda p: abs(np.sin(2 * np.pi * p[..., 0]) * np.cos(2 * np.pi * p[..., 1]) + np.sin(2 * np.pi * p[..., 1]) * np.cos(2 * np.pi * p[..., 2]) + np.sin(2 * np.pi * p[..., 2]) * np.cos(2 * np.pi * p[..., 0])) - .32
-shapes = [("Gyroid", 1, surface(gyroid, 56), 1), ("Menger-Schwamm", 1, menger(3), 2), ("Gitterwerk", 1, truss(), 3), ("Koralle", 1, coral(), 4), ("Seeigel", 1, urchin(), 5),
-          ("Mandelbulb", 0, bulb(300), 6), ("Suzanne", 0, suzanne(), 8), ("Knoten", 0, knot(), 7), ("Knäuel", 0, tangle(700), 9)]
+
+
+def rounded(t):  # Dreiecke und dazu die Strecken, aus denen sie entstanden sind
+    q = strands[:]; strands.clear()
+    first = np.cumsum([0] + [len(x) for x in q])
+    return t, np.concatenate(q), np.concatenate([np.arange(a, a + len(x) - 1) for a, x in zip(first, q)])
+
+
+shapes = [("Gyroid", 1, surface(gyroid, 56), 1), ("Menger-Schwamm", 1, menger(3), 2), ("Gitterwerk", 1, rounded(truss()), 3), ("Koralle", 1, rounded(coral()), 4), ("Seeigel", 1, rounded(urchin()), 5),
+          ("Mandelbulb", 0, bulb(300), 6), ("Suzanne", 0, suzanne(), 8), ("Knoten", 0, knot(), 7), ("Knäuel", 0, (strands.clear(), rounded(tangle(700)))[1], 9)]
 S = {s[0]: k for k, s in enumerate(shapes)}
 X, Z = 256, 256
 cells = []
@@ -236,10 +253,18 @@ with open(sys.argv[1], "wb") as f:
     w = lambda x, t: np.asarray(x, t).tofile(f)
     w([len(stuff), len(shapes), len(placed), len(cells)], "<u4")
     for *c, kind in stuff: w(c, "<f4"); w([kind], "<u4")
-    for name, cell, (t, n), m in shapes:
+    for name, cell, geometry, m in shapes:
+        if len(geometry) == 3:
+            (t, n), points, first = geometry
+            if sys.argv[2:] == ["round"]:
+                print(f"{name}: {len(first)} Strecken statt {len(t)} Dreiecken")
+                w([2 + cell, len(points), len(first)], "<u4"); w(points, "<f4"); w(first, "<u4"); w([m + 1], "<u4")
+                continue
+        else: t, n = geometry
         print(f"{name}: {len(t)} Dreiecke")
         assert np.isfinite(t).all() and np.isfinite(n).all() and (not cell or t.min() >= 0 and t.max() <= 1)
         w([cell, len(t)], "<u4"); w(t, "<f4"); w(n, "<f4"); w([m + 1], "<u4")
     for k, m in placed: w([k], "<u4"); w(m, "<f4")
     w(cells, "<i4")
-print(len(cells), "Formzellen,", len(placed), "Instanzen, zusammen", sum(len(shapes[c[3]][2][0]) for c in cells) + sum(len(shapes[k][2][0]) for k, _ in placed), "sichtbare Dreiecke")
+count = lambda s: len((s[2][0] if len(s[2]) == 3 else s[2])[0])
+print(len(cells), "Formzellen,", len(placed), "Instanzen, zusammen", sum(count(shapes[c[3]]) for c in cells) + sum(count(shapes[k]) for k, _ in placed), "sichtbare Dreiecke")

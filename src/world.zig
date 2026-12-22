@@ -100,7 +100,7 @@ const Ranges = struct {
 };
 
 /// Netz auf der GPU: Struktur und Bereich in der Attributtabelle
-const Geometry = struct { accel: gpu.Accel = .{}, attributes: Ranges.Range = .{}, smooth: Ranges.Range = .{} };
+const Geometry = struct { accel: gpu.Accel = .{}, attributes: Ranges.Range = .{}, smooth: Ranges.Range = .{}, hit: u32 = 0 };
 /// Deckendes und Durchsichtiges (Wasser) getrennt: Schattenstrahlen sehen nur [0]
 const Pair = [2]Geometry;
 const mask_of = [2]u32{ 1, 2 };
@@ -110,6 +110,8 @@ const node_section = 1 << 23;
 const Cell = struct {
     /// Ganz gefüllte Zellen verdecken die Flächen ihrer Nachbarn
     kind: enum { mixed, solid, clear },
+    /// Seiten, die ganz deckend sind (wie mesher.Cover)
+    sides: u8 = 0,
     shape: u32 = 0, // Nummer + 1 in `shapes`: Netz von dort statt aus den Voxeln
     uses: u32 = 0, // Vorkommen in der Welt
     refs: u32 = 0, // Abschnitte, die `shared` instanziieren (je Instanz eins)
@@ -268,33 +270,71 @@ pub const World = struct {
     /// `getVoxel` und `raycast`) mit eigener Kennung: ähnliche Formen bleiben verschieden,
     /// gleiche gibt es nur einmal.
     pub fn createShape(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u8) Error!u32 {
-        const gpa = w.gpa;
         const mask = try w.readMesh(positions, indices, normals, materials);
         var v: dagm.Voxels = @splat(0);
-        var hash = std.hash.Wyhash.init(0);
         for (w.mesh.triangles.items, w.mesh.attributes.items) |t, a| {
-            for (t) |q| for (q) |x| if (!(x >= -1e-4 and x <= 1.0001)) return invalid("Form ragt aus ihrer Zelle (0..1)", .{});
+            for (t) |q| for (q) |x| if (!(x >= -1e-4 and x <= 1.0001)) return invalid(sticks_out, .{});
             rasterize(&v, t, @truncate(a.material));
         }
-        inline for (.{ "triangles", "attributes", "smooth" }) |f| hash.update(std.mem.sliceAsBytes(@field(w.mesh, f).items));
+        return w.addShape(&v, mask);
+    }
+    const sticks_out = "Form ragt aus ihrer Zelle (0..1)";
+
+    /// Dasselbe aus Kugeln oder runden Strecken. Ihre Enden dürfen etwas herausragen, damit
+    /// sich Stäbe über Zellen fortsetzen und Stämme im Boden stecken.
+    pub fn createRoundShape(w: *World, points: []const [4]f32, segments: ?[]const u32, materials: []const u8) Error!u32 {
+        try w.readRound(points, segments, materials);
+        var v: dagm.Voxels = @splat(0);
+        for (materials, 0..) |m, i| {
+            const a: @Vector(4, f32) = points[if (segments) |s| s[i] else i];
+            const b: @Vector(4, f32) = if (segments) |s| points[s[i] + 1] else a;
+            var lo: [3]usize = undefined;
+            var hi: [3]usize = undefined;
+            inline for (0..3) |k| {
+                const from = @min(a[k] - a[3], b[k] - b[3]);
+                const to = @max(a[k] + a[3], b[k] + b[3]);
+                if (!(from >= -0.25 and to <= 1.25)) return invalid("Runde Form ragt mehr als 1/4 aus ihrer Zelle", .{});
+                lo[k] = @intFromFloat(std.math.clamp(from * 16 - 0.5, 0, 15));
+                hi[k] = @intFromFloat(std.math.clamp(to * 16 + 0.5, 0, 15));
+            }
+            const d = b - a;
+            const dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            for (lo[2]..hi[2] + 1) |z| for (lo[1]..hi[1] + 1) |y| for (lo[0]..hi[0] + 1) |x| {
+                const q = (@Vector(4, f32){ @floatFromInt(x), @floatFromInt(y), @floatFromInt(z), 0 } + @as(@Vector(4, f32), @splat(0.5))) / @as(@Vector(4, f32), @splat(16));
+                const e = q - a;
+                const t = if (dd == 0) 0 else std.math.clamp((e[0] * d[0] + e[1] * d[1] + e[2] * d[2]) / dd, 0, 1);
+                const r = q - a - d * @as(@Vector(4, f32), @splat(t));
+                const reach = @max(a[3] + d[3] * t, 0.5 / 16.0); // Dünnes soll nicht verschwinden
+                if (r[0] * r[0] + r[1] * r[1] + r[2] * r[2] <= reach * reach) v[dagm.voxelIndex(x, y, z)] = m;
+            };
+        }
+        return w.addShape(&v, mask_of[0]);
+    }
+
+    /// Nimmt das Netz in `w.mesh` als Form auf; `v`: ihr Voxelbild
+    fn addShape(w: *World, v: *const dagm.Voxels, mask: u32) Error!u32 {
+        const gpa = w.gpa;
+        var hash = std.hash.Wyhash.init(0);
+        inline for (.{ "triangles", "attributes", "smooth", "points", "segments" }) |f| hash.update(std.mem.sliceAsBytes(@field(w.mesh, f).items));
         const h = hash.final();
         for (w.shapes.items) |s| {
             if (s.hash != h) continue;
-            const same = inline for (.{ "triangles", "smooth" }) |f| {
+            const same = inline for (.{ "triangles", "smooth", "points", "segments" }) |f| {
                 if (!std.mem.eql(u8, std.mem.sliceAsBytes(@field(w.mesh, f).items), std.mem.sliceAsBytes(@field(s.mesh, f).items))) break false;
-            } else for (w.mesh.attributes.items, s.mesh.attributes.items) |a, b| {
+            } else if (w.mesh.len() != s.mesh.len()) false else for (w.mesh.attributes.items, s.mesh.attributes.items) |a, b| {
                 if (a.material != b.material & 255) break false; // dort steht schon die Normalennummer
             } else true;
             if (same) return s.handle;
         }
         try w.shapes.ensureUnusedCapacity(gpa, 1);
         const tag: u32 = @intCast(w.shapes.items.len + 1);
-        const id = try w.dag.makeTagged(&v, tag);
+        const id = try w.dag.makeTagged(v, tag);
         const c = try w.cell(id);
         c.kind = .mixed; // verdeckt nie die Flächen der Nachbarn
+        c.sides = 0;
         var mesh = mesher.Mesh{};
         errdefer mesh.deinit(gpa);
-        inline for (.{ "triangles", "attributes", "smooth" }) |f| try @field(mesh, f).appendSlice(gpa, @field(w.mesh, f).items);
+        inline for (.{ "triangles", "attributes", "smooth", "points", "segments" }) |f| try @field(mesh, f).appendSlice(gpa, @field(w.mesh, f).items);
         const r = try w.uploadSmooth(&mesh);
         errdefer w.smooth.give(gpa, r) catch {};
         const n = try w.handle(id, c);
@@ -322,11 +362,11 @@ pub const World = struct {
 
     fn cell(w: *World, id: u32) Error!*Cell {
         const e = try w.cells.getOrPut(w.gpa, id);
-        if (!e.found_existing) e.value_ptr.* = .{ .kind = w.classify(id) };
+        if (!e.found_existing) e.value_ptr.* = w.classify(id);
         return e.value_ptr;
     }
 
-    fn classify(w: *const World, id: u32) @FieldType(Cell, "kind") {
+    fn classify(w: *const World, id: u32) Cell {
         var v: dagm.Voxels = undefined;
         w.dag.readCell(id, &v);
         var solid = true;
@@ -335,7 +375,14 @@ pub const World = struct {
             solid = solid and m != 0 and !w.clear[m];
             clear = clear and w.clear[m];
         }
-        return if (solid) .solid else if (clear) .clear else .mixed;
+        if (solid) return .{ .kind = .solid, .sides = mesher.covered };
+        if (clear) return .{ .kind = .clear };
+        var sides: u8 = mesher.covered;
+        for (0..16) |a| for (0..16) |b| for ([6][3]usize{ .{ 0, a, b }, .{ 15, a, b }, .{ a, 0, b }, .{ a, 15, b }, .{ a, b, 0 }, .{ a, b, 15 } }, 0..) |q, k| {
+            const m = v[dagm.voxelIndex(q[0], q[1], q[2])];
+            if (m == 0 or w.clear[m]) sides &= ~(@as(u8, 1) << @intCast(k));
+        };
+        return .{ .kind = .mixed, .sides = sides };
     }
 
     /// Ob ein Material durchsichtig ist, bestimmt die Netze; es muss vor den Voxeln feststehen.
@@ -577,8 +624,12 @@ pub const World = struct {
 
     fn upload(w: *World, m: *const mesher.Mesh) Error!Geometry {
         if (m.len() == 0) return .{};
+        const round = m.points.items.len != 0;
         if (w.attributes.end + m.len() >= id_rotated) return invalid("mehr als 2^27 Dreiecke", .{});
-        var x = Geometry{ .accel = try w.g.buildTriangles(m.triangles.items) };
+        var x = Geometry{
+            .accel = if (round) try w.g.buildRound(m.points.items, m.segments.items) else try w.g.buildTriangles(m.triangles.items),
+            .hit = if (!round) 0 else if (m.segments.items.len == 0) gpu.hit_sphere else gpu.hit_segment,
+        };
         errdefer w.g.freeAccel(&x.accel);
         x.attributes = w.attributes.take(@intCast(m.len()));
         errdefer w.attributes.give(w.gpa, x.attributes) catch {};
@@ -638,8 +689,37 @@ pub const World = struct {
         return mask;
     }
 
+    /// Prüft Kugeln oder runde Strecken und legt sie in `w.mesh` ab.
+    fn readRound(w: *World, points: []const [4]f32, segments: ?[]const u32, materials: []const u8) Error!void {
+        const mesh = &w.mesh;
+        mesh.clear();
+        if (materials.len == 0) return invalid("Netz ohne Fläche", .{});
+        for (points, 0..) |p, i| {
+            if (!(p[3] > 0) or !std.math.isFinite(@abs(p[0]) + @abs(p[1]) + @abs(p[2]) + p[3])) return invalid("Punkt {d} ist ungültig oder hat keinen Radius", .{i});
+        }
+        if (segments) |s| for (s) |i| {
+            if (i >= points.len or i + 1 >= points.len) return invalid("Strecke ab Punkt {d} liegt nicht im Netz", .{i});
+            if (std.mem.eql(f32, points[i][0..3], points[i + 1][0..3])) return invalid("Strecke ab Punkt {d} hat keine Länge", .{i});
+        };
+        for (materials) |m| {
+            if (m == 0) return invalid("Material 0 ist Luft", .{});
+            if (w.clear[m]) return invalid("Wasser geht nur mit Dreiecken", .{}); // Strahlen treffen Kugeln nie von innen
+            try mesh.attributes.append(w.gpa, .{ .normal = if (segments == null) mesher.normal_sphere else mesher.normal_segment, .material = m });
+        }
+        try mesh.points.appendSlice(w.gpa, points);
+        if (segments) |s| try mesh.segments.appendSlice(w.gpa, s);
+    }
+
     pub fn createMesh(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u8) Error!u32 {
-        const mask = try w.readMesh(positions, indices, normals, materials);
+        return w.addMesh(try w.readMesh(positions, indices, normals, materials));
+    }
+
+    pub fn createRoundMesh(w: *World, points: []const [4]f32, segments: ?[]const u32, materials: []const u8) Error!u32 {
+        try w.readRound(points, segments, materials);
+        return w.addMesh(mask_of[0]);
+    }
+
+    fn addMesh(w: *World, mask: u32) Error!u32 {
         const i = for (w.meshes.items, 0..) |m, i| {
             if (m == null) break i;
         } else blk: {
@@ -675,7 +755,7 @@ pub const World = struct {
         const r = try w.takeSlots(1, .{ 0, 0, 0 });
         errdefer w.giveSlots(r) catch {};
         try w.placed.put(w.gpa, r.start, mesh);
-        w.instances.items[r.start] = .{ .transform = transform.*, .instanceId = m.geometry.attributes.start | flag, .visibilityMask = m.mask, .traversableHandle = m.geometry.accel.handle };
+        w.instances.items[r.start] = .{ .transform = transform.*, .instanceId = m.geometry.attributes.start | flag, .sbtOffset = m.geometry.hit, .visibilityMask = m.mask, .traversableHandle = m.geometry.accel.handle };
         m.instances += 1;
         w.live += 1;
         return r.start;
@@ -995,25 +1075,33 @@ pub const World = struct {
         var solid: mesher.Grid = undefined;
         var clear: mesher.Grid = undefined;
         var filled: mesher.Grid = undefined;
+        var cover: mesher.Cover = undefined; // was undurchsichtige Flächen verdeckt
         var last: u32 = 0;
         var kind: ?@FieldType(Cell, "kind") = null;
         var mixed = false;
         var water = false;
-        for (&solid, &clear, &filled, ids) |*a, *c, *f, id| {
+        var sides: u8 = 0;
+        for (&solid, &clear, &filled, &cover, ids) |*a, *c, *f, *q, id| {
             if (id != last) {
                 last = id;
-                kind = if (id == 0) null else w.cells.get(id).?.kind;
+                const cell_: ?Cell = if (id == 0) null else w.cells.get(id).?;
+                kind = if (cell_) |x| x.kind else null;
+                sides = if (cell_) |x| x.sides else 0;
             }
             a.* = kind == .solid;
             c.* = kind == .clear;
             f.* = a.* or c.*;
+            q.* = sides;
             mixed = mixed or kind == .mixed;
             water = water or c.*;
         }
         const start = b.flat.len();
-        try mesher.surface(&b.flat, gpa, &solid, &solid, 1, .{ 0, 0, 0 });
+        try mesher.surface(&b.flat, gpa, &solid, &cover, 1, .{ 0, 0, 0 });
         const middle = b.flat.len();
-        if (water) try mesher.surface(&b.flat, gpa, &clear, &filled, 1, .{ 0, 0, 0 });
+        if (water) {
+            for (&cover, clear) |*q, c| q.* |= if (c) mesher.covered else 0;
+            try mesher.surface(&b.flat, gpa, &clear, &cover, 1, .{ 0, 0, 0 });
+        }
         try b.counts.append(gpa, @intCast(middle - start));
         try b.counts.append(gpa, @intCast(b.flat.len() - middle));
         for (b.flat.attributes.items[start..]) |*x| x.material = (node_section | (index + 1)) << 8;
@@ -1022,7 +1110,11 @@ pub const World = struct {
             const at = mesher.gridIndex(x + 1, y + 1, z + 1);
             const id = ids[at];
             if (id == 0 or filled[at]) continue;
-            if (solid[at - 1] and solid[at + 1] and solid[at - 18] and solid[at + 18] and solid[at - 324] and solid[at + 324]) continue;
+            // rundum verdeckt: kein Strahl kommt hierher
+            const open = for (mesher.stride, 0..) |d, a| {
+                if (cover[at - d] >> @intCast(2 * a + 1) & 1 == 0 or cover[at + d] >> @intCast(2 * a) & 1 == 0) break true;
+            } else false;
+            if (!open) continue;
             try w.shared_list.append(gpa, .{ .id = id, .at = @intCast(x + 16 * (y + 16 * z)) });
         };
         if (w.shared_list.items.len == 0) return;
@@ -1073,6 +1165,13 @@ pub const World = struct {
             _ = try b.counts.addManyAsSlice(gpa, cells.len * 2);
             break :blk b.counts.items;
         };
+        errdefer for (cells) |id| for (&w.cells.getPtr(id).?.shared) |*x| w.drop(x) catch {};
+        for (cells) |id| {
+            const c = w.cells.getPtr(id).?;
+            if (c.shape == 0) continue;
+            const m = &w.shapes.items[c.shape - 1].mesh;
+            if (m.points.items.len != 0) c.shared[0] = try w.upload(m);
+        }
         // je 24 Zellen ein Kern, sonst kostet das Starten mehr als es bringt
         var workers: [12]Worker = undefined;
         var threads: [workers.len]?std.Thread = @splat(null);
@@ -1176,6 +1275,7 @@ pub const World = struct {
         return .{
             .transform = .{ 1, 0, 0, base[0] + o[0], 0, 1, 0, base[1] + o[1], 0, 0, 1, base[2] + o[2] },
             .instanceId = x.attributes.start,
+            .sbtOffset = x.hit,
             .visibilityMask = mask,
             .traversableHandle = x.accel.handle,
         };
@@ -1187,6 +1287,7 @@ pub const World = struct {
         if (shape != 0) {
             const s = &w.shapes.items[shape - 1];
             const start = m_out.len();
+            if (s.mesh.points.items.len != 0) return start; // baut buildBatch einzeln
             try m_out.triangles.appendSlice(w.gpa, s.mesh.triangles.items);
             try m_out.attributes.appendSlice(w.gpa, s.mesh.attributes.items);
             return if (s.clear) start else m_out.len();
@@ -1195,17 +1296,19 @@ pub const World = struct {
         w.dag.readCell(id, &v);
         var solid: mesher.Grid = @splat(false);
         var clear: mesher.Grid = @splat(false);
-        var filled: mesher.Grid = @splat(false);
+        var cover: mesher.Cover = @splat(0);
+        var filled: mesher.Cover = @splat(0);
         var water = false;
         for (0..16) |z| for (0..16) |y| for (0..16) |x| {
             const m = v[dagm.voxelIndex(x, y, z)];
             const at = mesher.gridIndex(x + 1, y + 1, z + 1);
             solid[at] = m != 0 and !w.clear[m];
             clear[at] = w.clear[m];
-            filled[at] = m != 0;
+            cover[at] = if (solid[at]) mesher.covered else 0;
+            filled[at] = if (m != 0) mesher.covered else 0;
             water = water or clear[at];
         };
-        try mesher.surface(m_out, w.gpa, &solid, &solid, 1.0 / 16.0, .{ 0, 0, 0 });
+        try mesher.surface(m_out, w.gpa, &solid, &cover, 1.0 / 16.0, .{ 0, 0, 0 });
         const middle = m_out.len();
         if (water) try mesher.surface(m_out, w.gpa, &clear, &filled, 1.0 / 16.0, .{ 0, 0, 0 });
         return middle;

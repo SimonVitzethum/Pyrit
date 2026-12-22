@@ -16,3 +16,5 @@ python3 shapes.py data/shapes.bin
 zig-out/bin/pyrit-demo --shapes data/shapes.bin --view 256,3.4,266.5,-1.5708,-0.12 --frames 160 --out shapes.ppm
 blender -b --factory-startup -P cycles.py -- data/shapes.bin <camera> shapes.npy 1024
 ```
+
+`python3 shapes.py data/round.bin round` writes thin parts as round segments instead of triangles (Pyrit only).

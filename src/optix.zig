@@ -72,6 +72,50 @@ comptime {
     std.debug.assert(@sizeOf(Instance) == 80);
 }
 
+/// Kugeln, oder runde Strecken (linear swept spheres). Ab Blackwell schneidet sie der
+/// RT-Kern selbst, davor ein Programm des Treibers.
+pub const BuildInputSphereArray = extern struct {
+    vertexBuffers: ?[*]const cuda.CUdeviceptr = null,
+    vertexStrideInBytes: c_uint = 16,
+    numVertices: c_uint = 0,
+    radiusBuffers: ?[*]const cuda.CUdeviceptr = null,
+    radiusStrideInBytes: c_uint = 16,
+    singleRadius: c_int = 0,
+    flags: ?[*]const c_uint = null,
+    numSbtRecords: c_uint = 1,
+    sbtIndexOffsetBuffer: cuda.CUdeviceptr = 0,
+    sbtIndexOffsetSizeInBytes: c_uint = 0,
+    sbtIndexOffsetStrideInBytes: c_uint = 0,
+    primitiveIndexOffset: c_uint = 0,
+};
+pub const BuildInputCurveArray = extern struct {
+    curveType: c_uint = primitive_type_round_linear,
+    numPrimitives: c_uint = 0,
+    vertexBuffers: ?[*]const cuda.CUdeviceptr = null,
+    numVertices: c_uint = 0,
+    vertexStrideInBytes: c_uint = 16,
+    widthBuffers: ?[*]const cuda.CUdeviceptr = null,
+    widthStrideInBytes: c_uint = 16,
+    normalBuffers: ?[*]const cuda.CUdeviceptr = null,
+    normalStrideInBytes: c_uint = 0,
+    indexBuffer: cuda.CUdeviceptr = 0,
+    indexStrideInBytes: c_uint = 4,
+    flag: c_uint = 0,
+    primitiveIndexOffset: c_uint = 0,
+    endcapFlags: c_uint = 0,
+};
+pub const build_input_type_curves: c_uint = 0x2145;
+pub const build_input_type_spheres: c_uint = 0x2146;
+pub const primitive_type_round_linear: c_uint = 0x2503;
+pub const primitive_type_sphere: c_uint = 0x2506;
+
+pub const BuiltinISOptions = extern struct {
+    builtinISModuleType: c_uint,
+    usesMotionBlur: c_int = 0,
+    buildFlags: c_uint = 0,
+    curveEndcapFlags: c_uint = 0,
+};
+
 pub const build_input_type_instances: c_uint = 0x2143;
 
 pub const BuildInput = extern struct {
@@ -80,12 +124,28 @@ pub const BuildInput = extern struct {
         pad: [1024]u8,
         triangleArray: BuildInputTriangleArray,
         instanceArray: BuildInputInstanceArray,
+        sphereArray: BuildInputSphereArray,
+        curveArray: BuildInputCurveArray,
     },
 
     pub fn triangles(a: BuildInputTriangleArray) BuildInput {
         var b = std.mem.zeroes(BuildInput);
         b.type = build_input_type_triangles;
         b.data.triangleArray = a;
+        return b;
+    }
+
+    pub fn spheres(a: BuildInputSphereArray) BuildInput {
+        var b = std.mem.zeroes(BuildInput);
+        b.type = build_input_type_spheres;
+        b.data.sphereArray = a;
+        return b;
+    }
+
+    pub fn curves(a: BuildInputCurveArray) BuildInput {
+        var b = std.mem.zeroes(BuildInput);
+        b.type = build_input_type_curves;
+        b.data.curveArray = a;
         return b;
     }
 
@@ -156,6 +216,8 @@ pub const ModuleCompileOptions = extern struct {
 };
 
 pub const traversable_graph_flag_allow_single_level_instancing: c_uint = 1 << 1;
+pub const primitive_type_flags_round_linear: c_uint = 1 << 3;
+pub const primitive_type_flags_sphere: c_uint = 1 << 6;
 pub const primitive_type_flags_triangle: c_uint = 1 << 31;
 pub const exception_flag_none: c_uint = 0;
 
@@ -275,7 +337,7 @@ pub const FunctionTable = extern struct {
     optixStub: Unused,
     optixDeviceContextCancelCreations: Unused,
     optixModuleDestroy: *const fn (Module) callconv(.c) Result,
-    optixBuiltinISModuleGet: Unused,
+    optixBuiltinISModuleGet: *const fn (Ctx, *const ModuleCompileOptions, *const PipelineCompileOptions, *const BuiltinISOptions, *Module) callconv(.c) Result,
     optixTaskExecute: Unused,
     optixTaskGetSerializationKey: Unused,
     optixTaskSerializeOutput: Unused,

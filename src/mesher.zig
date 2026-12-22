@@ -16,22 +16,22 @@ pub const Mesh = struct {
     triangles: std.ArrayList(Triangle) = .empty,
     attributes: std.ArrayList(Attribute) = .empty,
     smooth: std.ArrayList([3]u32) = .empty, // Eckennormalen, leer oder je Dreieck eine
+    /// Statt Dreiecken: Kugeln (Mitte, Radius) oder, mit `segments`, runde Strecken von
+    /// Punkt i zu Punkt i + 1. Attribute dann je Kugel oder Strecke.
+    points: std.ArrayList([4]f32) = .empty,
+    segments: std.ArrayList(u32) = .empty,
 
     pub fn deinit(m: *Mesh, gpa: Allocator) void {
-        m.triangles.deinit(gpa);
-        m.attributes.deinit(gpa);
-        m.smooth.deinit(gpa);
+        inline for (.{ "triangles", "attributes", "smooth", "points", "segments" }) |f| @field(m, f).deinit(gpa);
         m.* = .{};
     }
 
     pub fn clear(m: *Mesh) void {
-        m.triangles.clearRetainingCapacity();
-        m.attributes.clearRetainingCapacity();
-        m.smooth.clearRetainingCapacity();
+        inline for (.{ "triangles", "attributes", "smooth", "points", "segments" }) |f| @field(m, f).clearRetainingCapacity();
     }
 
     pub fn len(m: *const Mesh) usize {
-        return m.triangles.items.len;
+        return m.attributes.items.len;
     }
 
     /// Entartete Dreiecke entfallen.
@@ -50,6 +50,10 @@ pub const Mesh = struct {
     }
 };
 
+/// Statt einer Normalen: sie ergibt sich am Treffer aus der Form. packNormal liefert nie -32768.
+pub const normal_sphere: u32 = 0x8000_8000;
+pub const normal_segment: u32 = 0x8000_8001;
+
 pub fn packNormal(n: [3]f32) u32 {
     const s = 1 / (@abs(n[0]) + @abs(n[1]) + @abs(n[2]));
     var u = n[0] * s;
@@ -67,25 +71,29 @@ pub fn packNormal(n: [3]f32) u32 {
 const edge = 16;
 /// Raster mit einem Rand von einem Element auf jeder Seite
 pub const Grid = [(edge + 2) * (edge + 2) * (edge + 2)]bool;
-const stride = [3]usize{ 1, edge + 2, (edge + 2) * (edge + 2) };
+/// Je Element, welche seiner Seiten ganz deckend sind: Bit 2 * Achse + (1 = obere Seite)
+pub const Cover = [(edge + 2) * (edge + 2) * (edge + 2)]u8;
+pub const covered = 0x3f;
+pub const stride = [3]usize{ 1, edge + 2, (edge + 2) * (edge + 2) };
 
 pub inline fn gridIndex(x: usize, y: usize, z: usize) usize { // 0 = Rand
     return x + (edge + 2) * (y + (edge + 2) * z);
 }
 
-/// Flächen aller `solid`-Elemente, deren Nachbar nicht in `hides` steht.
-pub fn surface(m: *Mesh, gpa: Allocator, solid: *const Grid, hides: *const Grid, scale: f32, origin: [3]f32) !void {
+/// Flächen aller `solid`-Elemente, die der Nachbar nicht verdeckt.
+pub fn surface(m: *Mesh, gpa: Allocator, solid: *const Grid, hides: *const Cover, scale: f32, origin: [3]f32) !void {
     for (0..3) |a| {
         const b = (a + 1) % 3;
         const c = (a + 2) % 3;
         for (0..2) |dir| for (0..edge) |i| {
+            const facing = @as(u8, 2) >> @intCast(dir) << @intCast(2 * a); // Seite des Nachbarn, die her zeigt
             var rows: [edge]u32 = @splat(0); // je Zeile eine Bitmaske sichtbarer Flächen
             var any: u32 = 0;
             for (&rows, 0..) |*row, k| {
                 for (0..edge) |j| {
                     const at = (i + 1) * stride[a] + (j + 1) * stride[b] + (k + 1) * stride[c];
                     const next = if (dir == 1) at + stride[a] else at - stride[a];
-                    if (solid[at] and !hides[next]) row.* |= @as(u32, 1) << @intCast(j);
+                    if (solid[at] and hides[next] & facing == 0) row.* |= @as(u32, 1) << @intCast(j);
                 }
                 any |= row.*;
             }
@@ -124,7 +132,9 @@ test "Oberfläche: Flächeninhalt stimmt mit gezählten Außenflächen überein"
         };
         var m = Mesh{};
         defer m.deinit(gpa);
-        try surface(&m, gpa, &g, &g, 1, .{ 0, 0, 0 });
+        var hides: Cover = undefined;
+        for (&hides, g) |*h, s| h.* = if (s) covered else 0;
+        try surface(&m, gpa, &g, &hides, 1, .{ 0, 0, 0 });
         var area: f64 = 0;
         for (m.triangles.items) |t| {
             var d: [2][3]f32 = undefined;

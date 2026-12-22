@@ -177,7 +177,38 @@
     call (ii), _optix_hitobject_get_instance_id, (); \
     and.b32 sg_, ii, 0x8000000;  and.b32 ii, ii, 0x7ffffff; \
     add.u32 pr, pr, ii;  CP(a_, P_ATTR)  mad.wide.u32 a_, pr, 8, a_;  ld.global.v2.u32 {on, trimat}, [a_]; \
-    UNOCT16(nx, ny, nz, on) \
+    { .reg .f32 px, py, pz, pr_, qx_, qy_, qz_, qr_; \
+      .reg .f32 a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, i0, i1, i2, det, vx_, vy_, vz_, l2, al, k_, h_l;  .reg .u32 in_; \
+    setp.eq.u32 q_, on, 0x80008000;  @q_ bra BALL;  setp.eq.u32 q_, on, 0x80008001;  @q_ bra TUBE; \
+    UNOCT16(nx, ny, nz, on)  bra NORMAL1; \
+    /* sphere or swept sphere: normal from the nearest point of the axis, in object space */ \
+  BALL: \
+      call (px, py, pz, pr_), _optix_hitobject_get_sphere_data, (); \
+      mov.f32 qx_, px;  mov.f32 qy_, py;  mov.f32 qz_, pz;  mov.f32 qr_, pr_;  bra ROUND; \
+  TUBE: \
+      call (px, py, pz, pr_, qx_, qy_, qz_, qr_), _optix_hitobject_get_linear_curve_vertex_data, (); \
+  ROUND: \
+      call (in_), _optix_hitobject_get_instance_idx, ();  CP(a_, P_INST)  mad.wide.u32 a_, in_, 80, a_; \
+      ld.global.v4.f32 {a0, a1, a2, a3}, [a_];  ld.global.v4.f32 {b0, b1, b2, b3}, [a_+16];  ld.global.v4.f32 {c0, c1, c2, c3}, [a_+32]; \
+      sub.f32 a3, ox, a3;  fma.rn.f32 a3, dx, th, a3;  sub.f32 b3, oy, b3;  fma.rn.f32 b3, dy, th, b3;  sub.f32 c3, oz, c3;  fma.rn.f32 c3, dz, th, c3; \
+      CROSS(i0, i1, i2, b0, b1, b2, c0, c1, c2)  DOT(det, a0, a1, a2, i0, i1, i2)  rcp.approx.f32 det, det; \
+      mul.f32 vx_, i0, a3;  mul.f32 vy_, i1, a3;  mul.f32 vz_, i2, a3; \
+      CROSS(i0, i1, i2, c0, c1, c2, a0, a1, a2)  fma.rn.f32 vx_, i0, b3, vx_;  fma.rn.f32 vy_, i1, b3, vy_;  fma.rn.f32 vz_, i2, b3, vz_; \
+      CROSS(i0, i1, i2, a0, a1, a2, b0, b1, b2)  fma.rn.f32 vx_, i0, c3, vx_;  fma.rn.f32 vy_, i1, c3, vy_;  fma.rn.f32 vz_, i2, c3, vz_; \
+      neg.f32 px, px;  neg.f32 py, py;  neg.f32 pz, pz; \
+      fma.rn.f32 nx, vx_, det, px;  fma.rn.f32 ny, vy_, det, py;  fma.rn.f32 nz, vz_, det, pz; \
+      add.f32 qx_, qx_, px;  add.f32 qy_, qy_, py;  add.f32 qz_, qz_, pz;  sub.f32 qr_, qr_, pr_; \
+      /* touching sphere: foot of the point, shifted along the axis by the taper */ \
+      DOT(l2, qx_, qy_, qz_, qx_, qy_, qz_)  setp.eq.f32 q_, l2, 0.0;  @q_ bra NORMAL0; \
+      rcp.approx.f32 l2, l2;  DOT(al, nx, ny, nz, qx_, qy_, qz_)  mul.f32 al, al, l2; \
+      mul.f32 k_, al, qx_;  sub.f32 i0, nx, k_;  mul.f32 k_, al, qy_;  sub.f32 i1, ny, k_;  mul.f32 k_, al, qz_;  sub.f32 i2, nz, k_; \
+      DOT(h_l, i0, i1, i2, i0, i1, i2)  mul.f32 h_l, h_l, l2;  sqrt.approx.f32 h_l, h_l; \
+      mul.f32 k_, qr_, qr_;  mul.f32 k_, k_, l2;  sub.f32 k_, 1.0, k_;  max.f32 k_, k_, 1e-6;  rsqrt.approx.f32 k_, k_; \
+      mul.f32 k_, k_, h_l;  mul.f32 k_, k_, qr_;  sqrt.approx.f32 h_l, l2;  fma.rn.f32 al, k_, h_l, al; \
+      max.f32 al, al, 0.0;  min.f32 al, al, 1.0;  neg.f32 al, al; \
+      fma.rn.f32 nx, qx_, al, nx;  fma.rn.f32 ny, qy_, al, ny;  fma.rn.f32 nz, qz_, al, nz; \
+  NORMAL0: NORMALIZE(nx, ny, nz) \
+  NORMAL1: } \
     mov.f32 snx, nx;  mov.f32 sny, ny;  mov.f32 snz, nz; \
     shr.u32 sm, trimat, 8;  and.b32 trimat, trimat, 255;  mov.u32 num, sm; \
     setp.eq.u32 q_, sm, 0;  setp.eq.or.u32 q_, trimat, 0, q_;  @q_ bra FLAT; \

@@ -75,6 +75,7 @@ pub fn main() !void {
     ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &c));
     ctx = c.?;
     try shapes();
+    try rounds();
     try meshes();
     try reference();
     p.pyr_destroy(ctx);
@@ -321,6 +322,101 @@ fn shapes() !void {
 /// Bild nach genug Bildern, dass zwei davon sich nicht mehr im Rauschen unterscheiden
 fn settled(cam: *const p.Camera) void {
     for (0..64) |i| ok(p.pyr_render(ctx, cam, &.{ .flags = if (i == 0) 6 else 4, .glow = 0 }, null));
+}
+
+/// Hülle zweier Kugeln als feines Netz mit Eckennormalen
+fn capsule(tri: *std.ArrayList([3]f32), normal: *std.ArrayList([3]f32), a: [4]f32, b: [4]f32) !void {
+    const nu = 160;
+    const nv = 60; // je Kugelkappe
+    var axis = V3{ b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+    const l = @sqrt(@reduce(.Add, axis * axis));
+    axis = if (l == 0) .{ 0, 1, 0 } else norm(axis);
+    const side = norm(cross(axis, if (@abs(axis[1]) < 0.9) .{ 0, 1, 0 } else .{ 1, 0, 0 }));
+    const up = cross(axis, side);
+    const turn = if (l == 0) std.math.pi / 2.0 else std.math.acos((a[3] - b[3]) / l);
+    for (0..2 * nv + 1) |j| for (0..nu) |i| {
+        var q: [4][3]f32 = undefined;
+        var n: [4][3]f32 = undefined;
+        for (&q, &n, [4][2]usize{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 } }) |*o, *m, k| {
+            const x = @as(f32, @floatFromInt(i + k[0])) / nu * std.math.tau;
+            const row: f32 = @floatFromInt(j + k[1]);
+            const end = if (row <= nv) b else a;
+            const y = if (row <= nv) turn * row / nv else turn + (std.math.pi - turn) * (row - nv - 1) / nv;
+            const d = axis * @as(V3, @splat(@cos(y))) + side * @as(V3, @splat(@sin(y) * @cos(x))) + up * @as(V3, @splat(@sin(y) * @sin(x)));
+            m.* = d;
+            o.* = V3{ end[0], end[1], end[2] } + d * @as(V3, @splat(end[3]));
+        }
+        for ([6]usize{ 0, 1, 2, 0, 2, 3 }) |k| {
+            try tri.append(std.heap.c_allocator, q[k]);
+            try normal.append(std.heap.c_allocator, n[k]);
+        }
+    };
+}
+
+/// Kugeln und runde Strecken gegen fein zerlegte Netze: als Zelle und als schiefe Instanz
+fn rounds() !void {
+    const gpa = std.heap.c_allocator;
+    for (1..256) |i| ok(p.pyr_set_material(ctx, @intCast(i), &.{ .color = .{ 0.6, 0.6, 0.6 } }));
+    ok(p.pyr_set_lights(ctx, &.{.{ .position = .{ 18, 21, 17 }, .intensity = 50, .color = .{ 1, 1, 1 } }}, 1));
+    const s = p.Settings{ .bounces = 0, .flags = 4 };
+    const cam = look(.{ 20.4, 11.8, 18.6 }, .{ 21.4, 10.4, 21 });
+    const balls = [_][4]f32{ .{ 0.3, 0.3, 0.3, 0.25 }, .{ 0.7, 0.6, 0.6, 0.2 } };
+    const wire = [_][4]f32{ .{ 0.2, 0.7, 0.2, 0.12 }, .{ 0.8, 0.6, 0.7, 0.04 }, .{ 0.8, 0.2, 0.8, 0.15 } };
+    const t = [12]f32{ 1.5, 0.6, 0.0, 21.5, -0.4, 1.0, 0.25, 9.5, 0.15, 0.0, -1.5, 23 };
+    const mats: [100000]u8 = @splat(1);
+    const a = try gpa.alloc(f32, w * h * 3);
+    defer gpa.free(a);
+    const b = try gpa.alloc(f32, w * h * 3);
+    defer gpa.free(b);
+    var wrong: usize = 0;
+    var seen: usize = 0;
+    var bytes: [2]u64 = undefined;
+    var st: p.CommitStats = undefined;
+    for (0..2) |kind| {
+        var soup: std.ArrayList([3]f32) = .empty;
+        defer soup.deinit(gpa);
+        var normal: std.ArrayList([3]f32) = .empty;
+        defer normal.deinit(gpa);
+        if (kind == 0) {
+            for (balls) |q| try capsule(&soup, &normal, q, q);
+        } else for (wire[0..2], wire[1..]) |q, r| try capsule(&soup, &normal, q, r);
+        const count: u32 = @intCast(soup.items.len / 3);
+        for (0..2) |round| {
+            var cell: u32 = 0;
+            var mesh: u32 = 0;
+            var id: u32 = 0;
+            if (round == 0) {
+                ok(p.pyr_create_shape(ctx, soup.items.ptr, count * 3, null, normal.items.ptr, count, &mats, &cell));
+                ok(p.pyr_create_mesh(ctx, soup.items.ptr, count * 3, null, normal.items.ptr, count, &mats, &mesh));
+            } else {
+                const q: []const [4]f32 = if (kind == 0) &balls else &wire;
+                const first: ?[*]const u32 = if (kind == 0) null else &.{ 0, 1 };
+                ok(p.pyr_create_round_shape(ctx, q.ptr, @intCast(q.len), first, 2, &mats, &cell));
+                ok(p.pyr_create_round_mesh(ctx, q.ptr, @intCast(q.len), first, 2, &mats, &mesh));
+            }
+            ok(p.pyr_set_cells(ctx, &.{ 20, 10, 20 }, &.{ 2, 1, 1 }, &.{ cell, cell }));
+            ok(p.pyr_add_instance(ctx, mesh, &t, &id));
+            ok(p.pyr_commit(ctx, &st));
+            bytes[round] = st.gpu_bytes;
+            ok(p.pyr_render_reference(ctx, &cam, &s, 1));
+            const to = if (round == 0) a else b;
+            ok(p.pyr_read_light(ctx, 1, to.ptr, to.len));
+            ok(p.pyr_remove_instance(ctx, id));
+            ok(p.pyr_destroy_mesh(ctx, mesh));
+            ok(p.pyr_set_cells(ctx, &.{ 20, 10, 20 }, &.{ 2, 1, 1 }, &.{ 0, 0 }));
+            ok(p.pyr_commit(ctx, &st));
+        }
+        for (0..w * h) |i| {
+            wrong += @intFromBool(@abs(a[i * 3] - b[i * 3]) > 0.02 * (a[i * 3] + b[i * 3]) + 0.002);
+            seen += @intFromBool(a[i * 3] > 0);
+        }
+    }
+    var none: u32 = 0;
+    const refused = p.pyr_create_round_mesh(ctx, &wire, 3, &.{2}, 1, &mats, &none) == 2 and p.pyr_create_round_mesh(ctx, &.{.{ 0, 0, 0, 0 }}, 1, null, 1, &mats, &none) == 2;
+    ok(p.pyr_set_lights(ctx, &.{}, 0));
+    ok(p.pyr_commit(ctx, &st));
+    ok(p.pyr_commit(ctx, &st));
+    report("Kugeln und runde Strecken wie feine Netze", refused and wrong < seen / 100 and seen > 3000 and st.instances == 0 and st.triangles == 0, "{d} von {d} Objektpixeln weichen ab, {d} statt {d} KB", .{ wrong, seen, bytes[1] >> 10, bytes[0] >> 10 });
 }
 
 fn meshes() !void {

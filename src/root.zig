@@ -152,6 +152,25 @@ pub export fn pyr_create_mesh(c: *Context, positions: [*]const [3]f32, vertex_co
     out.* = c.world.createMesh(positions[0..vertex_count], if (indices) |i| i[0 .. @as(usize, triangle_count) * 3] else null, if (normals) |n| n[0..vertex_count] else null, materials[0..triangle_count]) catch |e| return code(e);
     return 0;
 }
+/// `segments` null: jeder Punkt eine Kugel
+fn roundArguments(points: [*]const [4]f32, point_count: u32, segments: ?[*]const u32, count: u32, materials: [*]const u8) ?struct { []const [4]f32, ?[]const u32, []const u8 } {
+    if (segments == null and count != point_count) return null;
+    return .{ points[0..point_count], if (segments) |s| s[0..count] else null, materials[0..count] };
+}
+pub export fn pyr_create_round_shape(c: *Context, points: [*]const [4]f32, point_count: u32, segments: ?[*]const u32, count: u32, materials: [*]const u8, out: *u32) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    const a = roundArguments(points, point_count, segments, count, materials) orelse return bad("ohne Strecken braucht jeder Punkt ein Material");
+    out.* = c.world.createRoundShape(a[0], a[1], a[2]) catch |e| return code(e);
+    return 0;
+}
+pub export fn pyr_create_round_mesh(c: *Context, points: [*]const [4]f32, point_count: u32, segments: ?[*]const u32, count: u32, materials: [*]const u8, out: *u32) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    const a = roundArguments(points, point_count, segments, count, materials) orelse return bad("ohne Strecken braucht jeder Punkt ein Material");
+    out.* = c.world.createRoundMesh(a[0], a[1], a[2]) catch |e| return code(e);
+    return 0;
+}
 pub export fn pyr_destroy_mesh(c: *Context, mesh: u32) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();

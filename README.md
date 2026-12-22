@@ -12,6 +12,9 @@ No graphics API: Pyrit talks to CUDA and OptiX in the driver and hands back an i
   and terrain of the demo are shaped from voxels; repeated cells are shared by Pyrit.
 - **Any shape as a cell.** `pyr_create_shape` turns a triangle mesh into a cell of the voxel
   grid. It is stored once however often it is placed, and is edited like a voxel.
+- **Round shapes without triangles.** Spheres, and segments with a round cross-section whose
+  radius may taper: hair, wires, branches, spikes (`pyr_create_round_mesh`,
+  `pyr_create_round_shape`). RTX 50 cards intersect both in hardware.
 - **HashDAG storage.** Equal parts of the world are stored once. The demo world,
   8192 x 2048 x 8192 voxels, takes 54 MB.
 - **Edits at run time**, from single voxels to large boxes, plus moving meshes.
@@ -59,6 +62,19 @@ the flight takes 4.6 ms (5.5 max). With a still camera, the picture outside an e
 
 Building the world on the GPU takes 11 s (25 s for 1024), nearly all of it in 68,000 small
 ray tracing structures; meshing on the CPU takes 0.3 s of that.
+
+### How busy the GPU is
+
+Nsight Systems at 20 kHz, last 1.6 s of continuous rendering, mean throughput of the units:
+
+| Scene | RT cores, tracing pass | Shaders, tracing pass | Shaders, image passes | RT cores / shaders, whole frame |
+|---|---|---|---|---|
+| Flight through the demo world | 57 % | 29 % | 60 % | 43 % / 37 % |
+| Hairball filling the picture, triangles | 77 % | 28 % | 70 % | 59 % / 38 % |
+| The same as round segments | 81 % | 27 % | 68 % | 61 % / 37 % |
+
+The image passes, a quarter of the frame, trace no rays. While tracing, the shader registers are
+83 to 86 % taken, so few more rays fit in flight, and 15 of 32 lanes per warp are active.
 
 ### Against other renderers, look
 
@@ -110,7 +126,12 @@ Where Pyrit is off: indirect light in the hairball is 17 % too bright, in the tr
 dark, and single thin-walled pockets differ more. 19,051 such cells side by side, 1.8 billion
 visible triangles, take 5.4 ms moving and 6.0 ms still.
 
-Reproduce both with [`bench/look`](bench/look).
+Truss, corals, urchins and hairball as round segments (`shapes.py out.bin round`) instead of
+triangles: 66,295 segments replace 810,680 triangles, 122 MB instead of 137 MB for the scene,
+3.0 instead of 3.2 ms in this view. Filling the picture with the hairball: 5.0 instead of
+5.3 ms, with single runs of both between 4.6 and 5.6 ms.
+
+Reproduce all of it with [`bench/look`](bench/look).
 
 ### Against three.js, growing world
 
@@ -139,7 +160,8 @@ approximated. For small scenes plain rasterising is faster. Reproduce with
    doubled, unreachable nodes are dropped.
 2. **Sections** (`src/world.zig`): the world is split into 16³ cells. Full cells merge
    into large rectangles; every other cell content has one mesh and is instanced, and so is
-   a shape cell, whose mesh comes from the caller. An edit
+   a shape cell, whose mesh comes from the caller. Faces of full cells against an opaque
+   neighbour and cells closed in on all six sides are left out. An edit
    meshes only new contents and refits the scene structure. It is rebuilt when a section
    outgrows its spare slots, since refitting over long distances ruins it.
 3. **Shading** (`src/pyrit.ptx.S`): a hit on a voxel surface reads its material from

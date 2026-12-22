@@ -73,7 +73,7 @@ typedef struct { float trace_ms, filter_ms; } PyrRenderStats;
 typedef struct {
     uint32_t sections;        /* world sections (16^3 cells) rebuilt */
     uint32_t instances;       /* instances in the scene */
-    uint64_t triangles;       /* triangles held on the GPU, shared ones once */
+    uint64_t triangles;       /* triangles, spheres and segments on the GPU, shared ones once */
     uint64_t dag_bytes;       /* size of the voxel DAG */
     uint64_t gpu_bytes;       /* acceleration structures */
     float ms;                 /* wall time of the commit */
@@ -107,6 +107,16 @@ int pyr_raycast(PyrContext *ctx, const float origin[3], const float direction[3]
  * soup). normals: one per vertex for smooth shading, or NULL for flat triangles. */
 int pyr_create_mesh(PyrContext *ctx, const float *positions, uint32_t vertex_count,
                     const uint32_t *indices, const float *normals, uint32_t triangle_count, const uint8_t *materials, uint32_t *mesh);
+/* Round shapes without triangles. points: centre and radius. segments NULL: every point is a
+ * sphere (count = point_count). Otherwise segment i joins point segments[i] and the one after
+ * it, round ends included, the radius changing evenly: hair, wires, branches, spikes. One
+ * material per sphere or segment, no water. RTX 50 cards intersect both in hardware. */
+int pyr_create_round_mesh(PyrContext *ctx, const float *points, uint32_t point_count, const uint32_t *segments,
+                          uint32_t count, const uint8_t *materials, uint32_t *mesh);
+/* The same as a cell of the grid, inside 0..1 on each axis but for a rim of 1/4, so
+ * that rods can run on into the next cell; see pyr_create_shape. */
+int pyr_create_round_shape(PyrContext *ctx, const float *points, uint32_t point_count, const uint32_t *segments,
+                           uint32_t count, const uint8_t *materials, uint32_t *cell);
 /* Fails while instances of the mesh exist. */
 int pyr_destroy_mesh(PyrContext *ctx, uint32_t mesh);
 /* transform: row-major 3x4, any invertible matrix */

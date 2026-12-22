@@ -471,6 +471,16 @@ pub const World = struct {
         defer gpa.free(ids);
         for (ids) |*id| {
             const n = words[i + 1];
+            if (words[i] >= 2) { // runde Strecken: Punkte, Strecken, Stoff
+                const m = words[i + 2];
+                const mats = try gpa.alloc(u8, m);
+                defer gpa.free(mats);
+                @memset(mats, @intCast(words[i + 3 + n * 4 + m]));
+                const create = if (words[i] == 3) &p.pyr_create_round_shape else &p.pyr_create_round_mesh;
+                try check(create(ctx, @ptrCast(floats[i + 3 ..].ptr), n, words[i + 3 + n * 4 ..].ptr, m, mats.ptr, id));
+                i += 4 + n * 4 + m;
+                continue;
+            }
             const mats = try gpa.alloc(u8, n);
             defer gpa.free(mats);
             @memset(mats, @intCast(words[i + 2 + n * 18]));
