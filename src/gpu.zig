@@ -130,6 +130,7 @@ pub const Gpu = struct {
     fail_in: ?u32 = null,
 
     pub const max_launches = 16;
+    const batch = 1024; // Netze je Durchgang in buildMeshes
 
     pub fn check(g: *const Gpu, r: cuda.CUresult) Error!void {
         if (r == 0) return;
@@ -161,7 +162,7 @@ pub const Gpu = struct {
         try g.check(g.cu.cuStreamCreate(&g.stream, 0));
         for (&g.events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         g.params = try g.alloc(@sizeOf(Params) * max_launches);
-        g.compacted = try g.alloc(8);
+        g.compacted = try g.alloc(8 * batch);
         try g.createPipeline();
     }
 
@@ -254,7 +255,7 @@ pub const Gpu = struct {
         const ft = &g.ox.ft;
         try g.checkOx(ft.optixDeviceContextCreate(g.context, &.{}, &g.optix_context), "");
         const po = optix.PipelineCompileOptions{
-            .traversableGraphFlags = optix.traversable_graph_flag_allow_single_level_instancing,
+            .traversableGraphFlags = optix.traversable_graph_flag_allow_single_level_instancing, // tiefer verschachtelt: +60 % Bildzeit
             .numAttributeValues = 2,
             .pipelineLaunchParamsVariableName = "params",
             .pipelineLaunchParamsSizeInBytes = @sizeOf(Params),
@@ -311,45 +312,91 @@ pub const Gpu = struct {
         return t;
     }
 
-    fn build(g: *Gpu, input: optix.BuildInput, compact: bool) Error!Accel {
+    /// Baut viele Netze auf einmal: erst alle in einen gemeinsamen Zwischenspeicher, dann
+    /// jedes verdichtet an seinen Platz. `counts`: Dreiecke je Netz, sie liegen ab
+    /// `vertices` hintereinander. Bei Fehlern steht in `out`, was schon fertig ist.
+    pub fn buildMeshes(g: *Gpu, vertices: Ptr, counts: []const u32, out: []Accel) Error!void {
         const ft = &g.ox.ft;
-        const opt = optix.AccelBuildOptions{ .buildFlags = optix.build_flag_prefer_fast_trace | if (compact) optix.build_flag_allow_compaction else 0 };
-        var size = optix.AccelBufferSizes{};
-        const in = [1]optix.BuildInput{input};
-        try g.checkOx(ft.optixAccelComputeMemoryUsage(g.optix_context, &opt, &in, 1, &size), "");
-        try g.scratch.reserve(g, size.tempSizeInBytes);
-        var a = Accel{ .memory = try g.alloc(size.outputSizeInBytes), .bytes = size.outputSizeInBytes };
-        errdefer g.free(&a.memory);
-        const emit = [1]optix.AccelEmitDesc{.{ .result = g.compacted, .type = optix.property_type_compacted_size }};
-        try g.checkOx(ft.optixAccelBuild(g.optix_context, g.stream, &opt, &in, 1, g.scratch.ptr, g.scratch.capacity, a.memory, a.bytes, &a.handle, if (compact) &emit else null, @intFromBool(compact)), "");
-        try g.sync();
-        if (compact) {
-            var small: u64 = 0;
-            try g.read(std.mem.asBytes(&small), g.compacted);
-            if (small < a.bytes) {
-                var m = try g.alloc(small);
-                errdefer g.free(&m);
-                try g.checkOx(ft.optixAccelCompact(g.optix_context, g.stream, a.handle, m, small, &a.handle), "");
-                try g.sync();
-                g.free(&a.memory);
-                a.memory = m;
-                a.bytes = small;
+        const opt = optix.AccelBuildOptions{ .buildFlags = optix.build_flag_prefer_fast_trace | optix.build_flag_allow_compaction };
+        const flags = [1]c_uint{optix.geometry_flag_disable_anyhit};
+        @memset(out, .{});
+        var first: usize = 0;
+        var at = vertices;
+        while (first < counts.len) {
+            var size: [batch]optix.AccelBufferSizes = undefined;
+            var temp: usize = 0;
+            var big: usize = 0;
+            var n: usize = 0;
+            while (n < batch and first + n < counts.len) : (n += 1) {
+                size[n] = .{};
+                if (counts[first + n] == 0) continue; // leeres Netz bleibt leer
+                const v = [1]Ptr{at};
+                const in = [1]optix.BuildInput{optix.BuildInput.triangles(.{ .vertexBuffers = &v, .numVertices = counts[first + n] * 3, .flags = &flags })};
+                try g.checkOx(ft.optixAccelComputeMemoryUsage(g.optix_context, &opt, &in, 1, &size[n]), "");
+                const more_temp = std.mem.alignForward(usize, size[n].tempSizeInBytes, 128);
+                const more_big = std.mem.alignForward(usize, size[n].outputSizeInBytes, 128);
+                if (n > 0 and temp + big + more_temp + more_big > 96 << 20) break;
+                temp += more_temp;
+                big += more_big;
             }
+            try g.scratch.reserve(g, temp + big);
+            var handles: [batch]u64 = undefined;
+            var t = g.scratch.ptr;
+            var b = g.scratch.ptr + temp;
+            for (size[0..n], handles[0..n], counts[first..][0..n], 0..) |s, *h, c, k| {
+                const v = [1]Ptr{at};
+                const in = [1]optix.BuildInput{optix.BuildInput.triangles(.{ .vertexBuffers = &v, .numVertices = c * 3, .flags = &flags })};
+                const emit = [1]optix.AccelEmitDesc{.{ .result = g.compacted + 8 * k, .type = optix.property_type_compacted_size }};
+                if (c == 0) continue;
+                try g.checkOx(ft.optixAccelBuild(g.optix_context, g.stream, &opt, &in, 1, t, s.tempSizeInBytes, b, s.outputSizeInBytes, h, &emit, 1), "");
+                t += std.mem.alignForward(usize, s.tempSizeInBytes, 128);
+                b += std.mem.alignForward(usize, s.outputSizeInBytes, 128);
+                at += @as(u64, c) * @sizeOf(mesher.Triangle);
+            }
+            try g.sync();
+            var small: [batch]u64 = undefined;
+            try g.read(std.mem.sliceAsBytes(small[0..n]), g.compacted);
+            for (small[0..n], handles[0..n], out[first..][0..n], counts[first..][0..n]) |bytes, h, *a, c| {
+                if (c == 0) continue;
+                a.* = .{ .memory = try g.alloc(bytes), .bytes = bytes };
+                g.accel_bytes += bytes;
+                try g.checkOx(ft.optixAccelCompact(g.optix_context, g.stream, h, a.memory, bytes, &a.handle), "");
+            }
+            try g.sync();
+            first += n;
         }
-        g.accel_bytes += a.bytes;
-        return a;
     }
 
     pub fn buildTriangles(g: *Gpu, triangles: []const mesher.Triangle) Error!Accel {
         try g.upload.reserve(g, triangles.len * @sizeOf(mesher.Triangle));
         try g.write(g.upload.ptr, std.mem.sliceAsBytes(triangles));
-        const flags = [1]c_uint{optix.geometry_flag_disable_anyhit};
-        const vertices = [1]Ptr{g.upload.ptr};
-        return g.build(optix.BuildInput.triangles(.{ .vertexBuffers = &vertices, .numVertices = @intCast(triangles.len * 3), .flags = &flags }), triangles.len > 500);
+        var a = [1]Accel{.{}};
+        errdefer g.freeAccel(&a[0]);
+        try g.buildMeshes(g.upload.ptr, &.{@intCast(triangles.len)}, &a);
+        return a[0];
     }
 
-    pub fn buildInstances(g: *Gpu, memory: Ptr, count: usize) Error!Accel {
-        return g.build(optix.BuildInput.instances(.{ .instances = memory, .numInstances = @intCast(count) }), false);
+    /// Struktur über Instanzen, die bei `memory` liegen. `refit` passt die vorhandene nur
+    /// an (gleiche Anzahl, keine leeren Verweise): etwa zehnmal schneller als ein Neubau.
+    /// Nach Fehlern ist `a` leer.
+    pub fn buildInstances(g: *Gpu, a: *Accel, memory: Ptr, count: usize, refit: bool) Error!void {
+        const ft = &g.ox.ft;
+        errdefer g.freeAccel(a);
+        const opt = optix.AccelBuildOptions{
+            .buildFlags = optix.build_flag_prefer_fast_trace | optix.build_flag_allow_update,
+            .operation = if (refit) optix.build_operation_update else optix.build_operation_build,
+        };
+        const in = [1]optix.BuildInput{optix.BuildInput.instances(.{ .instances = memory, .numInstances = @intCast(count) })};
+        var size = optix.AccelBufferSizes{};
+        try g.checkOx(ft.optixAccelComputeMemoryUsage(g.optix_context, &opt, &in, 1, &size), "");
+        if (!refit) {
+            g.freeAccel(a); // nie alt und neu zugleich
+            a.* = .{ .memory = try g.alloc(size.outputSizeInBytes), .bytes = size.outputSizeInBytes };
+            g.accel_bytes += a.bytes;
+        }
+        try g.scratch.reserve(g, if (refit) size.tempUpdateSizeInBytes else size.tempSizeInBytes);
+        try g.checkOx(ft.optixAccelBuild(g.optix_context, g.stream, &opt, &in, 1, g.scratch.ptr, g.scratch.capacity, a.memory, a.bytes, &a.handle, null, 0), "");
+        try g.sync();
     }
 
     pub fn freeAccel(g: *Gpu, a: *Accel) void {

@@ -139,20 +139,7 @@ fn sorted(v: []f64) Stats {
 }
 
 fn bench(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options) !void {
-    const total = try gpa.alloc(f64, o.frames);
-    defer gpa.free(total);
-    var trace: f64 = 0;
-    var slow: u32 = 0;
-    for (total, 0..) |*t, i| {
-        var s: p.RenderStats = undefined;
-        try check(p.pyr_render(ctx, &(if (o.spin) panorama(@as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(o.frames))) else flight(w, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(o.frames)))), &look(@as(f32, @floatFromInt(i)) / 60), &s));
-        t.* = s.trace_ms + s.filter_ms;
-        trace += s.trace_ms;
-        slow += @intFromBool(t.* > 6.25);
-    }
-    const f = sorted(total);
-    print("Rundflug {d}x{d}, {d} Bilder: Mittel {d:.2} ms ({d:.0} FPS, Pfade {d:.2} ms), p99 {d:.2}, max {d:.2} ms, {d} über 6,25 ms\n", .{ o.width, o.height, o.frames, f.mean(), 1000 / f.mean(), trace / @as(f64, @floatFromInt(o.frames)), f.at(0.99), f.at(1), slow });
-
+    try tour(gpa, ctx, w, o, "Rundflug");
     var prng = std.Random.DefaultPrng.init(5);
     const r = prng.random();
     var edit: [200]f64 = undefined;
@@ -172,6 +159,23 @@ fn bench(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options) 
         const e = sorted(&edit);
         print("{s}: Median {d:.2} ms, p99 {d:.2}, max {d:.2} ms, {d:.1} Abschnitte je Änderung\n", .{ if (big) "Kugel aus 268 000 Voxeln entfernen" else "Block ändern", e.at(0.5), e.at(0.99), e.at(1), @as(f64, @floatFromInt(sections)) / edit.len });
     }
+    try tour(gpa, ctx, w, o, "Rundflug nach 400 Änderungen");
+}
+
+fn tour(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options, name: []const u8) !void {
+    const total = try gpa.alloc(f64, o.frames);
+    defer gpa.free(total);
+    var trace: f64 = 0;
+    var slow: u32 = 0;
+    for (total, 0..) |*t, i| {
+        var s: p.RenderStats = undefined;
+        try check(p.pyr_render(ctx, &(if (o.spin) panorama(@as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(o.frames))) else flight(w, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(o.frames)))), &look(@as(f32, @floatFromInt(i)) / 60), &s));
+        t.* = s.trace_ms + s.filter_ms;
+        trace += s.trace_ms;
+        slow += @intFromBool(t.* > 6.25);
+    }
+    const f = sorted(total);
+    print("{s} {d}x{d}, {d} Bilder: Mittel {d:.2} ms ({d:.0} FPS, Pfade {d:.2} ms), p99 {d:.2}, max {d:.2} ms, {d} über 6,25 ms\n", .{ name, o.width, o.height, o.frames, f.mean(), 1000 / f.mean(), trace / @as(f64, @floatFromInt(o.frames)), f.at(0.99), f.at(1), slow });
 }
 
 /// Rendert eine ruhige Ansicht und schreibt sie als PPM.
