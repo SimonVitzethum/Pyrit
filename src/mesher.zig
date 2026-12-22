@@ -1,0 +1,138 @@
+//! Oberfläche eines 16^3-Rasters als Rechtecke (greedy), dazu freie Dreiecke.
+//! Dasselbe Verfahren gilt für Voxel in einer Zelle und für volle Zellen in
+//! einem Abschnitt.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+/// Je Dreieck auf der GPU: Normale (oktaedrisch, 2 x snorm16) und Material;
+/// Material 0 = am Treffer im HashDAG nachschlagen.
+pub const Attribute = extern struct { normal: u32, material: u32 };
+pub const Triangle = [3][3]f32;
+
+pub const Mesh = struct {
+    triangles: std.ArrayList(Triangle) = .empty,
+    attributes: std.ArrayList(Attribute) = .empty,
+
+    pub fn deinit(m: *Mesh, gpa: Allocator) void {
+        m.triangles.deinit(gpa);
+        m.attributes.deinit(gpa);
+        m.* = .{};
+    }
+
+    pub fn clear(m: *Mesh) void {
+        m.triangles.clearRetainingCapacity();
+        m.attributes.clearRetainingCapacity();
+    }
+
+    pub fn len(m: *const Mesh) usize {
+        return m.triangles.items.len;
+    }
+
+    /// Entartete Dreiecke entfallen.
+    pub fn add(m: *Mesh, gpa: Allocator, t: Triangle, material: u32) !void {
+        var e: [3]f32 = undefined;
+        var f: [3]f32 = undefined;
+        for (0..3) |i| {
+            e[i] = t[1][i] - t[0][i];
+            f[i] = t[2][i] - t[0][i];
+        }
+        const n = [3]f32{ e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0] };
+        const s = @abs(n[0]) + @abs(n[1]) + @abs(n[2]);
+        if (!(s > 1e-16) or !std.math.isFinite(s)) return;
+        try m.triangles.append(gpa, t);
+        try m.attributes.append(gpa, .{ .normal = packNormal(n), .material = material });
+    }
+};
+
+pub fn packNormal(n: [3]f32) u32 {
+    const s = 1 / (@abs(n[0]) + @abs(n[1]) + @abs(n[2]));
+    var u = n[0] * s;
+    var v = n[1] * s;
+    if (n[2] < 0) {
+        const a = std.math.copysign(1 - @abs(v), u);
+        v = std.math.copysign(1 - @abs(u), v);
+        u = a;
+    }
+    const iu: i16 = @intFromFloat(@round(u * 32767));
+    const iv: i16 = @intFromFloat(@round(v * 32767));
+    return @as(u16, @bitCast(iu)) | @as(u32, @as(u16, @bitCast(iv))) << 16;
+}
+
+const edge = 16;
+/// Raster mit einem Rand von einem Element auf jeder Seite
+pub const Grid = [(edge + 2) * (edge + 2) * (edge + 2)]bool;
+const stride = [3]usize{ 1, edge + 2, (edge + 2) * (edge + 2) };
+
+pub inline fn gridIndex(x: usize, y: usize, z: usize) usize { // 0 = Rand
+    return x + (edge + 2) * (y + (edge + 2) * z);
+}
+
+/// Flächen aller `solid`-Elemente, deren Nachbar nicht in `hides` steht.
+pub fn surface(m: *Mesh, gpa: Allocator, solid: *const Grid, hides: *const Grid, scale: f32, origin: [3]f32) !void {
+    for (0..3) |a| {
+        const b = (a + 1) % 3;
+        const c = (a + 2) % 3;
+        for (0..2) |dir| for (0..edge) |i| {
+            var rows: [edge]u32 = @splat(0); // je Zeile eine Bitmaske sichtbarer Flächen
+            var any: u32 = 0;
+            for (&rows, 0..) |*row, k| {
+                for (0..edge) |j| {
+                    const at = (i + 1) * stride[a] + (j + 1) * stride[b] + (k + 1) * stride[c];
+                    const next = if (dir == 1) at + stride[a] else at - stride[a];
+                    if (solid[at] and !hides[next]) row.* |= @as(u32, 1) << @intCast(j);
+                }
+                any |= row.*;
+            }
+            if (any == 0) continue;
+            for (0..edge) |k| while (rows[k] != 0) {
+                const j = @ctz(rows[k]);
+                const w = @ctz(~(rows[k] >> @intCast(j)));
+                const run = (@as(u32, 1) << @intCast(w)) - 1 << @intCast(j);
+                var h: usize = 1;
+                while (k + h < edge and rows[k + h] & run == run) h += 1;
+                for (rows[k..][0..h]) |*r| r.* &= ~run;
+                var q: [4][3]f32 = undefined;
+                for (&q, 0..) |*p, z| {
+                    p[a] = origin[a] + scale * @as(f32, @floatFromInt(i + dir));
+                    p[b] = origin[b] + scale * @as(f32, @floatFromInt(j + @as(usize, if (z == 1 or z == 2) w else 0)));
+                    p[c] = origin[c] + scale * @as(f32, @floatFromInt(k + if (z >= 2) h else 0));
+                }
+                try m.add(gpa, .{ q[0], q[1], q[2] }, 0);
+                try m.add(gpa, .{ q[0], q[2], q[3] }, 0);
+            };
+        };
+    }
+}
+
+test "Oberfläche: Flächeninhalt stimmt mit gezählten Außenflächen überein" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(3);
+    for ([_]u8{ 20, 128, 240 }) |density| {
+        var g: Grid = @splat(false);
+        for (1..edge + 1) |z| for (1..edge + 1) |y| for (1..edge + 1) |x| {
+            g[gridIndex(x, y, z)] = prng.random().int(u8) < density;
+        };
+        var want: usize = 0;
+        for (g, 0..) |s, i| if (s) {
+            for (stride) |st| want += @as(usize, @intFromBool(!g[i + st])) + @intFromBool(!g[i - st]);
+        };
+        var m = Mesh{};
+        defer m.deinit(gpa);
+        try surface(&m, gpa, &g, &g, 1, .{ 0, 0, 0 });
+        var area: f64 = 0;
+        for (m.triangles.items) |t| {
+            var d: [2][3]f32 = undefined;
+            for (0..3) |i| {
+                d[0][i] = t[1][i] - t[0][i];
+                d[1][i] = t[2][i] - t[0][i];
+            }
+            const x = d[0][1] * d[1][2] - d[0][2] * d[1][1];
+            const y = d[0][2] * d[1][0] - d[0][0] * d[1][2];
+            const z = d[0][0] * d[1][1] - d[0][1] * d[1][0];
+            area += 0.5 * @sqrt(x * x + y * y + z * z);
+        }
+        try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(want)), area, 1e-3);
+        try std.testing.expect(m.len() <= want * 2);
+    }
+}

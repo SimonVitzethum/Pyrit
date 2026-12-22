@@ -1,0 +1,360 @@
+//! CUDA-Kontext, OptiX-Pipeline, Speicher und Beschleunigungsstrukturen.
+
+const std = @import("std");
+const cuda = @import("cuda.zig");
+const optix = @import("optix.zig");
+const mesher = @import("mesher.zig");
+
+pub const Ptr = cuda.CUdeviceptr;
+pub const Error = error{ Gpu, NoDevice, OutOfVideoMemory };
+
+/// So viel Grafikspeicher bleibt immer frei: Desktop und andere Programme
+/// teilen sich die Karte, und der Treiber braucht selbst etwas.
+const headroom = 256 << 20;
+
+pub threadlocal var message: [2048:0]u8 = @splat(0);
+pub fn setMessage(comptime fmt: []const u8, args: anytype) void {
+    _ = std.fmt.bufPrintSentinel(&message, fmt, args, 0) catch {
+        message[message.len - 1] = 0;
+    };
+}
+
+/// Startparameter; Reihenfolge wie die P_*-Konstanten in pyrit.ptx.S
+pub const Params = extern struct {
+    scene: u64 = 0,
+    attributes: Ptr = 0,
+    dag: Ptr = 0,
+    palette: Ptr = 0,
+    lights: Ptr = 0,
+    light_grid: Ptr = 0,
+    guide: Ptr = 0,
+    guide_prev: Ptr = 0,
+    history: Ptr = 0,
+    light: Ptr = 0,
+    reservoir: Ptr = 0,
+    reservoir_prev: Ptr = 0,
+    filter_in: Ptr = 0,
+    filter_out: Ptr = 0,
+    image: Ptr = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    frame: u32 = 0,
+    bounces: u32 = 2,
+    light_samples: u32 = 4,
+    flags: u32 = 0,
+    root: u32 = 0,
+    step: u32 = 1,
+    last: u32 = 0,
+    max_history: u32 = 48,
+    eye: [4]f32 = @splat(0),
+    u: [4]f32 = @splat(0),
+    v: [4]f32 = @splat(0),
+    w: [4]f32 = @splat(0),
+    prev_eye: [4]f32 = @splat(0),
+    prev_u: [4]f32 = @splat(0),
+    prev_v: [4]f32 = @splat(0),
+    prev_w: [4]f32 = @splat(0),
+    sun: [4]f32 = .{ -0.697, 0.472, 0.540, 0 },
+    sun_color: [4]f32 = .{ 3.6, 2.9, 2.0, 0 },
+    unused: [2]f32 = @splat(0),
+    accumulation: Ptr = 0,
+    instances: Ptr = 0,
+    grid: [3]u32 = @splat(1),
+    light_count: u32 = 0,
+    pad: [2]u32 = @splat(0),
+};
+comptime {
+    std.debug.assert(@sizeOf(Params) == 368);
+    std.debug.assert(@offsetOf(Params, "width") == 120 and @offsetOf(Params, "eye") == 160 and @offsetOf(Params, "sun") == 288);
+    std.debug.assert(@offsetOf(Params, "accumulation") == 328 and @offsetOf(Params, "light_count") == 356);
+}
+pub const flag_restir = 1;
+pub const flag_accumulate = 2;
+pub const flag_reset = 8;
+
+/// Beschleunigungsstruktur mit eigenem Speicher
+pub const Accel = struct { handle: u64 = 0, memory: Ptr = 0, bytes: usize = 0 };
+
+pub const Gpu = struct {
+    cu: cuda.Driver,
+    ox: optix.Api,
+    device: c_int = 0,
+    context: cuda.CUcontext = null,
+    stream: cuda.CUstream = null,
+    optix_context: optix.DeviceContext = null,
+    module: optix.Module = null,
+    groups: [4]optix.ProgramGroup = @splat(null),
+    pipeline: optix.Pipeline = null,
+    sbt: [2]optix.ShaderBindingTable = undefined,
+    sbt_memory: Ptr = 0,
+    params: Ptr = 0,
+    events: [3]cuda.CUevent = @splat(null),
+    scratch: Buffer = .{},
+    upload: Buffer = .{},
+    compacted: Ptr = 0,
+    accel_bytes: usize = 0,
+    unchecked: usize = headroom, // seit der letzten Abfrage belegte Bytes
+    /// nur für Tests: so viele Belegungen gelingen noch
+    fail_in: ?u32 = null,
+
+    pub const max_launches = 8;
+
+    pub fn check(g: *const Gpu, r: cuda.CUresult) Error!void {
+        if (r == 0) return;
+        setMessage("CUDA: {s}", .{g.cu.errorString(r)});
+        return error.Gpu;
+    }
+    fn checkOx(g: *const Gpu, r: optix.Result, log: []const u8) Error!void {
+        if (r == 0) return;
+        setMessage("OptiX: {s}\n{s}", .{ g.ox.errorString(r), std.mem.sliceTo(log, 0) });
+        return error.Gpu;
+    }
+
+    pub fn init(g: *Gpu) Error!void {
+        g.* = .{ .cu = cuda.Driver.load() catch {
+            setMessage("libcuda nicht gefunden oder zu alt", .{});
+            return error.NoDevice;
+        }, .ox = optix.Api.load() catch {
+            setMessage("libnvoptix nicht gefunden oder ohne ABI {d}", .{optix.abi_version});
+            return error.NoDevice;
+        } };
+        if (g.cu.cuInit(0) != 0 or g.cu.cuDeviceGet(&g.device, 0) != 0) {
+            setMessage("keine CUDA-GPU", .{});
+            return error.NoDevice;
+        }
+        try g.check(g.cu.cuDevicePrimaryCtxRetain(&g.context, g.device));
+        errdefer g.deinit();
+        try g.push();
+        defer g.pop();
+        try g.check(g.cu.cuStreamCreate(&g.stream, 0));
+        for (&g.events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
+        g.params = try g.alloc(@sizeOf(Params) * max_launches);
+        g.compacted = try g.alloc(8);
+        try g.createPipeline();
+    }
+
+    pub fn push(g: *Gpu) Error!void {
+        try g.check(g.cu.cuCtxPushCurrent_v2(g.context));
+    }
+    pub fn pop(g: *Gpu) void {
+        var c: cuda.CUcontext = null;
+        _ = g.cu.cuCtxPopCurrent_v2(&c);
+    }
+
+    pub fn deinit(g: *Gpu) void {
+        g.push() catch return;
+        if (g.stream != null) _ = g.cu.cuStreamSynchronize(g.stream);
+        if (g.pipeline != null) _ = g.ox.ft.optixPipelineDestroy(g.pipeline);
+        for (g.groups) |p| if (p != null) {
+            _ = g.ox.ft.optixProgramGroupDestroy(p);
+        };
+        if (g.module != null) _ = g.ox.ft.optixModuleDestroy(g.module);
+        if (g.optix_context != null) _ = g.ox.ft.optixDeviceContextDestroy(g.optix_context);
+        for ([_]*Ptr{ &g.sbt_memory, &g.params, &g.compacted }) |p| g.free(p);
+        g.scratch.deinit(g);
+        g.upload.deinit(g);
+        for (g.events) |e| if (e != null) {
+            _ = g.cu.cuEventDestroy_v2(e);
+        };
+        if (g.stream != null) _ = g.cu.cuStreamDestroy_v2(g.stream);
+        g.pop();
+        _ = g.cu.cuDevicePrimaryCtxRelease_v2(g.device);
+        g.context = null;
+    }
+
+    pub fn alloc(g: *Gpu, bytes: usize) Error!Ptr {
+        if (g.fail_in) |*n| {
+            if (n.* == 0) return g.noMemory(bytes);
+            n.* -= 1;
+        }
+        // Abfragen kostet etwas, darum nur alle 16 MB
+        g.unchecked +|= bytes;
+        if (g.unchecked >= 16 << 20) {
+            var free_bytes: usize = 0;
+            var total: usize = 0;
+            try g.check(g.cu.cuMemGetInfo_v2(&free_bytes, &total));
+            if (free_bytes < bytes +| headroom) return g.noMemory(bytes);
+            g.unchecked = 0;
+        }
+        var p: Ptr = 0;
+        const r = g.cu.cuMemAlloc_v2(&p, @max(bytes, 16));
+        if (r == cuda.error_out_of_memory) return g.noMemory(bytes);
+        try g.check(r);
+        return p;
+    }
+    fn noMemory(g: *Gpu, bytes: usize) Error {
+        var free_bytes: usize = 0;
+        var total: usize = 0;
+        _ = g.cu.cuMemGetInfo_v2(&free_bytes, &total);
+        setMessage("Grafikspeicher reicht nicht: {d} MB gebraucht, {d} von {d} MB frei, {d} MB bleiben reserviert", .{ (bytes + (1 << 20) - 1) >> 20, free_bytes >> 20, total >> 20, headroom >> 20 });
+        return error.OutOfVideoMemory;
+    }
+
+    /// Gibt große Arbeitspuffer nach einem Aufbau zurück.
+    pub fn trim(g: *Gpu) void {
+        for ([_]*Buffer{ &g.scratch, &g.upload }) |b| if (b.capacity > 64 << 20) b.deinit(g);
+    }
+
+    pub fn allocZero(g: *Gpu, bytes: usize) Error!Ptr {
+        var p = try g.alloc(bytes);
+        errdefer g.free(&p);
+        try g.check(g.cu.cuMemsetD8_v2(p, 0, @max(bytes, 16)));
+        return p;
+    }
+    pub fn free(g: *Gpu, p: *Ptr) void {
+        if (p.* != 0) _ = g.cu.cuMemFree_v2(p.*);
+        p.* = 0;
+    }
+    pub fn write(g: *Gpu, dst: Ptr, bytes: []const u8) Error!void {
+        if (bytes.len != 0) try g.check(g.cu.cuMemcpyHtoD_v2(dst, bytes.ptr, bytes.len));
+    }
+    pub fn read(g: *Gpu, dst: []u8, src: Ptr) Error!void {
+        if (dst.len != 0) try g.check(g.cu.cuMemcpyDtoH_v2(dst.ptr, src, dst.len));
+    }
+    pub fn sync(g: *Gpu) Error!void {
+        try g.check(g.cu.cuStreamSynchronize(g.stream));
+    }
+
+    fn createPipeline(g: *Gpu) Error!void {
+        const ptx = @embedFile("pyrit_ptx");
+        var log: [4096]u8 = @splat(0);
+        var n: usize = log.len;
+        const ft = &g.ox.ft;
+        try g.checkOx(ft.optixDeviceContextCreate(g.context, &.{}, &g.optix_context), "");
+        const po = optix.PipelineCompileOptions{
+            .traversableGraphFlags = optix.traversable_graph_flag_allow_single_level_instancing,
+            .numAttributeValues = 2,
+            .pipelineLaunchParamsVariableName = "params",
+            .pipelineLaunchParamsSizeInBytes = @sizeOf(Params),
+            .usesPrimitiveTypeFlags = optix.primitive_type_flags_triangle,
+        };
+        try g.checkOx(ft.optixModuleCreate(g.optix_context, &.{}, &po, ptx.ptr, ptx.len, &log, &n, &g.module), &log);
+        var desc: [4]optix.ProgramGroupDesc = undefined;
+        for (desc[0..2], [_][*:0]const u8{ "__raygen__render", "__raygen__filter" }) |*d, name|
+            d.* = .{ .kind = optix.program_group_kind_raygen, .u = .{ .raygen = .{ .module = g.module, .entryFunctionName = name } } };
+        desc[2] = .{ .kind = optix.program_group_kind_miss, .u = .{ .miss = .{ .module = g.module, .entryFunctionName = "__miss__ms" } } };
+        desc[3] = .{ .kind = optix.program_group_kind_hitgroup, .u = .{ .hitgroup = .{ .moduleCH = g.module, .entryFunctionNameCH = "__closesthit__ch" } } };
+        n = log.len;
+        try g.checkOx(ft.optixProgramGroupCreate(g.optix_context, &desc, 4, &.{}, &log, &n, &g.groups), &log);
+        n = log.len;
+        try g.checkOx(ft.optixPipelineCreate(g.optix_context, &po, &.{ .maxTraceDepth = 1, .maxTraversableGraphDepth = 2 }, &g.groups, 4, &log, &n, &g.pipeline), &log);
+        var css: c_uint = 0;
+        var sub: c_uint = 0;
+        var records: [4][32]u8 align(16) = undefined;
+        for (g.groups, &records) |p, *r| {
+            var s = optix.StackSizes{};
+            try g.checkOx(ft.optixProgramGroupGetStackSize(p, &s, g.pipeline), "");
+            css = @max(css, s.cssRG);
+            sub = @max(sub, @max(s.cssMS, s.cssCH));
+            try g.checkOx(ft.optixSbtRecordPackHeader(p, r), "");
+        }
+        try g.checkOx(ft.optixPipelineSetStackSize(g.pipeline, 0, 0, css + sub, 2), "");
+        g.sbt_memory = try g.alloc(@sizeOf(@TypeOf(records)));
+        try g.write(g.sbt_memory, std.mem.asBytes(&records));
+        for (&g.sbt, 0..) |*s, i| s.* = .{
+            .raygenRecord = g.sbt_memory + 32 * i,
+            .missRecordBase = g.sbt_memory + 64,
+            .missRecordStrideInBytes = 32,
+            .missRecordCount = 1,
+            .hitgroupRecordBase = g.sbt_memory + 96,
+            .hitgroupRecordStrideInBytes = 32,
+            .hitgroupRecordCount = 1,
+        };
+    }
+
+    /// Startet passes[0] als Pfadverfolgung, den Rest als Filter, und wartet.
+    pub fn launch(g: *Gpu, passes: []const Params) Error![2]f32 {
+        std.debug.assert(passes.len <= max_launches);
+        try g.write(g.params, std.mem.sliceAsBytes(passes));
+        try g.check(g.cu.cuEventRecord(g.events[0], g.stream));
+        for (passes, 0..) |p, i| {
+            try g.checkOx(g.ox.ft.optixLaunch(g.pipeline, g.stream, g.params + i * @sizeOf(Params), @sizeOf(Params), &g.sbt[@intFromBool(i > 0)], p.width, p.height, 1), "");
+            if (i == 0) try g.check(g.cu.cuEventRecord(g.events[1], g.stream));
+        }
+        try g.check(g.cu.cuEventRecord(g.events[2], g.stream));
+        try g.check(g.cu.cuEventSynchronize(g.events[2]));
+        var t: [2]f32 = undefined;
+        for (&t, 0..) |*x, i| try g.check(g.cu.cuEventElapsedTime(x, g.events[i], g.events[i + 1]));
+        return t;
+    }
+
+    fn build(g: *Gpu, input: optix.BuildInput, compact: bool) Error!Accel {
+        const ft = &g.ox.ft;
+        const opt = optix.AccelBuildOptions{ .buildFlags = optix.build_flag_prefer_fast_trace | if (compact) optix.build_flag_allow_compaction else 0 };
+        var size = optix.AccelBufferSizes{};
+        const in = [1]optix.BuildInput{input};
+        try g.checkOx(ft.optixAccelComputeMemoryUsage(g.optix_context, &opt, &in, 1, &size), "");
+        try g.scratch.reserve(g, size.tempSizeInBytes);
+        var a = Accel{ .memory = try g.alloc(size.outputSizeInBytes), .bytes = size.outputSizeInBytes };
+        errdefer g.free(&a.memory);
+        const emit = [1]optix.AccelEmitDesc{.{ .result = g.compacted, .type = optix.property_type_compacted_size }};
+        try g.checkOx(ft.optixAccelBuild(g.optix_context, g.stream, &opt, &in, 1, g.scratch.ptr, g.scratch.capacity, a.memory, a.bytes, &a.handle, if (compact) &emit else null, @intFromBool(compact)), "");
+        try g.sync();
+        if (compact) {
+            var small: u64 = 0;
+            try g.read(std.mem.asBytes(&small), g.compacted);
+            if (small < a.bytes) {
+                var m = try g.alloc(small);
+                errdefer g.free(&m);
+                try g.checkOx(ft.optixAccelCompact(g.optix_context, g.stream, a.handle, m, small, &a.handle), "");
+                try g.sync();
+                g.free(&a.memory);
+                a.memory = m;
+                a.bytes = small;
+            }
+        }
+        g.accel_bytes += a.bytes;
+        return a;
+    }
+
+    pub fn buildTriangles(g: *Gpu, triangles: []const mesher.Triangle) Error!Accel {
+        try g.upload.reserve(g, triangles.len * @sizeOf(mesher.Triangle));
+        try g.write(g.upload.ptr, std.mem.sliceAsBytes(triangles));
+        const flags = [1]c_uint{optix.geometry_flag_disable_anyhit};
+        const vertices = [1]Ptr{g.upload.ptr};
+        return g.build(optix.BuildInput.triangles(.{ .vertexBuffers = &vertices, .numVertices = @intCast(triangles.len * 3), .flags = &flags }), triangles.len > 500);
+    }
+
+    pub fn buildInstances(g: *Gpu, memory: Ptr, count: usize) Error!Accel {
+        return g.build(optix.BuildInput.instances(.{ .instances = memory, .numInstances = @intCast(count) }), false);
+    }
+
+    pub fn freeAccel(g: *Gpu, a: *Accel) void {
+        g.accel_bytes -= a.bytes;
+        g.free(&a.memory);
+        a.* = .{};
+    }
+};
+
+/// Wachsender GPU-Puffer. `reserve` verwirft den Inhalt und gibt den alten
+/// Speicher vor dem neuen Belegen frei; `grow` behält den Inhalt.
+pub const Buffer = struct {
+    ptr: Ptr = 0,
+    capacity: usize = 0,
+
+    /// Reserve zum Wachsen: die Hälfte, höchstens 64 MB
+    fn roomy(bytes: usize) usize {
+        return bytes + @min(bytes / 2, 64 << 20);
+    }
+    fn allocate(g: *Gpu, bytes: usize) Error!Buffer {
+        if (g.alloc(roomy(bytes))) |p| return .{ .ptr = p, .capacity = roomy(bytes) } else |_| {}
+        return .{ .ptr = try g.alloc(bytes), .capacity = bytes }; // knapp: ohne Reserve
+    }
+    pub fn reserve(b: *Buffer, g: *Gpu, bytes: usize) Error!void {
+        if (bytes <= b.capacity) return;
+        b.deinit(g);
+        b.* = try allocate(g, bytes);
+    }
+    pub fn grow(b: *Buffer, g: *Gpu, bytes: usize) Error!void {
+        if (bytes <= b.capacity) return;
+        var new = try allocate(g, bytes);
+        errdefer new.deinit(g);
+        if (b.ptr != 0) try g.check(g.cu.cuMemcpyDtoD_v2(new.ptr, b.ptr, b.capacity));
+        b.deinit(g);
+        b.* = new;
+    }
+    pub fn deinit(b: *Buffer, g: *Gpu) void {
+        g.free(&b.ptr);
+        b.capacity = 0;
+    }
+};

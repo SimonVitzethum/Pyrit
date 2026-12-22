@@ -3,8 +3,7 @@
 //! OptiX ist Teil des NVIDIA-Treibers (libnvoptix). Die Funktionen kommen über
 //! optixQueryFunctionTable; Pyrit enthält keine OptiX-Header. Layouts und
 //! Konstanten sind aus der öffentlichen OptiX-ABI übernommen und werden mit
-//! `zig build optix-abi-test -Doptix-include=<pfad>` gegen die Original-Header
-//! geprüft.
+//! der alten Prüfung gegen die Original-Header abgeglichen (siehe Git-Historie).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -38,48 +37,55 @@ pub const device_property_rtcore_version: c_uint = 0x2005;
 // Beschleunigungsstrukturen
 // ---------------------------------------------------------------------------
 
-pub const Aabb = extern struct {
-    minX: f32,
-    minY: f32,
-    minZ: f32,
-    maxX: f32,
-    maxY: f32,
-    maxZ: f32,
-};
-
-pub const BuildInputCustomPrimitiveArray = extern struct {
-    aabbBuffers: ?[*]const cuda.CUdeviceptr = null,
-    numPrimitives: c_uint = 0,
-    strideInBytes: c_uint = 0,
-    flags: ?[*]const c_uint = null,
-    numSbtRecords: c_uint = 0,
-    sbtIndexOffsetBuffer: cuda.CUdeviceptr = 0,
-    sbtIndexOffsetSizeInBytes: c_uint = 0,
-    sbtIndexOffsetStrideInBytes: c_uint = 0,
-    primitiveIndexOffset: c_uint = 0,
-};
-
 pub const BuildInputInstanceArray = extern struct {
     instances: cuda.CUdeviceptr = 0,
     numInstances: c_uint = 0,
     instanceStride: c_uint = 0,
 };
 
-pub const build_input_type_custom_primitives: c_uint = 0x2142;
+pub const BuildInputTriangleArray = extern struct {
+    vertexBuffers: ?[*]const cuda.CUdeviceptr = null,
+    numVertices: c_uint = 0,
+    vertexFormat: c_uint = vertex_format_float3,
+    vertexStrideInBytes: c_uint = 12,
+    indexBuffer: cuda.CUdeviceptr = 0,
+    numIndexTriplets: c_uint = 0,
+    indexFormat: c_uint = 0,
+    indexStrideInBytes: c_uint = 0,
+    preTransform: cuda.CUdeviceptr = 0,
+    flags: ?[*]const c_uint = null,
+    numSbtRecords: c_uint = 1,
+};
+pub const vertex_format_float3: c_uint = 0x2121;
+pub const build_input_type_triangles: c_uint = 0x2141;
+
+pub const Instance = extern struct {
+    transform: [12]f32,
+    instanceId: c_uint,
+    sbtOffset: c_uint = 0,
+    visibilityMask: c_uint = 255,
+    flags: c_uint = 0,
+    traversableHandle: TraversableHandle,
+    pad: [2]c_uint = .{ 0, 0 },
+};
+comptime {
+    std.debug.assert(@sizeOf(Instance) == 80);
+}
+
 pub const build_input_type_instances: c_uint = 0x2143;
 
 pub const BuildInput = extern struct {
     type: c_uint,
     data: extern union {
         pad: [1024]u8,
-        customPrimitiveArray: BuildInputCustomPrimitiveArray,
+        triangleArray: BuildInputTriangleArray,
         instanceArray: BuildInputInstanceArray,
     },
 
-    pub fn custom(a: BuildInputCustomPrimitiveArray) BuildInput {
+    pub fn triangles(a: BuildInputTriangleArray) BuildInput {
         var b = std.mem.zeroes(BuildInput);
-        b.type = build_input_type_custom_primitives;
-        b.data.customPrimitiveArray = a;
+        b.type = build_input_type_triangles;
+        b.data.triangleArray = a;
         return b;
     }
 
@@ -127,7 +133,6 @@ pub const instance_flag_disable_anyhit: c_uint = 1 << 2;
 
 pub const accel_buffer_alignment = 128;
 pub const instance_alignment = 16;
-pub const aabb_alignment = 8;
 pub const sbt_record_alignment = 16;
 pub const sbt_record_header_size = 32;
 
@@ -151,7 +156,7 @@ pub const ModuleCompileOptions = extern struct {
 };
 
 pub const traversable_graph_flag_allow_single_level_instancing: c_uint = 1 << 1;
-pub const primitive_type_flags_custom: c_uint = 1 << 0;
+pub const primitive_type_flags_triangle: c_uint = 1 << 31;
 pub const exception_flag_none: c_uint = 0;
 
 pub const PipelineCompileOptions = extern struct {

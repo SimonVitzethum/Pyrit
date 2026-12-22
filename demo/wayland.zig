@@ -202,38 +202,20 @@ pub const toplevel_set_app_id = 3;
 pub const toplevel_set_fullscreen = 11;
 pub const toplevel_unset_fullscreen = 12;
 
-/// wl_shm-Format XRGB8888 (Bytes B, G, R, ungenutzt) – passt zu PYR_POST_BGRA
+/// wl_shm-Format XRGB8888 (Bytes B, G, R, ungenutzt), wie das Bild von Pyrit
 pub const shm_format_xrgb8888: u32 = 1;
 
 // evdev-Tastencodes (Wayland liefert sie ohne X11-Versatz)
 pub const key_esc = 1;
 pub const key_w = 17;
-pub const key_e = 18;
 pub const key_a = 30;
 pub const key_s = 31;
 pub const key_d = 32;
-pub const key_q = 16;
-pub const key_f = 33;
-pub const key_f3 = 61;
-pub const key_f11 = 87;
-pub const key_b = 48;
-pub const key_t = 20;
-pub const key_n = 49;
-pub const key_g = 34;
-pub const key_u = 22;
-pub const key_k = 37;
-pub const key_j = 36;
+pub const key_x = 45;
 pub const key_space = 57;
 pub const key_leftshift = 42;
 pub const key_leftctrl = 29;
-pub const key_minus = 12;
-pub const key_equal = 13;
-pub const key_l = 38;
-pub const key_m = 50;
-pub const key_v = 47;
-pub const key_1 = 2;
-pub const key_2 = 3;
-pub const key_3 = 4;
-pub const key_4 = 5;
-pub const key_5 = 6;
+pub const key_f11 = 87;
 pub const btn_left: u32 = 0x110;
+pub const btn_right: u32 = 0x111;
+pub const btn_middle: u32 = 0x112;

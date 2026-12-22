@@ -1,0 +1,383 @@
+//! HashDAG: gerichteter azyklischer Graph über Voxel, gleiche Teilbäume liegen
+//! nur einmal im Speicher.
+//!
+//! Knoten:  u64 Belegungsmaske (4x4x4 Kinder), danach ein u32-Verweis je belegtem Kind.
+//! Baustein: 4x4x4 Materialbytes (16 Wörter). Eine Zelle ist ein Knoten über
+//! Bausteinen, also 16x16x16 Voxel. Verweis 0 = leer.
+//!
+//! Der Speicher wächst nur hinten an: Änderungen schreiben den Pfad zur Wurzel
+//! neu, Altes bleibt gültig, bis `compact` aufräumt. Die GPU braucht nach einer
+//! Änderung deshalb nur das neue Ende.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const Voxels = [4096]u8;
+/// Ebenen über der Zelle: 4^5 = 1024 Zellen Kantenlänge
+pub const levels = 5;
+pub const extent_cells = 1024;
+
+pub inline fn voxelIndex(x: usize, y: usize, z: usize) usize {
+    return x + 16 * (y + 16 * z);
+}
+
+pub const Dag = struct {
+    gpa: Allocator,
+    words: std.ArrayList(u32) = .empty,
+    /// Obergrenze in Wörtern (2 GB): lieber ein Fehler als ein Rechner ohne Speicher
+    max_words: usize = 1 << 29,
+    table: []Slot = &.{},
+    used: usize = 0,
+    root: u32 = 0,
+
+    const Slot = extern struct { offset: u32, hash: u32 };
+    pub const Error = error{ OutOfMemory, Full };
+
+    pub fn init(gpa: Allocator) Error!Dag {
+        var d = Dag{ .gpa = gpa };
+        try d.words.appendSlice(gpa, &.{ 0, 0 }); // Verweis 0 bleibt leer (Maske 0)
+        d.table = try gpa.alloc(Slot, 1 << 16);
+        @memset(d.table, .{ .offset = 0, .hash = 0 });
+        return d;
+    }
+
+    pub fn deinit(d: *Dag) void {
+        d.words.deinit(d.gpa);
+        d.gpa.free(d.table);
+        d.* = undefined;
+    }
+
+    fn intern(d: *Dag, data: []const u32) Error!u32 {
+        var h: u64 = data.len *% 0x9E3779B97F4A7C15;
+        for (data) |w| {
+            h = (h ^ w) *% 0xff51afd7ed558ccd;
+            h ^= h >> 32;
+        }
+        const hash: u32 = @truncate(h);
+        if (d.used * 2 >= d.table.len) try d.grow();
+        const mask = d.table.len - 1;
+        var i = hash & mask;
+        while (d.table[i].offset != 0) : (i = (i + 1) & mask) {
+            const s = d.table[i];
+            if (s.hash == hash and s.offset + data.len <= d.words.items.len and
+                std.mem.eql(u32, d.words.items[s.offset..][0..data.len], data)) return s.offset;
+        }
+        const off = d.words.items.len;
+        if (off + data.len + 1 > d.max_words) return error.Full;
+        try d.words.appendSlice(d.gpa, data);
+        if (data.len & 1 != 0) try d.words.append(d.gpa, 0); // Masken liegen auf 8 Byte
+        d.table[i] = .{ .offset = @intCast(off), .hash = hash };
+        d.used += 1;
+        return @intCast(off);
+    }
+
+    fn grow(d: *Dag) Error!void {
+        const old = d.table;
+        const new = try d.gpa.alloc(Slot, old.len * 2);
+        @memset(new, .{ .offset = 0, .hash = 0 });
+        for (old) |s| if (s.offset != 0) {
+            var i = s.hash & (new.len - 1);
+            while (new[i].offset != 0) i = (i + 1) & (new.len - 1);
+            new[i] = s;
+        };
+        d.gpa.free(old);
+        d.table = new;
+    }
+
+    fn node(d: *Dag, children: *const [64]u32) Error!u32 {
+        var data: [66]u32 = undefined;
+        var mask: u64 = 0;
+        var n: usize = 2;
+        for (children, 0..) |c, i| if (c != 0) {
+            mask |= @as(u64, 1) << @intCast(i);
+            data[n] = c;
+            n += 1;
+        };
+        if (mask == 0) return 0;
+        data[0] = @truncate(mask);
+        data[1] = @truncate(mask >> 32);
+        return d.intern(data[0..n]);
+    }
+
+    fn expand(d: *const Dag, n: u32, children: *[64]u32) void {
+        const w = d.words.items;
+        const mask = @as(u64, w[n]) | @as(u64, w[n + 1]) << 32;
+        var k: usize = n + 2;
+        for (children, 0..) |*c, i| {
+            if (mask >> @intCast(i) & 1 != 0) {
+                c.* = w[k];
+                k += 1;
+            } else c.* = 0;
+        }
+    }
+
+    fn child(d: *const Dag, n: u32, i: u6) u32 {
+        const w = d.words.items;
+        const mask = @as(u64, w[n]) | @as(u64, w[n + 1]) << 32;
+        const bit = @as(u64, 1) << i;
+        return if (mask & bit == 0) 0 else w[n + 2 + @popCount(mask & (bit - 1))];
+    }
+
+    pub fn makeCell(d: *Dag, v: *const Voxels) Error!u32 {
+        var children: [64]u32 = undefined;
+        for (&children, 0..) |*c, k| {
+            var brick: [64]u8 = undefined;
+            for (&brick, 0..) |*b, i| b.* = v[voxelIndex((k & 3) * 4 + (i & 3), (k >> 2 & 3) * 4 + (i >> 2 & 3), (k >> 4) * 4 + (i >> 4))];
+            const data: [16]u32 = @bitCast(brick);
+            c.* = if (std.mem.allEqual(u32, &data, 0)) 0 else try d.intern(&data);
+        }
+        return d.node(&children);
+    }
+
+    pub fn readCell(d: *const Dag, cell: u32, v: *Voxels) void {
+        @memset(v, 0);
+        var children: [64]u32 = undefined;
+        d.expand(cell, &children);
+        for (children, 0..) |c, k| if (c != 0) {
+            const brick: *const [64]u8 = @ptrCast(d.words.items[c..].ptr);
+            for (brick, 0..) |b, i| v[voxelIndex((k & 3) * 4 + (i & 3), (k >> 2 & 3) * 4 + (i >> 2 & 3), (k >> 4) * 4 + (i >> 4))] = b;
+        };
+    }
+
+    pub fn getCell(d: *const Dag, x: u32, y: u32, z: u32) u32 {
+        return d.nodeAt(x, y, z, 0);
+    }
+
+    /// Knoten der Ebene `level`, in dem die Zelle liegt.
+    pub fn nodeAt(d: *const Dag, x: u32, y: u32, z: u32, level: u5) u32 {
+        return d.descend(d.root, levels, level, x, y, z);
+    }
+
+    /// Zelle unter einem Knoten der Ebene `level`, relativ zu dessen Ecke.
+    pub fn under(d: *const Dag, n: u32, level: u5, x: u32, y: u32, z: u32) u32 {
+        return d.descend(n, level, 0, x, y, z);
+    }
+
+    pub fn descend(d: *const Dag, start: u32, from: u5, to: u5, x: u32, y: u32, z: u32) u32 {
+        var n = start;
+        var s = 2 * from;
+        while (s != 2 * to and n != 0) {
+            s -= 2;
+            n = d.child(n, @intCast((x >> s & 3) | (y >> s & 3) << 2 | (z >> s & 3) << 4));
+        }
+        return n;
+    }
+
+    pub fn getVoxel(d: *const Dag, x: u32, y: u32, z: u32) u8 {
+        const cell = d.getCell(x >> 4, y >> 4, z >> 4);
+        if (cell == 0) return 0;
+        const b = d.child(cell, @intCast((x >> 2 & 3) | (y >> 2 & 3) << 2 | (z >> 2 & 3) << 4));
+        if (b == 0) return 0;
+        const brick: *const [64]u8 = @ptrCast(d.words.items[b..].ptr);
+        return brick[(x & 3) | (y & 3) << 2 | (z & 3) << 4];
+    }
+
+    pub const Box = struct { min: [3]u32, size: [3]u32 };
+
+    /// Schreibt einen Quader von Zellen; `cells` in Reihenfolge x, y, z.
+    pub fn setCells(d: *Dag, box: Box, cells: []const u32) Error!void {
+        d.root = try d.setIn(d.root, levels, .{ 0, 0, 0 }, box, cells);
+    }
+
+    fn setIn(d: *Dag, n: u32, level: u32, org: [3]u32, box: Box, cells: []const u32) Error!u32 {
+        if (level == 0) {
+            const r = [3]usize{ org[0] - box.min[0], org[1] - box.min[1], org[2] - box.min[2] };
+            return cells[r[0] + box.size[0] * (r[1] + box.size[1] * r[2])];
+        }
+        const edge = @as(u32, 1) << @intCast(2 * (level - 1));
+        var children: [64]u32 = undefined;
+        d.expand(n, &children);
+        for (&children, 0..) |*c, i| {
+            const k: u32 = @intCast(i);
+            const o = [3]u32{ org[0] + (k & 3) * edge, org[1] + (k >> 2 & 3) * edge, org[2] + (k >> 4) * edge };
+            const hit = for (0..3) |a| {
+                if (o[a] + edge <= box.min[a] or o[a] >= box.min[a] + box.size[a]) break false;
+            } else true;
+            if (hit) c.* = try d.setIn(c.*, level - 1, o, box, cells);
+        }
+        return d.node(&children);
+    }
+
+    pub const Update = struct { key: u32, cell: u32 };
+
+    /// Sortierschlüssel einer Zelle: ihr Weg durch den Baum, 6 Bit je Ebene.
+    pub fn pathKey(x: u32, y: u32, z: u32) u32 {
+        var k: u32 = 0;
+        var s: u5 = 2 * levels;
+        while (s != 0) {
+            s -= 2;
+            k = k << 6 | (x >> s & 3) | (y >> s & 3) << 2 | (z >> s & 3) << 4;
+        }
+        return k;
+    }
+
+    pub fn keyCell(key: u32) [3]u32 {
+        var p: [3]u32 = @splat(0);
+        var s: u5 = 6 * levels;
+        while (s != 0) {
+            s -= 6;
+            for (&p, 0..) |*a, i| a.* = a.* << 2 | (key >> s >> @intCast(2 * i) & 3);
+        }
+        return p;
+    }
+
+    /// Schreibt verstreute Zellen (nach `key` sortiert) in einem Durchgang; jeder
+    /// Knoten auf den Wegen entsteht nur einmal neu.
+    pub fn setMany(d: *Dag, list: []const Update) Error!void {
+        d.root = try d.setSome(d.root, levels, list);
+    }
+
+    fn setSome(d: *Dag, n: u32, level: u5, list: []const Update) Error!u32 {
+        if (level == 0) return list[list.len - 1].cell;
+        var children: [64]u32 = undefined;
+        d.expand(n, &children);
+        const s: u5 = 6 * (level - 1);
+        var i: usize = 0;
+        while (i < list.len) {
+            const c = list[i].key >> s & 63;
+            var e = i + 1;
+            while (e < list.len and list[e].key >> s & 63 == c) e += 1;
+            children[c] = try d.setSome(children[c], level - 1, list[i..e]);
+            i = e;
+        }
+        return d.node(&children);
+    }
+
+    pub const Remap = std.AutoHashMapUnmanaged(u32, u32);
+
+    /// Kopiert alles Erreichbare (Wurzel und `keep`) in einen neuen Speicher.
+    /// Ergebnis: alter Verweis -> neuer Verweis für alle Knoten.
+    pub fn compact(d: *Dag, keep: []const u32) Error!Remap {
+        var new = try Dag.init(d.gpa);
+        errdefer new.deinit();
+        new.max_words = d.max_words;
+        var map: Remap = .empty;
+        errdefer map.deinit(d.gpa);
+        for (keep) |c| _ = try d.copyInto(&new, &map, c, 0);
+        new.root = try d.copyInto(&new, &map, d.root, levels);
+        d.deinit();
+        d.* = new;
+        return map;
+    }
+
+    fn copyInto(d: *const Dag, new: *Dag, map: *Remap, n: u32, level: u32) Error!u32 {
+        if (n == 0) return 0;
+        if (map.get(n)) |m| return m;
+        var children: [64]u32 = undefined;
+        d.expand(n, &children);
+        for (&children) |*c| if (c.* != 0) {
+            c.* = if (level == 0) try new.intern(d.words.items[c.*..][0..16]) else try d.copyInto(new, map, c.*, level - 1);
+        };
+        const m = try new.node(&children);
+        try map.put(d.gpa, n, m);
+        return m;
+    }
+
+    pub fn isSolid(d: *const Dag, cell: u32) bool {
+        if (cell == 0) return false;
+        var v: Voxels = undefined;
+        d.readCell(cell, &v);
+        return std.mem.indexOfScalar(u8, &v, 0) == null;
+    }
+};
+
+test "gleiche Inhalte teilen Speicher, Schreiben und Lesen stimmen" {
+    var d = try Dag.init(std.testing.allocator);
+    defer d.deinit();
+    var prng = std.Random.DefaultPrng.init(1);
+    const r = prng.random();
+    var v: Voxels = undefined;
+    for (&v) |*x| x.* = if (r.int(u8) < 90) r.int(u8) else 0;
+    const a = try d.makeCell(&v);
+    const n = d.words.items.len;
+    try std.testing.expectEqual(a, try d.makeCell(&v));
+    try std.testing.expectEqual(n, d.words.items.len);
+    var back: Voxels = undefined;
+    d.readCell(a, &back);
+    try std.testing.expectEqualSlices(u8, &v, &back);
+
+    try d.setCells(.{ .min = .{ 1000, 7, 33 }, .size = .{ 2, 1, 1 } }, &.{ a, a });
+    try std.testing.expectEqual(a, d.getCell(1001, 7, 33));
+    try std.testing.expectEqual(@as(u32, 0), d.getCell(1002, 7, 33));
+    for (0..4096) |i| try std.testing.expectEqual(v[i], d.getVoxel(@intCast(16000 + (i & 15)), @intCast(7 * 16 + (i >> 4 & 15)), @intCast(33 * 16 + (i >> 8))));
+}
+
+test "zufällige Änderungen gegen ein flaches Feld, mit Aufräumen" {
+    const gpa = std.testing.allocator;
+    var d = try Dag.init(gpa);
+    defer d.deinit();
+    var prng = std.Random.DefaultPrng.init(2);
+    const r = prng.random();
+    var kinds: [6]u32 = undefined;
+    kinds[0] = 0;
+    for (kinds[1..], 1..) |*k, i| {
+        var v: Voxels = @splat(@intCast(i));
+        v[i * 37] = 0;
+        k.* = try d.makeCell(&v);
+    }
+    const n = 24;
+    const flat = try gpa.alloc(u32, n * n * n);
+    defer gpa.free(flat);
+    @memset(flat, 0);
+    for (0..200) |step| {
+        var box: Dag.Box = undefined;
+        for (0..3) |a| {
+            box.min[a] = r.uintLessThan(u32, n);
+            box.size[a] = 1 + r.uintLessThan(u32, @min(6, n - box.min[a]));
+        }
+        var buf: [216]u32 = undefined;
+        const cells = buf[0 .. box.size[0] * box.size[1] * box.size[2]];
+        for (cells) |*c| c.* = kinds[r.uintLessThan(usize, kinds.len)];
+        try d.setCells(box, cells);
+        var i: usize = 0;
+        for (0..box.size[2]) |z| for (0..box.size[1]) |y| for (0..box.size[0]) |x| {
+            flat[(box.min[0] + x) + n * ((box.min[1] + y) + n * (box.min[2] + z))] = cells[i];
+            i += 1;
+        };
+        if (step % 50 == 49) {
+            const before = d.words.items.len;
+            var map = try d.compact(kinds[1..]);
+            defer map.deinit(gpa);
+            for (kinds[1..]) |*k| k.* = map.get(k.*).?;
+            for (flat) |*c| if (c.* != 0) {
+                c.* = map.get(c.*).?;
+            };
+            try std.testing.expect(d.words.items.len < before);
+        }
+        for (0..n) |z| for (0..n) |y| for (0..n) |x|
+            try std.testing.expectEqual(flat[x + n * (y + n * z)], d.getCell(@intCast(x), @intCast(y), @intCast(z)));
+    }
+    const zeros: [n * n * n]u32 = @splat(0);
+    try d.setCells(.{ .min = .{ 0, 0, 0 }, .size = .{ n, n, n } }, &zeros);
+    try std.testing.expectEqual(@as(u32, 0), d.root); // leere Welt hat keine Knoten
+}
+
+test "verstreute Zellen in einem Durchgang; Obergrenze lässt die Welt unverändert" {
+    const gpa = std.testing.allocator;
+    var d = try Dag.init(gpa);
+    defer d.deinit();
+    var prng = std.Random.DefaultPrng.init(4);
+    const r = prng.random();
+    const v: Voxels = @splat(9);
+    const cell = try d.makeCell(&v);
+    var list: [500]Dag.Update = undefined;
+    for (&list) |*u| {
+        const p = [3]u32{ r.uintLessThan(u32, 1024), r.uintLessThan(u32, 1024), r.uintLessThan(u32, 1024) };
+        u.* = .{ .key = Dag.pathKey(p[0], p[1], p[2]), .cell = cell };
+        try std.testing.expectEqual(p, Dag.keyCell(u.key));
+    }
+    std.mem.sort(Dag.Update, &list, {}, struct {
+        fn less(_: void, a: Dag.Update, b: Dag.Update) bool {
+            return a.key < b.key;
+        }
+    }.less);
+    try d.setMany(&list);
+    for (list) |u| {
+        const p = Dag.keyCell(u.key);
+        try std.testing.expectEqual(cell, d.getCell(p[0], p[1], p[2]));
+    }
+    d.max_words = d.words.items.len;
+    const root = d.root;
+    try std.testing.expectError(error.Full, d.setCells(.{ .min = .{ 1, 2, 3 }, .size = .{ 1, 1, 1 } }, &.{cell}));
+    try std.testing.expectEqual(root, d.root);
+}

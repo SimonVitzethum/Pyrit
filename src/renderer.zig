@@ -1,0 +1,200 @@
+//! Bildpuffer und Ablauf eines Frames.
+//!
+//! Durchlauf 0 verfolgt Pfade und mischt mit dem reprojizierten Vorgängerbild;
+//! danach glätten Filterdurchläufe mit wachsender Schrittweite, der letzte setzt
+//! das Bild zusammen. Das Ergebnis des ersten Filters ist die Historie des
+//! nächsten Frames.
+
+const std = @import("std");
+const gpu = @import("gpu.zig");
+const World = @import("world.zig").World;
+const Gpu = gpu.Gpu;
+
+pub const Camera = extern struct { eye: [3]f32, forward: [3]f32, up: [3]f32, fov_y: f32 };
+pub const Settings = extern struct { bounces: u32 = 2, light_samples: u32 = 4, history: u32 = 48, filter_passes: u32 = 3, flags: u32 = 0 };
+pub const RenderStats = extern struct { trace_ms: f32 = 0, filter_ms: f32 = 0 };
+pub const no_restir = 1;
+pub const reset = 2;
+
+const V3 = @Vector(3, f32);
+fn dot(a: V3, b: V3) f32 {
+    return @reduce(.Add, a * b);
+}
+fn cross(a: V3, b: V3) V3 {
+    return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+}
+fn vec4(a: V3) [4]f32 {
+    return .{ a[0], a[1], a[2], 0 };
+}
+
+pub const Renderer = struct {
+    g: *Gpu,
+    params: gpu.Params = .{}, // Kamera des letzten Bildes und feste Werte
+    palette: gpu.Ptr = 0,
+    guide: [2]gpu.Ptr = .{ 0, 0 },
+    reservoir: [2]gpu.Ptr = .{ 0, 0 },
+    light: [4]gpu.Ptr = .{ 0, 0, 0, 0 }, // [2], [3]: Historie
+    image: gpu.Ptr = 0,
+    accumulation: gpu.Ptr = 0,
+    fresh: bool = true, // keine brauchbare Historie
+    scene_changed: bool = false,
+    lights_changed: bool = false,
+
+    pub fn init(g: *Gpu, width: u32, height: u32) !Renderer {
+        var r = Renderer{ .g = g };
+        errdefer r.deinit();
+        r.palette = try g.allocZero(256 * 16);
+        try r.resize(width, height);
+        return r;
+    }
+
+    pub fn deinit(r: *Renderer) void {
+        r.freeImages();
+        r.g.free(&r.palette);
+    }
+
+    fn freeImages(r: *Renderer) void {
+        for (&r.guide) |*p| r.g.free(p);
+        for (&r.reservoir) |*p| r.g.free(p);
+        for (&r.light) |*p| r.g.free(p);
+        r.g.free(&r.image);
+        r.g.free(&r.accumulation);
+        r.params.width = 0;
+        r.params.height = 0;
+    }
+
+    pub fn resize(r: *Renderer, width: u32, height: u32) !void {
+        r.freeImages();
+        errdefer r.freeImages();
+        const n = @as(usize, width) * height;
+        for (&r.guide) |*p| p.* = try r.g.allocZero(n * 16);
+        for (&r.reservoir) |*p| p.* = try r.g.allocZero(n * 8);
+        for (&r.light) |*p| p.* = try r.g.allocZero(n * 8);
+        r.image = try r.g.allocZero(n * 4);
+        r.params.width = width;
+        r.params.height = height;
+        r.fresh = true;
+    }
+
+    fn setCamera(r: *Renderer, c: *const Camera) !void {
+        const p = &r.params;
+        const f: V3 = c.forward;
+        const right = cross(f, c.up);
+        const lf = dot(f, f);
+        const lr = dot(right, right);
+        if (!(lf > 0 and lr > 0 and c.fov_y > 0 and c.fov_y < 3.1) or !std.math.isFinite(lf + lr + c.eye[0] + c.eye[1] + c.eye[2])) {
+            gpu.setMessage("ungültige Kamera", .{});
+            return error.Invalid;
+        }
+        const w = f / @as(V3, @splat(@sqrt(lf)));
+        const u = right / @as(V3, @splat(@sqrt(lr)));
+        const v = cross(u, w);
+        const h = @tan(c.fov_y / 2);
+        const a = h * @as(f32, @floatFromInt(p.width)) / @as(f32, @floatFromInt(p.height));
+        // Vorgänger in der Form, die der Shader zum Zurückrechnen braucht (U / |U|^2)
+        p.prev_eye = p.eye;
+        p.prev_w = p.w;
+        inline for (.{ .{ "prev_u", "u" }, .{ "prev_v", "v" } }) |x| {
+            const q: V3 = @field(p, x[1])[0..3].*;
+            @field(p, x[0]) = vec4(q / @as(V3, @splat(@max(dot(q, q), 1e-20))));
+        }
+        p.eye = vec4(c.eye);
+        p.w = vec4(w);
+        p.u = vec4(u * @as(V3, @splat(a)));
+        p.v = vec4(v * @as(V3, @splat(h)));
+    }
+
+    fn prepare(r: *Renderer, world: *const World, c: *const Camera, s: *const Settings) !gpu.Params {
+        if (s.bounces > 16 or s.light_samples < 1 or s.light_samples > 64 or s.history < 1 or s.history > 1024 or s.filter_passes < 2 or s.filter_passes > 6) {
+            gpu.setMessage("Einstellungen außerhalb der erlaubten Bereiche", .{});
+            return error.Invalid;
+        }
+        if (r.params.width == 0) {
+            gpu.setMessage("keine Bildpuffer (letztes pyr_resize fehlgeschlagen)", .{});
+            return error.Invalid;
+        }
+        try r.setCamera(c);
+        const p = &r.params;
+        p.frame +%= 1;
+        p.scene = world.scene.handle;
+        p.attributes = world.attributes_gpu.ptr;
+        p.dag = world.dag_gpu.ptr;
+        p.root = world.root;
+        p.instances = world.instances_gpu.ptr;
+        p.lights = world.lights_gpu.ptr;
+        p.light_count = world.light_count;
+        p.light_grid = world.grid_gpu.ptr;
+        p.grid = world.grid_size;
+        p.palette = r.palette;
+        p.bounces = s.bounces;
+        p.light_samples = s.light_samples;
+        const k = p.frame & 1;
+        p.guide = r.guide[k];
+        p.guide_prev = r.guide[k ^ 1];
+        p.reservoir = r.reservoir[k];
+        p.reservoir_prev = r.reservoir[k ^ 1];
+        p.history = r.light[2 + (k ^ 1)];
+        p.light = r.light[0];
+        p.image = r.image;
+        p.accumulation = r.accumulation;
+        return p.*;
+    }
+
+    pub fn render(r: *Renderer, world: *const World, c: *const Camera, s: *const Settings) !RenderStats {
+        var passes: [Gpu.max_launches]gpu.Params = undefined;
+        passes[0] = try r.prepare(world, c, s);
+        // Nach Änderungen gilt altes Licht nur noch wenig, alte Lichtauswahl gar nicht
+        passes[0].max_history = if (r.scene_changed or r.lights_changed) @min(s.history, 8) else s.history;
+        passes[0].flags = @as(u32, if (s.flags & no_restir == 0 and !r.lights_changed) gpu.flag_restir else 0) |
+            @as(u32, if (r.fresh or s.flags & reset != 0) gpu.flag_reset else 0);
+        const k = passes[0].frame & 1;
+        for (passes[1..][0..s.filter_passes], 0..) |*q, i| {
+            q.* = passes[0];
+            q.step = @as(u32, 1) << @intCast(i);
+            q.last = @intFromBool(i + 1 == s.filter_passes);
+            q.filter_in = r.light[if (i == 0) 0 else if (i == 1) 2 + k else i & 1];
+            q.filter_out = r.light[if (i == 0) 2 + k else (i & 1) ^ 1];
+        }
+        const t = try r.g.launch(passes[0 .. 1 + s.filter_passes]);
+        r.fresh = false;
+        r.scene_changed = false;
+        r.lights_changed = false;
+        return .{ .trace_ms = t[0], .filter_ms = t[1] };
+    }
+
+    pub fn reference(r: *Renderer, world: *const World, c: *const Camera, s: *const Settings, frames: u32) !void {
+        const n = @as(usize, r.params.width) * r.params.height;
+        r.g.free(&r.accumulation);
+        r.accumulation = try r.g.allocZero(n * 16);
+        r.fresh = true;
+        for (0..frames) |_| {
+            var p = try r.prepare(world, c, s);
+            p.flags = gpu.flag_accumulate | gpu.flag_reset;
+            p.max_history = 1;
+            _ = try r.g.launch(&.{p});
+        }
+    }
+
+    pub fn readLight(r: *Renderer, gpa: std.mem.Allocator, from_reference: bool, out: []f32) !void {
+        const n = @as(usize, r.params.width) * r.params.height;
+        if (from_reference) {
+            if (r.accumulation == 0) {
+                gpu.setMessage("vorher pyr_render_reference aufrufen", .{});
+                return error.Invalid;
+            }
+            const raw = try gpa.alloc([4]f32, n);
+            defer gpa.free(raw);
+            try r.g.read(std.mem.sliceAsBytes(raw), r.accumulation);
+            for (raw, 0..) |p, i| for (0..3) |c| {
+                out[i * 3 + c] = p[c] / @max(p[3], 1);
+            };
+        } else {
+            const raw = try gpa.alloc([4]f16, n);
+            defer gpa.free(raw);
+            try r.g.read(std.mem.sliceAsBytes(raw), r.light[2 + (r.params.frame & 1)]);
+            for (raw, 0..) |p, i| for (0..3) |c| {
+                out[i * 3 + c] = p[c];
+            };
+        }
+    }
+};

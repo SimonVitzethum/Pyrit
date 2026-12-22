@@ -1,95 +1,83 @@
 # Pyrit
 
-A renderer for **sparse voxel DAGs**, written entirely in Zig — host library,
-GPU kernels and tests alike. No graphics API: Pyrit runs on plain CUDA (NVIDIA,
-RT cores through OptiX) and hands back CUDA buffers. The C header
-`include/pyrit.h` only describes the ABI for other languages.
+A path tracer for voxel worlds and free meshes on NVIDIA RT cores. Host library
+in Zig, GPU code in hand-written PTX, C interface in [`include/pyrit.h`](include/pyrit.h).
+No graphics API: Pyrit talks to CUDA and OptiX in the driver and hands back an image.
 
-![Streamed voxel world, 1920x1080](docs/bilder/pyrit.png)
+![Demo, 1920x1080](docs/pyrit.png)
 
-## What it does
+- **One scene for everything.** Voxels and triangle meshes sit in the same ray
+  tracing structure. Rays do not know the difference.
+- **No blocks.** The unit is a voxel (16 per world unit, 255 materials). The demo's
+  blocks are just cells with repeated content.
+- **HashDAG storage.** Equal parts of the world are stored once. The demo world,
+  8192 x 2048 x 8192 voxels, takes 15 MB.
+- **Edits at run time**, from single voxels to large boxes, plus moving meshes.
+- **Lighting:** sun, point lights with reservoir sampling (ReSTIR DI), indirect
+  bounces, water reflections, emissive materials, temporal and spatial denoising.
 
-- **Sparse voxel DAGs**, built on the GPU. No meshes, no vertices.
-- **Large worlds**, streamed with **dynamic LOD**: no fixed levels — a chunk is
-  refined based on how large one of its voxels is on screen. A memory budget
-  slides that target up or down as needed.
-- **Editable worlds**: `pyr_world_edit` sets or removes individual base voxels.
-  Edits are an overlay on top of the generator, so they survive eviction and LOD
-  changes, and they can be saved and restored as a buffer.
-- **Ray tracing** on RT cores through a hand-written OptiX binding, with a
-  software fallback path.
-- **Global illumination**, shadows, reflections, transparency with refraction
-  and tinted shadows, waves on water.
-- **Per-pixel motion vectors** as a core goal — the basis for TAA, TAAU, frame
-  generation and DLSS.
-- **A complete output chain**: temporal accumulation, a variance-guided à-trous
-  denoiser, TAAU (up to 4x), optional NVIDIA DLSS Super Resolution and Ray
-  Reconstruction through NGX-CUDA, and frame generation in plain CUDA.
-- **Skeletal animation on the GPU** with keyframe interpolation and wind sway.
+## Build
 
-## Building
-
-Needs Zig 0.16. No GPU is required to build.
+Needs Zig 0.17.1 and an NVIDIA driver with OptiX ABI 118. No SDK.
 
 ```sh
-zig build                 # static + shared library, headers, PTX
-zig build test            # unit, CPU and ABI tests, AMD compile check (no GPU)
-zig build kernel-check    # verify PTX with ptxas (CUDA toolkit, no GPU)
-zig build gpu-test        # GPU against the CPU reference (needs a free NVIDIA GPU)
-zig build --release=fast  # optimised
+zig build                    # libraries, header, demo in zig-out/
+zig build test               # tests without GPU
+zig build gpu-test           # images against CPU rays, edits, out-of-memory, reference
+zig build demo               # window (Wayland)
+zig build demo -- --bench    # headless measurement
 ```
 
-The GPU kernels are compiled from the same Zig source for `nvptx64-cuda` (to
-PTX) and for `amdgcn-amdhsa` (so far only as a compile check; a HIP backend is
-to follow).
+Demo controls: W/A/S/D fly, space up, shift down, ctrl faster, drag with the left
+button to look, right click removes a block, middle click places one, X blasts a
+sphere of voxels, F11 fullscreen, Esc quits.
 
-DLSS is optional and needs NVIDIA's SDK, which is not bundled (it has its own
-licence). Clone it into `DLSS/` in the repository root — that path is
-gitignored — and build with the SDK path:
+## Measured
 
-```sh
-git clone --depth 1 https://github.com/NVIDIA/DLSS.git
-zig build -Ddlss-sdk=$PWD/DLSS
-```
+RTX 5070 Laptop, 1920 x 1080, 2 bounces, demo world (1024 chunks of 16 x 16 x 128
+units, 7.2 million triangles, 126,801 instances, 501 lights), 480 frames of flight:
 
-## Demo and tools
+| | mean | p99 | max |
+|---|---|---|---|
+| Frame, GPU time | 3.0 ms | 3.4 ms | 3.4 ms |
+| Change one block, until renderable | 1.3 ms (median) | 4.5 ms | 42 ms |
+| Remove a ball of 268,000 voxels | 12.7 ms (median) | 54 ms | 90 ms |
 
-```sh
-zig build demo   -- --size 1280x720
-zig build demo   -- --record frames --still 10 --move 10 --reference 48
-zig build render -- --world --size 1920x1080 --frames 30 --out image.ppm
-```
+First upload of the world: 1.1 s. Memory: about 0.8 GB on the GPU, 0.2 GB of RAM.
 
-`pyrit-demo` is a Minecraft-like world, generated on the GPU by its own CUDA
-kernel written in Zig (`demo/terrain.zig`, `demo/kernels.zig`), with 1024 chunks
-of view distance. Pyrit itself has no built-in terrain: the demo plugs its
-generator in through `PyrWorldInfo.generate`, like any application would. The
-sky is computed by single scattering in the atmosphere (`demo/sky.zig`).
+## How it works
 
-The window uses **no graphics API at all**: Pyrit renders into a CUDA buffer,
-the demo copies it into a shared-memory buffer and shows it over **Wayland**
-(xdg-shell). `libwayland-client` is loaded dynamically and the xdg-shell tables
-live in `demo/wayland.zig`. Controls (spectator mode): W/S fly along the view
-direction, A/D strafe, space up, shift down, ctrl faster, mouse drag to look,
-Q/E to roll the sun, +/− to change the target voxel size.
+1. **DAG** (`src/dag.zig`): 64-ary tree over 4³-voxel bricks. Edits append new nodes
+   along the path to the root, so only the new tail is uploaded. When the pool has
+   doubled, unreachable nodes are dropped.
+2. **Sections** (`src/world.zig`): the world is split into 16³ cells. Full cells merge
+   into large rectangles; partly filled cells that occur at least 4 times share one
+   mesh and are instanced. An edit rebuilds only the sections it touches, then the
+   top level structure.
+3. **Shading** (`src/pyrit.ptx.S`): a hit on a voxel surface reads its material from
+   the DAG, a hit on a free mesh from the triangle.
+4. **Frame** (`src/renderer.zig`): path tracing, reprojection, a-trous filter.
 
-`--record` renders without a window: first frames to settle, then still frames,
-then frames in flight, all written as PPM. `--reference N` additionally renders
-a converged reference for every frame in flight and reports how far the moving
-image deviates from it (with difference maps) — the measure for smearing,
-lag and "wandering" shadows during motion.
+## Memory limits
 
-`pyrit-render --world` renders the same world and measures: `--profile` breaks
-the frame time down, `--flicker` measures temporal flicker, `--seq` writes every
-frame, `--turn` rotates the camera along the test flight and `--view` sets the
-view distance.
+Running out of memory must not take the desktop down with it:
 
-## Documentation
+- 256 MB of GPU memory always stay free. A commit that does not fit returns
+  `PYR_MEMORY` with the numbers in `pyr_error()`. The content is kept: remove
+  something and commit again.
+- The DAG is capped at 2 GB.
 
-The documentation is in German.
+## Limits
 
-- [`docs/API.md`](docs/API.md) — the API in detail
-- [`pyrit-plan.md`](pyrit-plan.md) — structure, decisions and measurements
+- World up to 1024³ units (16384³ voxels). All of it is resident, there is no streaming
+  or level of detail.
+- Moving meshes have no motion vectors, so their light lags for a few frames.
+- Direct sunlight is not denoised or antialiased.
+- At most 31 point lights per 16³-unit region; light reaches 14 units.
+- No transparency or refraction. NVIDIA only. The window demo is Wayland only.
+
+The previous renderer (streaming, LOD, DLSS, animation) is in the Git history at
+`bc1ed73`.
 
 ## License
 

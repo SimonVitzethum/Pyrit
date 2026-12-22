@@ -1,0 +1,292 @@
+//! Prüfungen auf der GPU: Bild gegen CPU-Strahlen, Änderungen, Aufräumen,
+//! gedrehte Netze, Echtzeitbild gegen Referenz.
+const std = @import("std");
+const p = @import("pyrit");
+const print = std.debug.print;
+
+const w = 320;
+const h = 200;
+const size = [3]u32{ 80, 48, 72 };
+var ctx: *p.Context = undefined;
+var failed = false;
+
+fn ok(r: c_int) void {
+    if (r != 0) std.debug.panic("Fehler {d}: {s}", .{ r, p.pyr_error() });
+}
+fn report(name: []const u8, good: bool, comptime fmt: []const u8, args: anytype) void {
+    print("{s} {s}: " ++ fmt ++ "\n", .{ if (good) "ok    " else "FEHLER", name } ++ args);
+    if (!good) failed = true;
+}
+
+const V3 = @Vector(3, f32);
+fn norm(a: V3) V3 {
+    return a / @as(V3, @splat(@sqrt(@reduce(.Add, a * a))));
+}
+fn cross(a: V3, b: V3) V3 {
+    return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+}
+fn look(eye: V3, at: V3) p.Camera {
+    return .{ .eye = eye, .forward = at - eye, .up = .{ 0, 1, 0 }, .fov_y = 1.1 };
+}
+
+/// Materialklasse je Pixel: Leuchtstoffe in Rot, Grün, Blau; 0 = Himmel
+fn classify(i: usize) u32 {
+    return if (img[i][2] > 230 and img[i][1] < 200) 1 else if (img[i][1] > 230 and img[i][2] < 200) 2 else if (img[i][0] > 230 and img[i][2] < 200) 3 else 0;
+}
+
+var img: [w * h][4]u8 = undefined;
+
+/// Anteil der Pixel, an denen GPU und CPU verschiedene Materialien sehen
+fn mismatch(cam: p.Camera) f64 {
+    const s = p.Settings{ .bounces = 0, .flags = 2 };
+    ok(p.pyr_render(ctx, &cam, &s, null));
+    ok(p.pyr_read_image(ctx, @ptrCast(&img), @sizeOf(@TypeOf(img))));
+    const f = norm(cam.forward);
+    const u = norm(cross(f, cam.up));
+    const v = cross(u, f);
+    const t = @tan(cam.fov_y / 2);
+    var wrong: usize = 0;
+    for (0..h) |y| for (0..w) |x| {
+        const a = ((@as(f32, @floatFromInt(x)) + 0.5) / w * 2 - 1) * t * w / h;
+        const b = (1 - (@as(f32, @floatFromInt(y)) + 0.5) / h * 2) * t;
+        const d: [3]f32 = f + u * @as(V3, @splat(a)) + v * @as(V3, @splat(b));
+        var hit: p.Hit = undefined;
+        var found: c_int = 0;
+        ok(p.pyr_raycast(ctx, &cam.eye, &d, 1e4, &hit, &found));
+        const want = if (found != 0) (hit.material - 1) % 3 + 1 else 0;
+        wrong += @intFromBool(classify(y * w + x) != want);
+    };
+    return @as(f64, @floatFromInt(wrong)) / (w * h);
+}
+
+pub fn main() !void {
+    var none: ?*p.Context = null;
+    if (p.pyr_create(&.{ .cells = .{ 0, 1, 1 }, .width = 1, .height = 1 }, &none) != 2) return error.Test;
+    var c: ?*p.Context = null;
+    ok(p.pyr_create(&.{ .cells = size, .width = 64, .height = 64 }, &c));
+    ctx = c.?;
+    ok(p.pyr_resize(ctx, w, h));
+    try voxels();
+    p.pyr_destroy(ctx);
+
+    ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &c));
+    ctx = c.?;
+    try meshes();
+    try reference();
+    p.pyr_destroy(ctx);
+    if (failed) std.process.exit(1);
+}
+
+fn voxels() !void {
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    for (1..256) |i| {
+        var color: [3]f32 = @splat(0);
+        color[(i - 1) % 3] = 1;
+        ok(p.pyr_set_material(ctx, @intCast(i), &.{ .color = color, .emission = 30 }));
+    }
+    ok(p.pyr_set_sun(ctx, &.{ 0, 1, 0 }, &.{ 0, 0, 0 }));
+    ok(p.pyr_commit(ctx, null));
+    const center = V3{ 40, 24, 36 };
+    report("leere Welt", mismatch(look(.{ -20, 30, -20 }, center)) == 0, "", .{});
+
+    var kinds: [12]u32 = undefined;
+    kinds[0] = 0;
+    for (kinds[1..], 1..) |*k, i| {
+        var v: [4096]u8 = undefined;
+        for (&v, 0..) |*x, j| {
+            const a = [3]f32{ @floatFromInt(j & 15), @floatFromInt(j >> 4 & 15), @floatFromInt(j >> 8) };
+            const d = (a[0] - 7.5) * (a[0] - 7.5) + (a[1] - 7.5) * (a[1] - 7.5) + (a[2] - 7.5) * (a[2] - 7.5);
+            const m: u8 = @intCast(1 + (j / 5 + i) % 7);
+            x.* = if (i < 5 or d < @as(f32, @floatFromInt(i * i))) m else 0;
+        }
+        ok(p.pyr_create_cell(ctx, &v, k));
+    }
+    // Hügel aus vollen und teilweisen Zellen
+    const cells = try std.heap.c_allocator.alloc(u32, size[0] * size[1] * size[2]);
+    defer std.heap.c_allocator.free(cells);
+    for (cells, 0..) |*x, i| {
+        const a: f32 = @floatFromInt(i % size[0]);
+        const b: f32 = @floatFromInt(i / size[0] % size[1]);
+        const d: f32 = @floatFromInt(i / (size[0] * size[1]));
+        const top = 14 + 6 * @sin(a / 9) * @cos(d / 7);
+        x.* = if (b < top) kinds[1 + r.uintLessThan(usize, 4)] else if (b < top + 3 and r.int(u8) < 60) kinds[5 + r.uintLessThan(usize, 7)] else 0;
+    }
+    ok(p.pyr_set_cells(ctx, &.{ 0, 0, 0 }, &.{ size[0], size[1], size[2] }, cells.ptr));
+    var st: p.CommitStats = undefined;
+    ok(p.pyr_commit(ctx, &st));
+    var worst: f64 = 0;
+    for ([_]V3{ .{ -9, 40, -12 }, .{ 40, 26, 36 }, .{ 95, 33, 80 }, .{ 20.3, 47, 60.1 } }) |e| worst = @max(worst, mismatch(look(e, .{ 41, 15, 35 })));
+    report("Voxelwelt gegen CPU-Strahlen", worst < 0.004, "{d:.3} % abweichend, {d} Dreiecke, {d} Instanzen, {d:.1} ms", .{ worst * 100, st.triangles, st.instances, st.ms });
+
+    // Änderungen aller Art; ab der Hälfte räumt jeder Commit den DAG auf
+    worst = 0;
+    var list: std.ArrayList(p.Voxel) = .empty;
+    defer list.deinit(std.heap.c_allocator);
+    var ms: f32 = 0;
+    var peak: u64 = 0;
+    var end: u64 = 0;
+    for (0..40) |round| {
+        if (round >= 20) ctx.world.dag_limit = 0;
+        list.clearRetainingCapacity();
+        const q = [3]i32{ r.intRangeLessThan(i32, 60, 80 * 16 - 60), r.intRangeLessThan(i32, 100, 380), r.intRangeLessThan(i32, 60, 72 * 16 - 60) };
+        const m: u32 = if (round % 3 == 0) 0 else 1 + r.uintLessThan(u32, 255);
+        const rad: i32 = 5 + @as(i32, @intCast(round % 5)) * 11;
+        var z: i32 = -rad;
+        while (z <= rad) : (z += 1) {
+            var y: i32 = -rad;
+            while (y <= rad) : (y += 1) {
+                var x: i32 = -rad;
+                while (x <= rad) : (x += 1) if (x * x + y * y + z * z <= rad * rad) try list.append(std.heap.c_allocator, .{ .x = q[0] + x, .y = q[1] + y, .z = q[2] + z, .material = m });
+            }
+        }
+        ok(p.pyr_set_voxels(ctx, list.items.ptr, list.items.len));
+        const at = [3]i32{ r.intRangeLessThan(i32, 0, 77), r.intRangeLessThan(i32, 5, 30), r.intRangeLessThan(i32, 0, 70) };
+        var box: [3 * 2 * 2]u32 = undefined;
+        for (&box) |*b| b.* = kinds[r.uintLessThan(usize, kinds.len)];
+        ok(p.pyr_set_cells(ctx, &at, &.{ 3, 2, 2 }, &box));
+        ok(p.pyr_commit(ctx, &st));
+        ms = @max(ms, st.ms);
+        const eye = V3{ @floatFromInt(@divFloor(q[0], 16) + 9), 40, @floatFromInt(@divFloor(q[2], 16) - 8) };
+        worst = @max(worst, mismatch(look(eye, .{ @floatFromInt(@divFloor(q[0], 16)), @floatFromInt(@divFloor(q[1], 16)), @floatFromInt(@divFloor(q[2], 16)) })));
+    }
+    report("80 Änderungen gegen CPU-Strahlen", worst < 0.006, "höchstens {d:.3} % abweichend, Commit höchstens {d:.1} ms", .{ worst * 100, ms });
+    // viele Änderungen desselben Orts hinterlassen Abfall, der wieder verschwinden muss
+    ctx.world.dag_limit = 1 << 30;
+    for (0..400) |i| ok(p.pyr_set_voxels(ctx, &.{.{ .x = 640, .y = 200, .z = @intCast(500 + i % 64), .material = @intCast(1 + i % 250) }}, 1));
+    ok(p.pyr_commit(ctx, &st));
+    peak = st.dag_bytes;
+    ctx.world.dag_limit = 0;
+    ok(p.pyr_commit(ctx, &st));
+    end = st.dag_bytes;
+    report("Aufräumen", end < peak, "DAG {d} -> {d} KB", .{ peak >> 10, end >> 10 });
+
+    // Speichermangel an jeder möglichen Stelle: klarer Fehler, kein kaputter Zustand
+    var failures: u32 = 0;
+    var good = true;
+    worst = 0;
+    const cam = look(.{ 5, 45, 5 }, center);
+    for (0..60) |i| {
+        const b = [3]i32{ @intCast(10 + i % 7 * 8), 12, @intCast(20 + i % 5 * 9) };
+        var box: [6 * 6 * 6]u32 = undefined;
+        for (&box) |*x| x.* = kinds[r.uintLessThan(usize, kinds.len)];
+        ok(p.pyr_set_cells(ctx, &b, &.{ 6, 6, 6 }, &box));
+        if (i % 2 == 0) ctx.world.instances_gpu.capacity = 1; // Neubelegung erzwingen
+        if (i % 3 == 0) ctx.world.dag_gpu.capacity = 1;
+        ctx.g.fail_in = @intCast(i % 9);
+        const e = p.pyr_commit(ctx, null);
+        ctx.g.fail_in = null;
+        if (e != 0) {
+            failures += 1;
+            good = good and e == 4 and p.pyr_render(ctx, &cam, null, null) == 2;
+            ok(p.pyr_commit(ctx, null));
+        }
+        worst = @max(worst, mismatch(cam));
+    }
+    report("Speichermangel übersteht der Zustand", good and failures > 10 and worst < 0.004, "{d} von 60 Commits abgebrochen, danach höchstens {d:.3} % abweichend", .{ failures, worst * 100 });
+    // ungespeicherte Änderungen dürfen das Bild nicht stören
+    ok(p.pyr_set_cells(ctx, &.{ 0, 0, 0 }, &.{ 6, 6, 6 }, &(@as([216]u32, @splat(kinds[1])))));
+    ok(p.pyr_set_voxels(ctx, &.{.{ .x = 1, .y = 1, .z = 1, .material = 0 }}, 1));
+    _ = p.pyr_render(ctx, &cam, null, null);
+
+    // alles löschen: nichts darf übrig bleiben
+    @memset(cells, 0);
+    ok(p.pyr_set_cells(ctx, &.{ 0, 0, 0 }, &.{ size[0], size[1], size[2] }, cells.ptr));
+    ok(p.pyr_commit(ctx, &st));
+    report("Welt geleert", mismatch(look(.{ -20, 30, -20 }, center)) == 0 and st.instances == 0 and st.triangles == 0 and st.gpu_bytes == 0, "{d} Instanzen, {d} Dreiecke, {d} Bytes", .{ st.instances, st.triangles, st.gpu_bytes });
+    report("Grenzen", p.pyr_set_voxels(ctx, &.{.{ .x = -1, .y = 0, .z = 0, .material = 1 }}, 1) == 2 and p.pyr_remove_instance(ctx, 5) == 2, "\"{s}\"", .{p.pyr_error()});
+}
+
+fn sphere(list: *std.ArrayList([3]f32), t: ?*const [12]f32) !void {
+    const nu = 40;
+    const nv = 20;
+    for (0..nv) |j| for (0..nu) |i| {
+        var q: [4][3]f32 = undefined;
+        for (&q, [4][2]usize{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 } }) |*o, k| {
+            const a = @as(f32, @floatFromInt(i + k[0])) / nu * std.math.tau;
+            const b = @as(f32, @floatFromInt(j + k[1])) / nv * std.math.pi;
+            const s = [3]f32{ @sin(b) * @cos(a), @cos(b), @sin(b) * @sin(a) };
+            o.* = s;
+            if (t) |m| for (0..3) |c| {
+                o[c] = m[c * 4] * s[0] + m[c * 4 + 1] * s[1] + m[c * 4 + 2] * s[2] + m[c * 4 + 3];
+            };
+        }
+        for ([6]usize{ 0, 1, 2, 0, 2, 3 }) |k| try list.append(std.heap.c_allocator, q[k]);
+    };
+}
+
+fn meshes() !void {
+    for (1..256) |i| ok(p.pyr_set_material(ctx, @intCast(i), &.{ .color = .{ 0.6, 0.6, 0.6 } }));
+    // schief, gestreckt, gespiegelt
+    const t = [12]f32{ 3.0, 1.2, 0.0, 30, -0.8, 1.0, 0.5, 16, 0.3, 0.0, -4.0, 30 };
+    var soup: std.ArrayList([3]f32) = .empty;
+    defer soup.deinit(std.heap.c_allocator);
+    const mats: [2000]u8 = @splat(1);
+    const cam = look(.{ 24, 22, 14 }, .{ 30, 16, 30 });
+    var a: [w * h][4]u8 = undefined;
+    var id: u32 = 0;
+    var mesh: u32 = 0;
+    try sphere(&soup, &t);
+    ok(p.pyr_create_mesh(ctx, soup.items.ptr, @intCast(soup.items.len), null, @intCast(soup.items.len / 3), &mats, &mesh));
+    ok(p.pyr_add_instance(ctx, mesh, &.{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 }, &id));
+    ok(p.pyr_commit(ctx, null));
+    const s = p.Settings{ .bounces = 0, .flags = 2 };
+    ok(p.pyr_render(ctx, &cam, &s, null));
+    ok(p.pyr_read_image(ctx, @ptrCast(&a), @sizeOf(@TypeOf(a))));
+    const busy = p.pyr_destroy_mesh(ctx, mesh);
+    ok(p.pyr_remove_instance(ctx, id));
+    ok(p.pyr_destroy_mesh(ctx, mesh));
+    soup.clearRetainingCapacity();
+    try sphere(&soup, null);
+    ok(p.pyr_create_mesh(ctx, soup.items.ptr, @intCast(soup.items.len), null, @intCast(soup.items.len / 3), &mats, &mesh));
+    ok(p.pyr_add_instance(ctx, mesh, &.{ 1, 0, 0, 5, 0, 1, 0, 5, 0, 0, 1, 5 }, &id));
+    ok(p.pyr_commit(ctx, null));
+    ok(p.pyr_move_instance(ctx, id, &t));
+    ok(p.pyr_commit(ctx, null));
+    ok(p.pyr_render(ctx, &cam, &s, null));
+    ok(p.pyr_read_image(ctx, @ptrCast(&img), @sizeOf(@TypeOf(img))));
+    var wrong: usize = 0;
+    var differs: usize = 0;
+    for (a, img) |x, y| {
+        wrong += @intFromBool(@abs(@as(i32, x[1]) - y[1]) > 4);
+        differs += @intFromBool(@abs(@as(i32, x[1]) - a[0][1]) > 4);
+    }
+    report("schiefe Instanz wie vorverformtes Netz", wrong < w * h / 300 and differs > w * h / 50 and busy == 2, "{d} von {d} Objektpixeln weichen ab", .{ wrong, differs });
+}
+
+fn reference() !void {
+    var cell: u32 = 0;
+    const v: [4096]u8 = @splat(2);
+    ok(p.pyr_create_cell(ctx, &v, &cell));
+    var floor: [64 * 64]u32 = @splat(cell);
+    ok(p.pyr_set_cells(ctx, &.{ 0, 8, 0 }, &.{ 64, 1, 64 }, &floor));
+    var wall: [20 * 12]u32 = @splat(cell);
+    ok(p.pyr_set_cells(ctx, &.{ 20, 9, 40 }, &.{ 20, 12, 1 }, &wall));
+    ok(p.pyr_set_lights(ctx, &.{ .{ .position = .{ 27, 12, 36 }, .intensity = 9, .color = .{ 1, 0.6, 0.3 } }, .{ .position = .{ 35, 11, 33 }, .intensity = 9, .color = .{ 0.3, 0.6, 1 } } }, 2));
+    ok(p.pyr_commit(ctx, null));
+    const cam = look(.{ 24, 18, 14 }, .{ 30, 13, 36 });
+    ok(p.pyr_render_reference(ctx, &cam, null, 600));
+    const n = w * h * 3;
+    const alloc = std.heap.c_allocator;
+    const a = try alloc.alloc(f32, n);
+    defer alloc.free(a);
+    const b = try alloc.alloc(f32, n);
+    defer alloc.free(b);
+    ok(p.pyr_read_light(ctx, 1, a.ptr, n));
+    for ([_]u32{ 0, 1 }) |flags| {
+        const s = p.Settings{ .flags = flags };
+        for (0..80) |_| ok(p.pyr_render(ctx, &cam, &s, null));
+        ok(p.pyr_read_light(ctx, 0, b.ptr, n));
+        var sa: f64 = 0;
+        var sb: f64 = 0;
+        var e: f64 = 0;
+        for (a, b) |x, y| {
+            sa += x;
+            sb += y;
+            e += (x - y) * (x - y);
+        }
+        const bias = sb / sa - 1;
+        const rmse = @sqrt(e / n) / (sa / n);
+        report(if (flags == 0) "Echtzeit gegen Referenz (ReSTIR)" else "Echtzeit gegen Referenz (ohne)", @abs(bias) < 0.03 and rmse < 0.25, "Mittel {d:.2} %, RMSE {d:.1} %", .{ bias * 100, rmse * 100 });
+    }
+}
