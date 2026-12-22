@@ -15,7 +15,7 @@ const World = @import("world.zig").World;
 const Gpu = gpu.Gpu;
 
 pub const Camera = extern struct { eye: [3]f32, forward: [3]f32, up: [3]f32, fov_y: f32 };
-pub const Settings = extern struct { bounces: u32 = 2, light_samples: u32 = 4, history: u32 = 48, filter_passes: u32 = 3, flags: u32 = 0, exposure: f32 = 1, glow: f32 = 0, adapt: f32 = 0, time: f32 = 0 };
+pub const Settings = extern struct { bounces: u32 = 2, light_samples: u32 = 4, history: u32 = 48, filter_passes: u32 = 2, flags: u32 = 0, exposure: f32 = 1, glow: f32 = 0, adapt: f32 = 0, time: f32 = 0 };
 pub const RenderStats = extern struct { trace_ms: f32 = 0, filter_ms: f32 = 0 };
 pub const no_restir = 1;
 pub const reset = 2;
@@ -206,6 +206,7 @@ pub const Renderer = struct {
         p.attributes = world.attributes_gpu.ptr;
         p.dag = world.dag_gpu.ptr;
         p.root = world.root;
+        p.nodes = world.nodes_gpu.ptr;
         p.instances = world.instances_gpu.ptr;
         p.lights = world.lights_gpu.ptr;
         p.light_count = world.light_count;

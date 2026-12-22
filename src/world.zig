@@ -103,6 +103,8 @@ const Geometry = struct { accel: gpu.Accel = .{}, attributes: Ranges.Range = .{}
 /// Deckendes und Durchsichtiges (Wasser) getrennt: Schattenstrahlen sehen nur [0]
 const Pair = [2]Geometry;
 const mask_of = [2]u32{ 1, 2 };
+/// Kennzeichen eines Abschnitts in der Nummer am Dreieck
+const node_section = 1 << 23;
 
 const Cell = struct {
     /// Ganz gefüllte Zellen verdecken die Flächen ihrer Nachbarn
@@ -110,6 +112,7 @@ const Cell = struct {
     uses: u32 = 0, // Vorkommen in der Welt
     refs: u32 = 0, // Abschnitte, die `shared` instanziieren (je Instanz eins)
     handle: u32 = 0,
+    number: u32 = 0, // Platz in `nodes`, solange nicht `bare`
     shared: Pair = .{ .{}, .{} },
     state: enum { bare, queued, built } = .bare, // `shared` fehlt, ist vorgemerkt oder angelegt
 };
@@ -151,6 +154,15 @@ pub const World = struct {
     attributes_gpu: gpu.Buffer = .{},
     smooth: Ranges = .{},
     smooth_gpu: gpu.Buffer = .{},
+
+    /// Einstieg in den DAG je Abschnitt (ab 1) und danach je vernetzter Zelle: ein
+    /// Treffer beginnt dort statt an der Wurzel. Netze bleiben so gültig, wenn der DAG
+    /// aufgeräumt wird und alle Verweise sich ändern.
+    nodes: std.ArrayList(u32) = .empty,
+    nodes_dirty: std.ArrayList(u32) = .empty,
+    nodes_all: bool = true,
+    nodes_gpu: gpu.Buffer = .{},
+    numbers: Ranges = .{},
     clear: [256]bool = @splat(false), // durchsichtige Materialien
 
     slots: Ranges = .{},
@@ -190,7 +202,10 @@ pub const World = struct {
         errdefer gpa.free(sections);
         @memset(sections, .{});
         const nothing = try g.buildTriangles(&.{.{ .{ 0, 0, 0 }, .{ 1e-3, 0, 0 }, .{ 0, 1e-3, 0 } }});
-        return .{ .gpa = gpa, .g = g, .size = size, .sections_size = s, .grid_size = s, .dag = d, .sections = sections, .nothing = nothing };
+        var nodes: std.ArrayList(u32) = .empty;
+        errdefer nodes.deinit(gpa);
+        try nodes.appendNTimes(gpa, 0, n + 1);
+        return .{ .nodes = nodes, .gpa = gpa, .g = g, .size = size, .sections_size = s, .grid_size = s, .dag = d, .sections = sections, .nothing = nothing };
     }
 
     /// Unsichtbarer Platz; er liegt dort, wo er später gebraucht wird.
@@ -211,7 +226,7 @@ pub const World = struct {
         for (w.meshes.items) |*m| if (m.*) |*x| w.g.freeAccel(&x.geometry.accel);
         for (w.retired.items) |*x| w.g.freeAccel(&x.accel);
         w.g.freeAccel(&w.scene);
-        for ([_]*gpu.Buffer{ &w.dag_gpu, &w.attributes_gpu, &w.smooth_gpu, &w.instances_gpu, &w.lights_gpu, &w.grid_gpu }) |b| b.deinit(w.g);
+        for ([_]*gpu.Buffer{ &w.dag_gpu, &w.attributes_gpu, &w.smooth_gpu, &w.nodes_gpu, &w.instances_gpu, &w.lights_gpu, &w.grid_gpu }) |b| b.deinit(w.g);
         gpa.free(w.sections);
         w.dag.deinit();
         w.cells.deinit(gpa);
@@ -220,7 +235,8 @@ pub const World = struct {
         w.smooth.free.deinit(gpa);
         w.attributes.free.deinit(gpa);
         w.slots.free.deinit(gpa);
-        inline for (.{ "handles", "unused", "dirty", "instances", "instances_dirty", "meshes", "lights", "retired", "shared_list" }) |f| @field(w, f).deinit(gpa);
+        w.numbers.free.deinit(gpa);
+        inline for (.{ "nodes", "nodes_dirty", "handles", "unused", "dirty", "instances", "instances_dirty", "meshes", "lights", "retired", "shared_list" }) |f| @field(w, f).deinit(gpa);
         w.* = undefined;
     }
 
@@ -693,7 +709,7 @@ pub const World = struct {
         try w.rebuild();
         for (w.unused.items) |id| if (w.cells.getPtr(id)) |c| if (c.uses == 0 and c.refs == 0) {
             for (&c.shared) |*x| try w.drop(x);
-            c.state = .bare;
+            if (c.state == .built) try w.giveNumber(c);
         };
         try w.tidy();
         const words = w.dag.words.items;
@@ -703,6 +719,7 @@ pub const World = struct {
             try w.g.write(w.dag_gpu.ptr + w.dag_uploaded * 4, std.mem.sliceAsBytes(words[w.dag_uploaded..]));
             w.dag_uploaded = words.len;
         }
+        try w.uploadNodes();
         w.root = w.dag.root;
         w.light_count = @intCast(w.lights.items.len);
         if (w.instances_dirty.items.len != 0 or !w.ready) {
@@ -790,8 +807,49 @@ pub const World = struct {
             c.id = map.get(c.id).?;
         };
         for (w.unused.items) |*c| c.* = map.get(c.*).?;
+        // Einstiege: Abschnitte und vernetzte Zellen
+        for (w.nodes.items[1 .. w.sections.len + 1], 0..) |*k, i| {
+            const o = w.originOf(@intCast(i));
+            k.* = w.dag.nodeAt(o[0], o[1], o[2], 2);
+        }
+        var c = w.cells.iterator();
+        while (c.next()) |x| if (x.value_ptr.state != .bare) {
+            w.nodes.items[x.value_ptr.number] = x.key_ptr.*;
+        };
+        w.nodes_all = true;
         w.dag_uploaded = 0;
         w.dag_limit = @max(1 << 22, w.dag.words.items.len * 2);
+    }
+
+    fn takeNumber(w: *World, c: *Cell, id: u32) Error!void {
+        const first = w.sections.len + 1;
+        const r = w.numbers.take(1);
+        errdefer w.numbers.give(w.gpa, r) catch {};
+        const k = first + r.start;
+        if (k >= node_section) return invalid("mehr als 2^23 verschiedene Zellen", .{});
+        if (k >= w.nodes.items.len) try w.nodes.resize(w.gpa, k + 1);
+        try w.setNode(k, id);
+        c.number = @intCast(k);
+    }
+    fn giveNumber(w: *World, c: *Cell) Error!void {
+        c.state = .bare;
+        try w.numbers.give(w.gpa, .{ .start = @intCast(c.number - w.sections.len - 1), .len = 1 });
+    }
+    fn setNode(w: *World, k: usize, id: u32) Error!void {
+        try w.nodes_dirty.append(w.gpa, @intCast(k));
+        w.nodes.items[k] = id;
+    }
+
+    fn uploadNodes(w: *World) Error!void {
+        const all = std.mem.sliceAsBytes(w.nodes.items);
+        if (w.nodes_all or all.len > w.nodes_gpu.capacity or w.nodes_dirty.items.len > 256) {
+            w.nodes_all = true; // bis es gelungen ist
+            if (all.len > w.nodes_gpu.capacity) try w.nodes_gpu.reserve(w.g, all.len + all.len / 4);
+            try w.g.write(w.nodes_gpu.ptr, all);
+            w.nodes_all = false;
+        } else for (w.nodes_dirty.items) |k|
+            try w.g.write(w.nodes_gpu.ptr + @as(u64, k) * 4, std.mem.asBytes(&w.nodes.items[k]));
+        w.nodes_dirty.clearRetainingCapacity();
     }
 
     /// Netze, die gemeinsam gebaut werden. Reihenfolge: zuerst die der Abschnitte
@@ -821,7 +879,7 @@ pub const World = struct {
             b.clear();
             errdefer for (b.cells.items) |id| {
                 const c = w.cells.getPtr(id).?;
-                if (c.state == .queued) c.state = .bare;
+                if (c.state == .queued) w.giveNumber(c) catch {};
             };
             var i = w.dirty.items.len;
             while (i != 0 and b.cells.items.len < 4096 and b.flat.len() < batch_triangles) {
@@ -854,6 +912,7 @@ pub const World = struct {
         const b = &w.batch;
         try b.sections.append(gpa, index);
         const org = w.originOf(index);
+        try w.setNode(index + 1, w.dag.nodeAt(org[0], org[1], org[2], 2));
         var ids: [18 * 18 * 18]u32 = undefined;
         if (!w.gather(org, &ids)) return b.counts.appendNTimes(gpa, 0, 2);
         var solid: mesher.Grid = undefined;
@@ -880,6 +939,7 @@ pub const World = struct {
         if (water) try mesher.surface(&b.flat, gpa, &clear, &filled, 1, .{ 0, 0, 0 });
         try b.counts.append(gpa, @intCast(middle - start));
         try b.counts.append(gpa, @intCast(b.flat.len() - middle));
+        for (b.flat.attributes.items[start..]) |*x| x.material = (node_section | (index + 1)) << 8;
         w.shared_list.clearRetainingCapacity();
         if (mixed) for (0..16) |z| for (0..16) |y| for (0..16) |x| {
             const at = mesher.gridIndex(x + 1, y + 1, z + 1);
@@ -895,6 +955,7 @@ pub const World = struct {
             const c = w.cells.getPtr(u.id).?;
             c.refs += 1;
             if (c.state == .bare) {
+                try w.takeNumber(c, u.id);
                 c.state = .queued;
                 b.cells.appendAssumeCapacity(u.id);
             }
@@ -916,6 +977,8 @@ pub const World = struct {
                     k.failed = true;
                     return;
                 };
+                const number = k.w.cells.get(id).?.number;
+                for (k.mesh.attributes.items[start..]) |*x| x.material = number << 8;
                 k.counts[2 * i] = @intCast(middle - start);
                 k.counts[2 * i + 1] = @intCast(k.mesh.len() - middle);
             }

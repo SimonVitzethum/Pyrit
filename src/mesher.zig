@@ -7,7 +7,8 @@ const Allocator = std.mem.Allocator;
 
 /// Je Dreieck auf der GPU: Normale (oktaedrisch, 2 x snorm16), Material in den
 /// unteren 8 Bit, darüber Nummer + 1 seiner Eckennormalen (0 = eben).
-/// Material 0 = am Treffer im HashDAG nachschlagen.
+/// Material 0 = am Treffer im HashDAG nachschlagen; darüber steht dann der Einstieg
+/// (`World.nodes`), mit Bit 31 ein Abschnitt, sonst eine Zelle.
 pub const Attribute = extern struct { normal: u32, material: u32 };
 pub const Triangle = [3][3]f32;
 

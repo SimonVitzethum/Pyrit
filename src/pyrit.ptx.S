@@ -81,6 +81,7 @@
 #define P_BH 468
 #define P_METER 472
 #define P_ADAPT 480
+#define P_NODES 488
 
 #define CF(r, off) ld.const.f32 r, [params+off];
 #define CU(r, off) ld.const.u32 r, [params+off];
@@ -149,7 +150,7 @@
       CROSS(u0, u1, u2, a0, a1, a2, b0, b1, b2)  DOT(t2, u0, u1, u2, nx, ny, nz) \
       mov.f32 nx, t0;  mov.f32 ny, t1;  mov.f32 nz, t2;  NORMALIZE(nx, ny, nz) }
 // One hit path for every geometry. Per triangle: {normal oct16, material + smooth normals}.
-// Material 0 = ask the DAG. Leaves the true normal in n and the smooth one in s_n; both
+// Material 0 = ask the DAG; the upper bits then number the cell (or, with bit 23, section). Leaves the true normal in n and the smooth one in s_n; both
 // face the ray. MASK 1: everything but water, 3: all.
 #define CLOSEST(MASK) { .reg .u32 h_, pr, ii, on, sg_, sm, o0, o1, o2, b0_, b1_;  .reg .u64 a_;  .reg .f32 dc, sn;  .reg .pred q_; \
     TRAVERSE(ox, oy, oz, dx, dy, dz, 1e5, 1, MASK) \
@@ -161,8 +162,8 @@
     add.u32 pr, pr, ii;  CP(a_, P_ATTR)  mad.wide.u32 a_, pr, 8, a_;  ld.global.v2.u32 {on, trimat}, [a_]; \
     UNOCT16(nx, ny, nz, on) \
     mov.f32 snx, nx;  mov.f32 sny, ny;  mov.f32 snz, nz; \
-    shr.u32 sm, trimat, 8;  and.b32 trimat, trimat, 255; \
-    setp.eq.u32 q_, sm, 0;  @q_ bra FLAT; \
+    shr.u32 sm, trimat, 8;  and.b32 trimat, trimat, 255;  mov.u32 num, sm; \
+    setp.eq.u32 q_, sm, 0;  setp.eq.or.u32 q_, trimat, 0, q_;  @q_ bra FLAT; \
     { .reg .f32 bu, bv, bw, x_, y_, z_;  .reg .u32 zero_, one_;  mov.u32 zero_, 0;  mov.u32 one_, 1; \
       call (b0_), _optix_hitobject_get_attribute, (zero_);  call (b1_), _optix_hitobject_get_attribute, (one_); \
       mov.b32 bu, b0_;  mov.b32 bv, b1_;  sub.f32 bw, 1.0, bu;  sub.f32 bw, bw, bv; \
@@ -199,6 +200,9 @@
     VOXAXIS(vx, ox, nx)  VOXAXIS(vy, oy, ny)  VOXAXIS(vz, oz, nz) \
     mov.u32 mat, trimat;  setp.ne.u32 q, trimat, 0;  @q bra DAGE; \
     CP(pool, P_POOL)  mov.u32 bx, vx;  mov.u32 by, vy;  mov.u32 bz, vz;  mov.u32 att, 0; \
+    /* start at the node of the cell that was hit, not at the root */ \
+    and.b32 s, num, 0x7fffff;  CP(a, P_NODES)  mad.wide.u32 a, s, 4, a;  ld.global.u32 ptr, [a]; \
+    shr.u32 s, num, 23;  mad.lo.u32 s, s, 4, 2;  bra DAGL; \
   DAGS: CU(ptr, P_ROOT)  mov.u32 s, 12; \
   DAGL: bfe.u32 ix, vx, s, 2;  bfe.u32 t, vy, s, 2;  shl.b32 t, t, 2;  or.b32 ix, ix, t; \
     bfe.u32 t, vz, s, 2;  shl.b32 t, t, 4;  or.b32 ix, ix, t; \
@@ -269,7 +273,7 @@
     .reg .u64 a_, c_, best;  .reg .pred q_, f_; \
     CV3(x_, y_, z_, P_EYE)  sub.f32 x_, ox, x_;  sub.f32 y_, oy, y_;  sub.f32 z_, oz, z_;  DOT(k_, x_, y_, z_, x_, y_, z_) \
     mul.f32 k_, k_, 0.0069444;  max.f32 k_, k_, 1.0;  lg2.approx.f32 k_, k_;  mul.f32 k_, k_, 0.5;  cvt.rmi.u32.f32 e_, k_;  min.u32 e_, e_, 7; \
-    cvt.rn.f32.u32 k_, e_;  sub.f32 k_, 2.0, k_;  ex2.approx.f32 k_, k_;  cvt.rni.f32.f32 x_, k_;  setp.ge.f32 q_, k_, 0.9;  selp.f32 k_, x_, k_, q_; \
+    cvt.rn.f32.u32 k_, e_;  sub.f32 k_, 3.0, k_;  ex2.approx.f32 k_, k_;  cvt.rni.f32.f32 x_, k_;  setp.ge.f32 q_, k_, 0.9;  selp.f32 k_, x_, k_, q_; \
     mul.f32 x_, ox, k_;  cvt.rmi.s32.f32 cx, x_;  mul.f32 x_, oy, k_;  cvt.rmi.s32.f32 cy, x_;  mul.f32 x_, oz, k_;  cvt.rmi.s32.f32 cz, x_; \
     abs.f32 x_, nx;  abs.f32 y_, ny;  abs.f32 z_, nz;  shl.b32 e_, e_, 3; \
     max.f32 k_, x_, y_;  max.f32 k_, k_, z_; \
@@ -333,6 +337,8 @@
 
 .visible .entry __raygen__render()
 {
+    .reg .u32 num;
+    .reg .pred fresh;
     .reg .u32 px, py, pw, ph, pix, rng, nq, nid0, trimat, mat, alb8, nmir, sel, b, nb, flags, tu, ncand, w0, w1, rm, ppi, mask0;
     .reg .u32 ck0, cn0, ck1, cn1, ck2, cn2, wet;
     .reg .u64 as, a, sl0, sl1, sl2;
@@ -611,18 +617,23 @@ GHIT:
     mov.f32 a1r, ar;  mov.f32 a1g, ag;  mov.f32 a1b, ab;
     DOT(ns1, nx, ny, nz, sx, sy, sz)  max.f32 ns1, ns1, 0.0;
     CACHEFIND(sl1, ck1, f1, cn1, c1r, c1g, c1b, c1v)
-    RNDU(tu)  shr.u32 tu, tu, 24;  mov.u32 w0, 24;                 // of 256: new entries always, settled ones rarely
-    setp.lt.u32 p, cn1, 16;  @p mov.u32 w0, 96;  setp.lt.u32 p, cn1, 3;  @p mov.u32 w0, 256;
-    setp.lt.u32 p, tu, w0;
-    @!p bra GUSE;
-    // refresh the entry: sun, one torch, one more bounce
-    mov.f32 sv, 0.0;  mov.f32 sr, 0.0;  mov.f32 sg, 0.0;  mov.f32 sb, 0.0;
+    RNDU(tu)  shr.u32 tu, tu, 24;  mov.u32 w0, 12;                 // of 256: new entries always, settled ones rarely
+    setp.lt.u32 p, cn1, 16;  @p mov.u32 w0, 40;  setp.lt.u32 p, cn1, 3;  @p mov.u32 w0, 256;
+    setp.lt.u32 fresh, tu, w0;
+    // where a cell of the cache is partly in the sun, its mean would light up gaps: ask for this point
+    mov.f32 sv, c1v;
+    setp.lt.f32 p, c1v, 0.98;  setp.gt.and.f32 p, c1v, 0.02, p;  or.pred p, p, fresh;
+    @!p bra GNOSUN;
+    mov.f32 sv, 0.0;
     setp.le.f32 p, ns1, 0.0;
     @p bra GNOSUN;
     SHADOW(ox, oy, oz, sx, sy, sz, 1e5)
     @!vis bra GNOSUN;
     mov.f32 sv, 1.0;
 GNOSUN:
+    @!fresh bra GUSE;
+    // refresh the entry: sun, one torch, one more bounce
+    mov.f32 sr, 0.0;  mov.f32 sg, 0.0;  mov.f32 sb, 0.0;
     mov.f32 wsum, 0.0;  mov.f32 selp_, 0.0;  mov.u32 sel, 0;
     TORCHES(2)
     setp.le.f32 p, wsum, 0.0;
@@ -653,7 +664,7 @@ GADD2:
     add.f32 sr, sr, r0;  add.f32 sg, sg, r1;  add.f32 sb, sb, r2;
     CACHEPUT(sl1, ck1, cn1, c1r, c1g, c1b, c1v, sr, sg, sb, sv)
 GUSE:
-    mul.f32 ns1, ns1, c1v;
+    mul.f32 ns1, ns1, sv;
     fma.rn.f32 c1r, ns1, scr, c1r;  fma.rn.f32 c1g, ns1, scg, c1g;  fma.rn.f32 c1b, ns1, scb, c1b;
     mul.f32 gr, a1r, c1r;  mul.f32 gg, a1g, c1g;  mul.f32 gb, a1b, c1b;
     min.f32 gr, gr, 12.0;  min.f32 gg, gg, 12.0;  min.f32 gb, gb, 12.0;
@@ -843,7 +854,7 @@ STORE:
     fma.rn.f32 wa, ua, 0.5, wa;  fma.rn.f32 wa, va, 0.5, wa;
     cvt.rn.f32.s32 u, spx;  cvt.rn.f32.s32 v, spy;
     fma.rn.f32 c0, u, ua, wa;  fma.rn.f32 c0, v, va, c0;  mul.f32 c0, c0, z;
-    fma.rn.f32 kz, z, 0.015, 0.08;  rcp.approx.f32 kz, kz;
+    fma.rn.f32 kz, z, 0.002, 0.015;  rcp.approx.f32 kz, kz;
     mul.f32 l0, r, 0.3;  fma.rn.f32 l0, g, 0.6, l0;  fma.rn.f32 l0, b, 0.1, l0;
     max.f32 k, len, 1.0;  rcp.approx.f32 k, k;  fma.rn.f32 k, k, 4.0, 0.35;      // wide while history is short
     add.f32 x, l0, 0.05;  mul.f32 k, k, x;  rcp.approx.f32 k, k;
@@ -904,8 +915,8 @@ COMPOSE:
 #define LOAD4(r, g, b, w, BASE, x, y, W) { .reg .s32 i_;  .reg .u32 j_, q0_, q1_;  .reg .u64 a_;  mad.lo.s32 i_, y, W, x;  mov.b32 j_, i_; \
     mad.wide.u32 a_, j_, 8, BASE;  ld.global.v2.u32 {q0_, q1_}, [a_];  UNHALF2(r, g, q0_)  UNHALF2(b, w, q1_) }
 // bright pixels must not dominate an average: work on c / (1 + max c)
-#define SQUASH(r, g, b) { .reg .f32 k_;  max.f32 k_, r, g;  max.f32 k_, k_, b;  add.f32 k_, k_, 1.0;  rcp.approx.f32 k_, k_;  mul.f32 r, r, k_;  mul.f32 g, g, k_;  mul.f32 b, b, k_; }
-#define UNSQUASH(r, g, b) { .reg .f32 k_;  max.f32 k_, r, g;  max.f32 k_, k_, b;  min.f32 k_, k_, 0.9995;  sub.f32 k_, 1.0, k_;  rcp.approx.f32 k_, k_;  mul.f32 r, r, k_;  mul.f32 g, g, k_;  mul.f32 b, b, k_; }
+#define SQUASH(r, g, b) { .reg .f32 k_;  max.f32 k_, r, g;  max.f32 k_, k_, b;  fma.rn.f32 k_, k_, 0.03, 1.0;  rcp.approx.f32 k_, k_;  mul.f32 r, r, k_;  mul.f32 g, g, k_;  mul.f32 b, b, k_; }
+#define UNSQUASH(r, g, b) { .reg .f32 k_;  max.f32 k_, r, g;  max.f32 k_, k_, b;  mul.f32 k_, k_, 0.03;  min.f32 k_, k_, 0.9995;  sub.f32 k_, 1.0, k_;  rcp.approx.f32 k_, k_;  mul.f32 r, r, k_;  mul.f32 g, g, k_;  mul.f32 b, b, k_; }
 #define YCOCG(r, g, b) { .reg .f32 y_, o_, g_;  add.f32 y_, r, b;  mul.f32 y_, y_, 0.25;  sub.f32 o_, r, b;  mul.f32 o_, o_, 0.5; \
     mul.f32 g_, g, 0.5;  sub.f32 b, g_, y_;  add.f32 r, y_, g_;  mov.f32 g, o_; }
 #define UNYCOCG(y, o, g) { .reg .f32 t_, r_, b_;  sub.f32 t_, y, g;  add.f32 r_, t_, o;  sub.f32 b_, t_, o;  add.f32 o, y, g;  mov.f32 y, r_;  mov.f32 g, b_; }
@@ -923,7 +934,7 @@ COMPOSE:
     .reg .s32 sw, sh, spx, spy, i, j, x, y, qx, qy, ix, iy;
     .reg .u64 X, H, G, a;
     .reg .f32 r, g, b, w, k, ws, cr, cg, cb, m1r, m1g, m1b, m2r, m2g, m2b, jx, jy, z, zn, fx, fy, u, v, t;
-    .reg .f32 p0, p1, p2, e0, e1, e2, iw, ih, cap, pzz, hr, hg, hb, hn, hw, a0, a1, a2, a3, b0, b1, b2, b3;
+    .reg .f32 limit, p0, p1, p2, e0, e1, e2, iw, ih, cap, pzz, hr, hg, hb, hn, hw, a0, a1, a2, a3, b0, b1, b2, b3;
     .reg .pred p, q;
     PIXEL
     CP(X, P_X)  CP(H, P_HIST)  CP(G, P_G)  CF(jx, P_JX)  CF(jy, P_JY)
@@ -937,14 +948,14 @@ NX: add.s32 x, spx, i;  add.s32 y, spy, j;  CLAMPXY(x, y, sw, sh)
     add.f32 m1r, m1r, r;  add.f32 m1g, m1g, g;  add.f32 m1b, m1b, b;
     fma.rn.f32 m2r, r, r, m2r;  fma.rn.f32 m2g, g, g, m2g;  fma.rn.f32 m2b, b, b, m2b;
     cvt.rn.f32.s32 u, i;  add.f32 u, u, jx;  cvt.rn.f32.s32 v, j;  add.f32 v, v, jy;
-    mul.f32 k, u, u;  fma.rn.f32 k, v, v, k;  mul.f32 k, k, -3.3;  ex2.approx.f32 k, k;
+    mul.f32 k, u, u;  fma.rn.f32 k, v, v, k;  mul.f32 k, k, -6.0;  ex2.approx.f32 k, k;
     fma.rn.f32 cr, r, k, cr;  fma.rn.f32 cg, g, k, cg;  fma.rn.f32 cb, b, k, cb;  add.f32 ws, ws, k;
     { .reg .s32 i_;  .reg .u32 j_;  mad.lo.s32 i_, y, sw, x;  mov.b32 j_, i_;  mad.wide.u32 a, j_, 16, G;  ld.global.f32 zn, [a]; }
     setp.lt.f32 p, zn, z;  selp.f32 z, zn, z, p;  @p mov.s32 qx, x;  @p mov.s32 qy, y;
     add.s32 i, i, 1;  setp.le.s32 p, i, 1;  @p bra NX;
     add.s32 j, j, 1;  setp.le.s32 p, j, 1;  @p bra NY;
     rcp.approx.f32 ws, ws;  mul.f32 cr, cr, ws;  mul.f32 cg, cg, ws;  mul.f32 cb, cb, ws;
-    mov.f32 hn, 0.0;  mov.f32 cap, 24.0;
+    mov.f32 hn, 0.0;  mov.f32 cap, 64.0;
     CU(flags, P_FLAGS)  and.b32 tu, flags, 16;  setp.eq.u32 p, tu, 0;
     @p bra AA;
     LOAD4(cr, cg, cb, w, X, spx, spy, sw)  SQUASH(cr, cg, cb)  YCOCG(cr, cg, cb)     // anti-aliasing off
@@ -973,11 +984,13 @@ AA: and.b32 tu, flags, 8;  setp.ne.u32 p, tu, 0;
     setp.lt.f32 p, zn, pzz;  @p bra KEEP;
     cvt.rmi.s32.f32 ix, fx;  cvt.rmi.s32.f32 iy, fy;  cvt.rn.f32.s32 t, ix;  sub.f32 fx, fx, t;  cvt.rn.f32.s32 t, iy;  sub.f32 fy, fy, t;
     // every fetch between pixels softens the history a little: rely on it for fewer frames
-    sub.f32 t, 1.0, fx;  min.f32 t, t, fx;  sub.f32 u, 1.0, fy;  min.f32 u, u, fy;  add.f32 t, t, u;  mul.f32 t, t, 5.0;  min.f32 t, t, 1.0;  fma.rn.f32 cap, t, -14.0, cap;
+    sub.f32 t, 1.0, fx;  min.f32 t, t, fx;  sub.f32 u, 1.0, fy;  min.f32 u, u, fy;  add.f32 t, t, u;  mul.f32 t, t, 5.0;  min.f32 t, t, 1.0;  fma.rn.f32 cap, t, -54.0, cap;  fma.rn.f32 limit, t, -2.6, 4.0;
     // reflections in curved metal slide over the surface: short memory
     mul.wide.u32 a, pix, 16;  add.u64 a, a, G;  ld.global.u32 tu, [a+4];
     setp.eq.u32 p, tu, 0xff000001;  shr.u32 w0, tu, 24;  and.b32 w1, w0, 16;  setp.ne.u32 q, w1, 0;  setp.ne.and.u32 q, w0, 255, q;
     @p min.f32 cap, cap, 5.0;  @q min.f32 cap, cap, 5.0;
+    // seen through water: the waves move even when the camera does not
+    setp.ne.u32 p, w0, 0;  setp.ne.and.u32 p, w0, 255, p;  @p min.f32 cap, cap, 10.0;  @p min.f32 limit, limit, 1.4;
     CUBIC(a0, a1, a2, a3, fx)
     CUBIC(b0, b1, b2, b3, fy)
     mov.f32 hr, 0.0;  mov.f32 hg, 0.0;  mov.f32 hb, 0.0;  mov.f32 hn, 0.0;
@@ -989,7 +1002,7 @@ AA: and.b32 tu, flags, 8;  setp.ne.u32 p, tu, 0;
     // limit to mean +- spread of the 3x3 neighbourhood
     YCOCG(hr, hg, hb)
 #define LIMIT(h, m1, m2, cc) { .reg .f32 m_, s_, l_;  mul.f32 m_, m1, 0.11111111;  mul.f32 s_, m2, 0.11111111;  mul.f32 l_, m_, m_;  sub.f32 s_, s_, l_;  max.f32 s_, s_, 0.0; \
-    sqrt.approx.f32 s_, s_;  fma.rn.f32 s_, s_, 1.4, 0.002;  sub.f32 l_, m_, s_;  max.f32 h, h, l_;  add.f32 l_, m_, s_;  min.f32 h, h, l_; }
+    sqrt.approx.f32 s_, s_;  fma.rn.f32 s_, s_, limit, 0.002;  sub.f32 l_, m_, s_;  max.f32 h, h, l_;  add.f32 l_, m_, s_;  min.f32 h, h, l_; }
     LIMIT(hr, m1r, m2r, cr)  LIMIT(hg, m1g, m2g, cg)  LIMIT(hb, m1b, m2b, cb)
 KEEP:
     add.f32 hn, hn, 1.0;  min.f32 hn, hn, cap;  rcp.approx.f32 k, hn;
@@ -1091,7 +1104,7 @@ ML: add.u32 idx, i, first;  mad.lo.u32 x, idx, 3242174889, 0x80000000;  mul.hi.u
     PIXEL
     CP(X, P_X)  CP(B, P_BUF)
     LOAD4(r, g, b, w, X, spx, spy, sw)
-    fma.rn.f32 fx, w, -0.025, 1.15;  fma.rn.f32 fy, w, 0.1, -0.1;  min.f32 fx, fx, fy;   // more for a moving image, none without history
+    fma.rn.f32 fx, w, -0.0125, 0.8;  max.f32 fx, fx, 0.3;  fma.rn.f32 fy, w, 0.1, -0.1;  min.f32 fx, fx, fy;   // more for a moving image, none without history
     mov.f32 lr, r;  mov.f32 lg, g;  mov.f32 lb, b;  mov.f32 hr, r;  mov.f32 hg, g;  mov.f32 hb, b;  mov.f32 r1, 0.0;  mov.f32 g1, 0.0;  mov.f32 b1, 0.0;
 #define STAP(I, J) add.s32 x, spx, I;  add.s32 y, spy, J;  CLAMPXY(x, y, sw, sh)  LOAD4(r0, g0, b0, w, X, x, y, sw) \
     add.f32 r1, r1, r0;  add.f32 g1, g1, g0;  add.f32 b1, b1, b0; \

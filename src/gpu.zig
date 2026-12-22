@@ -81,7 +81,9 @@ pub const Params = extern struct {
     glow_height: u32 = 0,
     meter: Ptr = 0,
     adapt: f32 = 0,
-    pad: [7]u32 = @splat(0),
+    pad0: u32 = 0,
+    nodes: Ptr = 0,
+    pad: [4]u32 = @splat(0),
 };
 comptime {
     const at = struct {
