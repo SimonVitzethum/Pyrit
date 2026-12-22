@@ -21,6 +21,9 @@ pub fn build(b: *std.Build) void {
     b.installFile("include/pyrit.h", "include/pyrit.h");
 
     const demo = b.addExecutable(.{ .name = "pyrit-demo", .root_module = module(b, "demo/main.zig", target, optimize, ptx, lib) });
+    const options = b.addOptions();
+    options.addOption(u16, "world", b.option(u16, "world", "Kantenlänge der Demowelt in Zellen (512)") orelse 512);
+    demo.root_module.addOptions("options", options);
     b.installArtifact(demo);
     const run = b.addRunArtifact(demo);
     run.addPassthruArgs();

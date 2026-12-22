@@ -33,13 +33,13 @@ pub const Params = extern struct {
     light: Ptr = 0,
     reservoir: Ptr = 0,
     reservoir_prev: Ptr = 0,
-    filter_in: Ptr = 0,
-    filter_out: Ptr = 0,
+    in: Ptr = 0,
+    out: Ptr = 0,
     image: Ptr = 0,
     width: u32 = 0,
     height: u32 = 0,
     frame: u32 = 0,
-    bounces: u32 = 2,
+    bounces: u32 = 0,
     light_samples: u32 = 4,
     flags: u32 = 0,
     root: u32 = 0,
@@ -56,21 +56,53 @@ pub const Params = extern struct {
     prev_w: [4]f32 = @splat(0),
     sun: [4]f32 = .{ -0.697, 0.472, 0.540, 0 },
     sun_color: [4]f32 = .{ 3.6, 2.9, 2.0, 0 },
-    unused: [2]f32 = @splat(0),
+    jitter: [2]f32 = @splat(0),
     accumulation: Ptr = 0,
     instances: Ptr = 0,
     grid: [3]u32 = @splat(1),
     light_count: u32 = 0,
-    pad: [2]u32 = @splat(0),
+    sky: Ptr = 0,
+    sky_low: Ptr = 0,
+    sky_size: u32 = 0,
+    sky_low_size: u32 = 0,
+    noise: Ptr = 0,
+    cache: Ptr = 0,
+    cache_mask: u32 = 0,
+    cache_history: u32 = 64,
+    smooth: Ptr = 0,
+    time: f32 = 0,
+    exposure: f32 = 1,
+    glow: f32 = 0,
+    sun_radius: f32 = 0.0047,
+    fog: [4]f32 = .{ 0, 0, 0, 0 }, // Dichte, Abnahme je Einheit Höhe, Bezugshöhe
+    hdr: Ptr = 0,
+    glow_image: Ptr = 0,
+    glow_width: u32 = 0,
+    glow_height: u32 = 0,
+    meter: Ptr = 0,
+    adapt: f32 = 0,
+    pad: [7]u32 = @splat(0),
 };
 comptime {
-    std.debug.assert(@sizeOf(Params) == 368);
-    std.debug.assert(@offsetOf(Params, "width") == 120 and @offsetOf(Params, "eye") == 160 and @offsetOf(Params, "sun") == 288);
-    std.debug.assert(@offsetOf(Params, "accumulation") == 328 and @offsetOf(Params, "light_count") == 356);
+    const at = struct {
+        fn f(comptime name: []const u8) usize {
+            return @offsetOf(Params, name);
+        }
+    }.f;
+    std.debug.assert(@sizeOf(Params) == 512);
+    std.debug.assert(at("width") == 120 and at("eye") == 160 and at("sun") == 288 and at("jitter") == 320);
+    std.debug.assert(at("accumulation") == 328 and at("light_count") == 356 and at("sky") == 360 and at("noise") == 384);
+    std.debug.assert(at("smooth") == 408 and at("time") == 416 and at("fog") == 432 and at("hdr") == 448 and at("glow_height") == 468 and at("meter") == 472);
 }
 pub const flag_restir = 1;
 pub const flag_accumulate = 2;
+pub const flag_no_seed = 4; // Historie nicht aus dem Lichtcache vorbelegen
 pub const flag_reset = 8;
+pub const flag_no_aa = 16;
+
+pub const Program = enum(u32) { render, filter, resolve, shrink, blur, meter, finish };
+const program_count = @typeInfo(Program).@"enum".field_names.len;
+pub const Pass = struct { program: Program, width: u32, height: u32, params: Params };
 
 /// Beschleunigungsstruktur mit eigenem Speicher
 pub const Accel = struct { handle: u64 = 0, memory: Ptr = 0, bytes: usize = 0 };
@@ -83,9 +115,9 @@ pub const Gpu = struct {
     stream: cuda.CUstream = null,
     optix_context: optix.DeviceContext = null,
     module: optix.Module = null,
-    groups: [4]optix.ProgramGroup = @splat(null),
+    groups: [program_count + 2]optix.ProgramGroup = @splat(null),
     pipeline: optix.Pipeline = null,
-    sbt: [2]optix.ShaderBindingTable = undefined,
+    sbt: [program_count]optix.ShaderBindingTable = undefined,
     sbt_memory: Ptr = 0,
     params: Ptr = 0,
     events: [3]cuda.CUevent = @splat(null),
@@ -97,7 +129,7 @@ pub const Gpu = struct {
     /// nur für Tests: so viele Belegungen gelingen noch
     fail_in: ?u32 = null,
 
-    pub const max_launches = 8;
+    pub const max_launches = 16;
 
     pub fn check(g: *const Gpu, r: cuda.CUresult) Error!void {
         if (r == 0) return;
@@ -229,18 +261,18 @@ pub const Gpu = struct {
             .usesPrimitiveTypeFlags = optix.primitive_type_flags_triangle,
         };
         try g.checkOx(ft.optixModuleCreate(g.optix_context, &.{}, &po, ptx.ptr, ptx.len, &log, &n, &g.module), &log);
-        var desc: [4]optix.ProgramGroupDesc = undefined;
-        for (desc[0..2], [_][*:0]const u8{ "__raygen__render", "__raygen__filter" }) |*d, name|
-            d.* = .{ .kind = optix.program_group_kind_raygen, .u = .{ .raygen = .{ .module = g.module, .entryFunctionName = name } } };
-        desc[2] = .{ .kind = optix.program_group_kind_miss, .u = .{ .miss = .{ .module = g.module, .entryFunctionName = "__miss__ms" } } };
-        desc[3] = .{ .kind = optix.program_group_kind_hitgroup, .u = .{ .hitgroup = .{ .moduleCH = g.module, .entryFunctionNameCH = "__closesthit__ch" } } };
+        var desc: [program_count + 2]optix.ProgramGroupDesc = undefined;
+        inline for (@typeInfo(Program).@"enum".field_names, desc[0..program_count]) |name, *d|
+            d.* = .{ .kind = optix.program_group_kind_raygen, .u = .{ .raygen = .{ .module = g.module, .entryFunctionName = "__raygen__" ++ name } } };
+        desc[program_count] = .{ .kind = optix.program_group_kind_miss, .u = .{ .miss = .{ .module = g.module, .entryFunctionName = "__miss__ms" } } };
+        desc[program_count + 1] = .{ .kind = optix.program_group_kind_hitgroup, .u = .{ .hitgroup = .{ .moduleCH = g.module, .entryFunctionNameCH = "__closesthit__ch" } } };
         n = log.len;
-        try g.checkOx(ft.optixProgramGroupCreate(g.optix_context, &desc, 4, &.{}, &log, &n, &g.groups), &log);
+        try g.checkOx(ft.optixProgramGroupCreate(g.optix_context, &desc, desc.len, &.{}, &log, &n, &g.groups), &log);
         n = log.len;
-        try g.checkOx(ft.optixPipelineCreate(g.optix_context, &po, &.{ .maxTraceDepth = 1, .maxTraversableGraphDepth = 2 }, &g.groups, 4, &log, &n, &g.pipeline), &log);
+        try g.checkOx(ft.optixPipelineCreate(g.optix_context, &po, &.{ .maxTraceDepth = 1, .maxTraversableGraphDepth = 2 }, &g.groups, g.groups.len, &log, &n, &g.pipeline), &log);
         var css: c_uint = 0;
         var sub: c_uint = 0;
-        var records: [4][32]u8 align(16) = undefined;
+        var records: [program_count + 2][32]u8 align(16) = undefined;
         for (g.groups, &records) |p, *r| {
             var s = optix.StackSizes{};
             try g.checkOx(ft.optixProgramGroupGetStackSize(p, &s, g.pipeline), "");
@@ -253,22 +285,23 @@ pub const Gpu = struct {
         try g.write(g.sbt_memory, std.mem.asBytes(&records));
         for (&g.sbt, 0..) |*s, i| s.* = .{
             .raygenRecord = g.sbt_memory + 32 * i,
-            .missRecordBase = g.sbt_memory + 64,
+            .missRecordBase = g.sbt_memory + 32 * program_count,
             .missRecordStrideInBytes = 32,
             .missRecordCount = 1,
-            .hitgroupRecordBase = g.sbt_memory + 96,
+            .hitgroupRecordBase = g.sbt_memory + 32 * (program_count + 1),
             .hitgroupRecordStrideInBytes = 32,
             .hitgroupRecordCount = 1,
         };
     }
 
-    /// Startet passes[0] als Pfadverfolgung, den Rest als Filter, und wartet.
-    pub fn launch(g: *Gpu, passes: []const Params) Error![2]f32 {
-        std.debug.assert(passes.len <= max_launches);
-        try g.write(g.params, std.mem.sliceAsBytes(passes));
+    /// Startet alle Durchläufe und wartet. Zeiten: erster Durchlauf, alle weiteren.
+    pub fn launch(g: *Gpu, passes: []const Pass) Error![2]f32 {
+        var params: [max_launches]Params = undefined;
+        for (passes, params[0..passes.len]) |p, *q| q.* = p.params;
+        try g.write(g.params, std.mem.sliceAsBytes(params[0..passes.len]));
         try g.check(g.cu.cuEventRecord(g.events[0], g.stream));
         for (passes, 0..) |p, i| {
-            try g.checkOx(g.ox.ft.optixLaunch(g.pipeline, g.stream, g.params + i * @sizeOf(Params), @sizeOf(Params), &g.sbt[@intFromBool(i > 0)], p.width, p.height, 1), "");
+            try g.checkOx(g.ox.ft.optixLaunch(g.pipeline, g.stream, g.params + i * @sizeOf(Params), @sizeOf(Params), &g.sbt[@backingInt(p.program)], p.width, p.height, 1), "");
             if (i == 0) try g.check(g.cu.cuEventRecord(g.events[1], g.stream));
         }
         try g.check(g.cu.cuEventRecord(g.events[2], g.stream));

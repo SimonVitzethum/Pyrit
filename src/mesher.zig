@@ -5,7 +5,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// Je Dreieck auf der GPU: Normale (oktaedrisch, 2 x snorm16) und Material;
+/// Je Dreieck auf der GPU: Normale (oktaedrisch, 2 x snorm16), Material in den
+/// unteren 8 Bit, darüber Nummer + 1 seiner Eckennormalen (0 = eben).
 /// Material 0 = am Treffer im HashDAG nachschlagen.
 pub const Attribute = extern struct { normal: u32, material: u32 };
 pub const Triangle = [3][3]f32;
@@ -13,16 +14,19 @@ pub const Triangle = [3][3]f32;
 pub const Mesh = struct {
     triangles: std.ArrayList(Triangle) = .empty,
     attributes: std.ArrayList(Attribute) = .empty,
+    smooth: std.ArrayList([3]u32) = .empty, // Eckennormalen, leer oder je Dreieck eine
 
     pub fn deinit(m: *Mesh, gpa: Allocator) void {
         m.triangles.deinit(gpa);
         m.attributes.deinit(gpa);
+        m.smooth.deinit(gpa);
         m.* = .{};
     }
 
     pub fn clear(m: *Mesh) void {
         m.triangles.clearRetainingCapacity();
         m.attributes.clearRetainingCapacity();
+        m.smooth.clearRetainingCapacity();
     }
 
     pub fn len(m: *const Mesh) usize {

@@ -35,7 +35,7 @@ fn code(e: anyerror) c_int {
             break :blk 4;
         },
         error.Full => blk: {
-            gpu.setMessage("HashDAG erreicht die Obergrenze von 2 GB", .{});
+            gpu.setMessage("Arbeitsspeicher wird knapp: der HashDAG kann nicht weiter wachsen", .{});
             break :blk 4;
         },
         else => unreachable,
@@ -100,8 +100,14 @@ fn resize(c: *Context, width: u32, height: u32) !void {
 
 pub export fn pyr_set_material(c: *Context, index: u32, m: *const Material) c_int {
     if (index < 1 or index > 255) return bad("Material liegt nicht in 1..255");
-    if (m.kind > 1) return bad("unbekannte Materialart");
-    const w: f32 = if (m.kind == 1) 1 else if (m.emission > 1) m.emission else 0;
+    if (m.kind > 2) return bad("unbekannte Materialart");
+    if (!(m.emission >= 0)) return bad("Leuchtstärke ist negativ");
+    c.world.setClear(index, m.kind == 1) catch |e| return code(e);
+    const w: f32 = switch (m.kind) {
+        1 => -1,
+        2 => -2,
+        else => m.emission,
+    };
     return result(setMaterial(c, index, .{ m.color[0], m.color[1], m.color[2], w }));
 }
 fn setMaterial(c: *Context, index: u32, v: [4]f32) !void {
@@ -131,11 +137,11 @@ pub export fn pyr_raycast(c: *Context, origin: *const [3]f32, direction: *const 
     return 0;
 }
 
-pub export fn pyr_create_mesh(c: *Context, positions: [*]const [3]f32, vertex_count: u32, indices: ?[*]const u32, triangle_count: u32, materials: [*]const u8, out: *u32) c_int {
+pub export fn pyr_create_mesh(c: *Context, positions: [*]const [3]f32, vertex_count: u32, indices: ?[*]const u32, normals: ?[*]const [3]f32, triangle_count: u32, materials: [*]const u8, out: *u32) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
     if (indices == null and @as(u64, triangle_count) * 3 > vertex_count) return bad("zu wenige Eckpunkte");
-    out.* = c.world.createMesh(positions[0..vertex_count], if (indices) |i| i[0 .. @as(usize, triangle_count) * 3] else null, materials[0..triangle_count]) catch |e| return code(e);
+    out.* = c.world.createMesh(positions[0..vertex_count], if (indices) |i| i[0 .. @as(usize, triangle_count) * 3] else null, if (normals) |n| n[0..vertex_count] else null, materials[0..triangle_count]) catch |e| return code(e);
     return 0;
 }
 pub export fn pyr_destroy_mesh(c: *Context, mesh: u32) c_int {
@@ -165,6 +171,20 @@ pub export fn pyr_set_sun(c: *Context, direction: *const [3]f32, color: *const [
     c.r.params.sun = .{ direction[0] / l, direction[1] / l, direction[2] / l, 0 };
     c.r.params.sun_color = .{ @max(color[0], 1e-6), color[1], color[2], 0 };
     c.r.scene_changed = true;
+    return 0;
+}
+
+/// Umgebung mit size x size Bildpunkten zu je 4 Werten
+pub export fn pyr_set_environment(c: *Context, size: u32, rgba: [*]const [4]f32) c_int {
+    if (size < renderer.low_size or size > 8192 or size % renderer.low_size != 0) return bad("Umgebung: Größe muss ein Vielfaches von 64 bis 8192 sein");
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    return result(c.r.setSky(size, rgba[0 .. @as(usize, size) * size]));
+}
+
+pub export fn pyr_set_fog(c: *Context, density: f32, base_height: f32, half_height: f32) c_int {
+    if (!(density >= 0) or !(half_height > 0) or !std.math.isFinite(density + base_height)) return bad("ungültiger Nebel");
+    c.r.params.fog = .{ density, 1 / half_height, base_height, 0 };
     return 0;
 }
 
@@ -236,4 +256,6 @@ test {
     _ = dag;
     _ = @import("mesher.zig");
     _ = worldm;
+    _ = @import("noise.zig");
+    _ = @import("memory.zig");
 }

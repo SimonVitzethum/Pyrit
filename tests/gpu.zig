@@ -31,14 +31,17 @@ fn look(eye: V3, at: V3) p.Camera {
 
 /// Materialklasse je Pixel: Leuchtstoffe in Rot, Grün, Blau; 0 = Himmel
 fn classify(i: usize) u32 {
-    return if (img[i][2] > 230 and img[i][1] < 200) 1 else if (img[i][1] > 230 and img[i][2] < 200) 2 else if (img[i][0] > 230 and img[i][2] < 200) 3 else 0;
+    const x = [3]u8{ img[i][2], img[i][1], img[i][0] };
+    const top = @max(x[0], @max(x[1], x[2]));
+    if (top < 100) return 0;
+    return @intCast(1 + std.mem.indexOfScalar(u8, &x, top).?);
 }
 
 var img: [w * h][4]u8 = undefined;
 
 /// Anteil der Pixel, an denen GPU und CPU verschiedene Materialien sehen
 fn mismatch(cam: p.Camera) f64 {
-    const s = p.Settings{ .bounces = 0, .flags = 2 };
+    const s = p.Settings{ .flags = 6, .glow = 0 };
     ok(p.pyr_render(ctx, &cam, &s, null));
     ok(p.pyr_read_image(ctx, @ptrCast(&img), @sizeOf(@TypeOf(img))));
     const f = norm(cam.forward);
@@ -61,7 +64,7 @@ fn mismatch(cam: p.Camera) f64 {
 
 pub fn main() !void {
     var none: ?*p.Context = null;
-    if (p.pyr_create(&.{ .cells = .{ 0, 1, 1 }, .width = 1, .height = 1 }, &none) != 2) return error.Test;
+    if (p.pyr_create(&.{ .cells = .{ 0, 1, 1 }, .width = 1, .height = 1 }, &none) != 2) std.debug.panic("{s}", .{p.pyr_error()});
     var c: ?*p.Context = null;
     ok(p.pyr_create(&.{ .cells = size, .width = 64, .height = 64 }, &c));
     ctx = c.?;
@@ -83,9 +86,11 @@ fn voxels() !void {
     for (1..256) |i| {
         var color: [3]f32 = @splat(0);
         color[(i - 1) % 3] = 1;
-        ok(p.pyr_set_material(ctx, @intCast(i), &.{ .color = color, .emission = 30 }));
+        ok(p.pyr_set_material(ctx, @intCast(i), &.{ .color = color, .emission = 2 }));
     }
     ok(p.pyr_set_sun(ctx, &.{ 0, 1, 0 }, &.{ 0, 0, 0 }));
+    const night: [64 * 64][4]f32 = @splat(@splat(0));
+    ok(p.pyr_set_environment(ctx, 64, &night));
     ok(p.pyr_commit(ctx, null));
     const center = V3{ 40, 24, 36 };
     report("leere Welt", mismatch(look(.{ -20, 30, -20 }, center)) == 0, "", .{});
@@ -227,10 +232,10 @@ fn meshes() !void {
     var id: u32 = 0;
     var mesh: u32 = 0;
     try sphere(&soup, &t);
-    ok(p.pyr_create_mesh(ctx, soup.items.ptr, @intCast(soup.items.len), null, @intCast(soup.items.len / 3), &mats, &mesh));
+    ok(p.pyr_create_mesh(ctx, soup.items.ptr, @intCast(soup.items.len), null, null, @intCast(soup.items.len / 3), &mats, &mesh));
     ok(p.pyr_add_instance(ctx, mesh, &.{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 }, &id));
     ok(p.pyr_commit(ctx, null));
-    const s = p.Settings{ .bounces = 0, .flags = 2 };
+    const s = p.Settings{ .flags = 6, .glow = 0 };
     ok(p.pyr_render(ctx, &cam, &s, null));
     ok(p.pyr_read_image(ctx, @ptrCast(&a), @sizeOf(@TypeOf(a))));
     const busy = p.pyr_destroy_mesh(ctx, mesh);
@@ -238,7 +243,7 @@ fn meshes() !void {
     ok(p.pyr_destroy_mesh(ctx, mesh));
     soup.clearRetainingCapacity();
     try sphere(&soup, null);
-    ok(p.pyr_create_mesh(ctx, soup.items.ptr, @intCast(soup.items.len), null, @intCast(soup.items.len / 3), &mats, &mesh));
+    ok(p.pyr_create_mesh(ctx, soup.items.ptr, @intCast(soup.items.len), null, null, @intCast(soup.items.len / 3), &mats, &mesh));
     ok(p.pyr_add_instance(ctx, mesh, &.{ 1, 0, 0, 5, 0, 1, 0, 5, 0, 0, 1, 5 }, &id));
     ok(p.pyr_commit(ctx, null));
     ok(p.pyr_move_instance(ctx, id, &t));
@@ -265,7 +270,7 @@ fn reference() !void {
     ok(p.pyr_set_lights(ctx, &.{ .{ .position = .{ 27, 12, 36 }, .intensity = 9, .color = .{ 1, 0.6, 0.3 } }, .{ .position = .{ 35, 11, 33 }, .intensity = 9, .color = .{ 0.3, 0.6, 1 } } }, 2));
     ok(p.pyr_commit(ctx, null));
     const cam = look(.{ 24, 18, 14 }, .{ 30, 13, 36 });
-    ok(p.pyr_render_reference(ctx, &cam, null, 600));
+    ok(p.pyr_render_reference(ctx, &cam, &.{ .bounces = 12 }, 600));
     const n = w * h * 3;
     const alloc = std.heap.c_allocator;
     const a = try alloc.alloc(f32, n);

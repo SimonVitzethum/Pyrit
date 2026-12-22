@@ -1,20 +1,30 @@
 //! Bildpuffer und Ablauf eines Frames.
 //!
-//! Durchlauf 0 verfolgt Pfade und mischt mit dem reprojizierten Vorgängerbild;
-//! danach glätten Filterdurchläufe mit wachsender Schrittweite, der letzte setzt
-//! das Bild zusammen. Das Ergebnis des ersten Filters ist die Historie des
-//! nächsten Frames.
+//! render   verfolgt Pfade und mischt mit dem reprojizierten Vorgängerbild
+//! filter   glättet das Licht mit wachsender Schrittweite; der letzte Durchlauf setzt
+//!          das Bild zusammen, das Ergebnis des ersten ist die Historie des nächsten
+//! resolve  zeitliche Kantenglättung
+//! shrink, blur  Schein um Helles, nur auf Wunsch
+//! meter    misst die Helligkeit, wenn sich die Belichtung anpassen soll
+//! finish   Schärfe, Belichtung, Tonwertkurve
 
 const std = @import("std");
 const gpu = @import("gpu.zig");
+const noise = @import("noise.zig");
 const World = @import("world.zig").World;
 const Gpu = gpu.Gpu;
 
 pub const Camera = extern struct { eye: [3]f32, forward: [3]f32, up: [3]f32, fov_y: f32 };
-pub const Settings = extern struct { bounces: u32 = 2, light_samples: u32 = 4, history: u32 = 48, filter_passes: u32 = 3, flags: u32 = 0 };
+pub const Settings = extern struct { bounces: u32 = 2, light_samples: u32 = 4, history: u32 = 48, filter_passes: u32 = 3, flags: u32 = 0, exposure: f32 = 1, glow: f32 = 0, adapt: f32 = 0, time: f32 = 0 };
 pub const RenderStats = extern struct { trace_ms: f32 = 0, filter_ms: f32 = 0 };
 pub const no_restir = 1;
 pub const reset = 2;
+pub const no_aa = 4;
+
+/// Einträge im Lichtcache, je 16 Byte
+const cache_entries = 1 << 21;
+/// Kantenlänge der groben Umgebung für Streulicht
+pub const low_size = 64;
 
 const V3 = @Vector(3, f32);
 fn dot(a: V3, b: V3) f32 {
@@ -36,6 +46,15 @@ pub const Renderer = struct {
     light: [4]gpu.Ptr = .{ 0, 0, 0, 0 }, // [2], [3]: Historie
     image: gpu.Ptr = 0,
     accumulation: gpu.Ptr = 0,
+    hdr: gpu.Ptr = 0,
+    resolved: [2]gpu.Ptr = .{ 0, 0 },
+    glow: [2]gpu.Ptr = .{ 0, 0 },
+    meter: gpu.Ptr = 0,
+    noise: gpu.Ptr = 0,
+    cache: gpu.Ptr = 0,
+    sky: gpu.Ptr = 0,
+    sky_low: gpu.Ptr = 0,
+    settle: u32 = 0, // so viele Bilder lang lernt der Lichtcache noch schnell um
     fresh: bool = true, // keine brauchbare Historie
     scene_changed: bool = false,
     lights_changed: bool = false,
@@ -44,19 +63,36 @@ pub const Renderer = struct {
         var r = Renderer{ .g = g };
         errdefer r.deinit();
         r.palette = try g.allocZero(256 * 16);
+        const air = [4]f32{ 0.35, 0.33, 0.30, -3 };
+        try g.write(r.palette, std.mem.asBytes(&air));
+        var blue: [noise.size * noise.size][2]f32 = undefined;
+        noise.blue(&blue);
+        r.noise = try g.alloc(@sizeOf(@TypeOf(blue)));
+        try g.write(r.noise, std.mem.sliceAsBytes(&blue));
+        r.meter = try g.allocZero(4);
+        r.cache = try g.allocZero(cache_entries * 16);
+        var plain: [low_size * low_size][4]f32 = undefined; // schlichter Himmel, bis einer gesetzt wird
+        for (&plain, 0..) |*p, i| {
+            const y = @max(0, octahedral(low_size, i)[1]);
+            p.* = .{ 0.8 - 0.55 * @sqrt(y), 0.82 - 0.37 * @sqrt(y), 0.98 - 0.02 * @sqrt(y), 1 };
+        }
+        try r.setSky(low_size, &plain);
         try r.resize(width, height);
         return r;
     }
 
     pub fn deinit(r: *Renderer) void {
         r.freeImages();
-        r.g.free(&r.palette);
+        for ([_]*gpu.Ptr{ &r.palette, &r.noise, &r.meter, &r.cache, &r.sky, &r.sky_low }) |p| r.g.free(p);
     }
 
     fn freeImages(r: *Renderer) void {
         for (&r.guide) |*p| r.g.free(p);
         for (&r.reservoir) |*p| r.g.free(p);
         for (&r.light) |*p| r.g.free(p);
+        for (&r.resolved) |*p| r.g.free(p);
+        for (&r.glow) |*p| r.g.free(p);
+        r.g.free(&r.hdr);
         r.g.free(&r.image);
         r.g.free(&r.accumulation);
         r.params.width = 0;
@@ -70,10 +106,60 @@ pub const Renderer = struct {
         for (&r.guide) |*p| p.* = try r.g.allocZero(n * 16);
         for (&r.reservoir) |*p| p.* = try r.g.allocZero(n * 8);
         for (&r.light) |*p| p.* = try r.g.allocZero(n * 8);
+        for (&r.resolved) |*p| p.* = try r.g.allocZero(n * 8);
+        r.params.glow_width = (width + 7) / 8;
+        r.params.glow_height = (height + 7) / 8;
+        for (&r.glow) |*p| p.* = try r.g.allocZero(@as(usize, r.params.glow_width) * r.params.glow_height * 8);
+        r.hdr = try r.g.allocZero(n * 8);
         r.image = try r.g.allocZero(n * 4);
         r.params.width = width;
         r.params.height = height;
         r.fresh = true;
+    }
+
+    /// Umgebung als oktaedrische Karte, oben in der Mitte; Alpha = Anteil der
+    /// Sonnenscheibe, der durchkommt. Streulicht liest eine gemittelte Fassung.
+    pub fn setSky(r: *Renderer, size: u32, map: []const [4]f32) !void {
+        const k = size / low_size;
+        var low: [low_size * low_size][4]f16 = undefined;
+        for (&low, 0..) |*p, i| {
+            var sum: @Vector(4, f32) = @splat(0);
+            for (0..k) |y| for (map[(i / low_size * k + y) * size + i % low_size * k ..][0..k]) |x| {
+                sum += x;
+            };
+            p.* = toHalf(sum / @as(@Vector(4, f32), @splat(@floatFromInt(k * k))));
+        }
+        var full = try r.g.alloc(map.len * 8);
+        errdefer r.g.free(&full);
+        var row: [256][4]f16 = undefined;
+        var at: usize = 0;
+        while (at < map.len) : (at += row.len) {
+            const n = @min(row.len, map.len - at);
+            for (row[0..n], map[at..][0..n]) |*q, x| q.* = toHalf(x);
+            try r.g.write(full + at * 8, std.mem.sliceAsBytes(row[0..n]));
+        }
+        if (r.sky_low == 0) r.sky_low = try r.g.alloc(@sizeOf(@TypeOf(low)));
+        try r.g.write(r.sky_low, std.mem.sliceAsBytes(&low));
+        r.g.free(&r.sky);
+        r.sky = full;
+        r.params.sky_size = size;
+        r.scene_changed = true;
+    }
+
+    fn toHalf(v: @Vector(4, f32)) [4]f16 {
+        return @as(@Vector(4, f16), @floatCast(@min(v, @as(@Vector(4, f32), @splat(60000)))));
+    }
+
+    /// Richtung zum Bildpunkt i einer oktaedrischen Karte
+    fn octahedral(size: u32, i: usize) [3]f32 {
+        const n: f32 = @floatFromInt(size);
+        const a = (@as(f32, @floatFromInt(i % size)) + 0.5) / n * 2 - 1;
+        const b = (@as(f32, @floatFromInt(i / size)) + 0.5) / n * 2 - 1;
+        const y = 1 - @abs(a) - @abs(b);
+        const x = if (y < 0) std.math.copysign(1 - @abs(b), a) else a;
+        const z = if (y < 0) std.math.copysign(1 - @abs(a), b) else b;
+        const l = @sqrt(x * x + y * y + z * z);
+        return .{ x / l, y / l, z / l };
     }
 
     fn setCamera(r: *Renderer, c: *const Camera) !void {
@@ -105,7 +191,7 @@ pub const Renderer = struct {
     }
 
     fn prepare(r: *Renderer, world: *const World, c: *const Camera, s: *const Settings) !gpu.Params {
-        if (s.bounces > 16 or s.light_samples < 1 or s.light_samples > 64 or s.history < 1 or s.history > 1024 or s.filter_passes < 2 or s.filter_passes > 6) {
+        if (s.bounces > 16 or s.light_samples < 1 or s.light_samples > 64 or s.history < 1 or s.history > 1024 or s.filter_passes < 2 or s.filter_passes > 6 or !std.math.isFinite(s.exposure + s.glow + s.adapt + s.time)) {
             gpu.setMessage("Einstellungen außerhalb der erlaubten Bereiche", .{});
             return error.Invalid;
         }
@@ -126,6 +212,22 @@ pub const Renderer = struct {
         p.light_grid = world.grid_gpu.ptr;
         p.grid = world.grid_size;
         p.palette = r.palette;
+        p.smooth = world.smooth_gpu.ptr;
+        p.noise = r.noise;
+        p.cache = r.cache;
+        p.cache_mask = cache_entries - 1;
+        p.sky = r.sky;
+        p.sky_low = r.sky_low;
+        p.sky_low_size = low_size;
+        p.hdr = r.hdr;
+        p.exposure = s.exposure;
+        p.glow = s.glow;
+        p.adapt = s.adapt;
+        p.meter = r.meter;
+        p.time = s.time;
+        // jedes Bild blickt durch eine andere Stelle des Pixels
+        const i = p.frame % 16 + 1;
+        p.jitter = if (s.flags & no_aa != 0) .{ 0, 0 } else .{ halton(i, 2) - 0.5, halton(i, 3) - 0.5 };
         p.bounces = s.bounces;
         p.light_samples = s.light_samples;
         const k = p.frame & 1;
@@ -140,25 +242,69 @@ pub const Renderer = struct {
         return p.*;
     }
 
-    pub fn render(r: *Renderer, world: *const World, c: *const Camera, s: *const Settings) !RenderStats {
-        var passes: [Gpu.max_launches]gpu.Params = undefined;
-        passes[0] = try r.prepare(world, c, s);
-        // Nach Änderungen gilt altes Licht nur noch wenig, alte Lichtauswahl gar nicht
-        passes[0].max_history = if (r.scene_changed or r.lights_changed) @min(s.history, 8) else s.history;
-        passes[0].flags = @as(u32, if (s.flags & no_restir == 0 and !r.lights_changed) gpu.flag_restir else 0) |
-            @as(u32, if (r.fresh or s.flags & reset != 0) gpu.flag_reset else 0);
-        const k = passes[0].frame & 1;
-        for (passes[1..][0..s.filter_passes], 0..) |*q, i| {
-            q.* = passes[0];
-            q.step = @as(u32, 1) << @intCast(i);
-            q.last = @intFromBool(i + 1 == s.filter_passes);
-            q.filter_in = r.light[if (i == 0) 0 else if (i == 1) 2 + k else i & 1];
-            q.filter_out = r.light[if (i == 0) 2 + k else (i & 1) ^ 1];
+    fn halton(index: u32, base: u32) f32 {
+        var f: f32 = 1;
+        var x: f32 = 0;
+        var i = index;
+        while (i != 0) : (i /= base) {
+            f /= @floatFromInt(base);
+            x += f * @as(f32, @floatFromInt(i % base));
         }
-        const t = try r.g.launch(passes[0 .. 1 + s.filter_passes]);
+        return x;
+    }
+
+    pub fn render(r: *Renderer, world: *const World, c: *const Camera, s: *const Settings) !RenderStats {
+        var p = try r.prepare(world, c, s);
+        // Nach Änderungen gilt altes Licht nur noch wenig, alte Lichtauswahl gar nicht
+        if (r.scene_changed or r.lights_changed) r.settle = 16;
+        p.max_history = if (r.scene_changed or r.lights_changed) @min(s.history, 8) else s.history;
+        p.cache_history = if (r.settle != 0) 8 else 64;
+        p.flags = @as(u32, if (s.flags & no_restir == 0 and !r.lights_changed) gpu.flag_restir else 0) |
+            @as(u32, if (r.fresh or s.flags & reset != 0) gpu.flag_reset else 0) |
+            @as(u32, if (s.flags & no_aa != 0) gpu.flag_no_aa else 0);
+        const k = p.frame & 1;
+        var passes: [Gpu.max_launches]gpu.Pass = undefined;
+        var n: usize = 0;
+        const add = struct {
+            fn f(list: []gpu.Pass, at: *usize, program: gpu.Program, q: gpu.Params) void {
+                const small = program == .shrink or program == .blur;
+                const one = program == .meter;
+                list[at.*] = .{ .program = program, .width = if (one) 1 else if (small) q.glow_width else q.width, .height = if (one) 1 else if (small) q.glow_height else q.height, .params = q };
+                at.* += 1;
+            }
+        }.f;
+        add(&passes, &n, .render, p);
+        for (0..s.filter_passes) |i| {
+            p.step = @as(u32, 1) << @intCast(i);
+            p.last = @intFromBool(i + 1 == s.filter_passes);
+            p.in = r.light[if (i == 0) 0 else if (i == 1) 2 + k else i & 1];
+            p.out = r.light[if (i == 0) 2 + k else (i & 1) ^ 1];
+            add(&passes, &n, .filter, p);
+        }
+        p.in = r.hdr;
+        p.history = r.resolved[k ^ 1];
+        p.out = r.resolved[k];
+        add(&passes, &n, .resolve, p);
+        if (s.glow > 0) {
+            p.in = r.resolved[k];
+            p.out = r.glow[0];
+            add(&passes, &n, .shrink, p);
+            for (0..3) |i| {
+                p.step = @as(u32, 1) << @intCast(i);
+                p.in = r.glow[i & 1];
+                p.out = r.glow[(i & 1) ^ 1];
+                add(&passes, &n, .blur, p);
+            }
+        }
+        if (s.adapt > 0) add(&passes, &n, .meter, p);
+        p.in = r.resolved[k];
+        p.glow_image = r.glow[1];
+        add(&passes, &n, .finish, p);
+        const t = try r.g.launch(passes[0..n]);
         r.fresh = false;
         r.scene_changed = false;
         r.lights_changed = false;
+        r.settle -|= 1;
         return .{ .trace_ms = t[0], .filter_ms = t[1] };
     }
 
@@ -169,9 +315,9 @@ pub const Renderer = struct {
         r.fresh = true;
         for (0..frames) |_| {
             var p = try r.prepare(world, c, s);
-            p.flags = gpu.flag_accumulate | gpu.flag_reset;
+            p.flags = gpu.flag_accumulate | gpu.flag_reset | gpu.flag_no_seed;
             p.max_history = 1;
-            _ = try r.g.launch(&.{p});
+            _ = try r.g.launch(&.{.{ .program = .render, .width = p.width, .height = p.height, .params = p }});
         }
     }
 

@@ -91,24 +91,29 @@ const Ranges = struct {
 };
 
 /// Netz auf der GPU: Struktur und Bereich in der Attributtabelle
-const Geometry = struct { accel: gpu.Accel = .{}, attributes: Ranges.Range = .{} };
+const Geometry = struct { accel: gpu.Accel = .{}, attributes: Ranges.Range = .{}, smooth: Ranges.Range = .{} };
+/// Deckendes und Durchsichtiges (Wasser) getrennt: Schattenstrahlen sehen nur [0]
+const Pair = [2]Geometry;
+const mask_of = [2]u32{ 1, 2 };
 
 const Cell = struct {
-    solid: bool,
+    /// Ganz gefüllte Zellen verdecken die Flächen ihrer Nachbarn
+    kind: enum { mixed, solid, clear },
     uses: u32 = 0, // Vorkommen in der Welt
     refs: u32 = 0, // Abschnitte, die `shared` instanziieren (je Instanz eins)
     handle: u32 = 0,
-    shared: Geometry = .{},
+    shared: Pair = .{ .{}, .{} },
+    built: bool = false, // `shared` ist angelegt
 };
 
 const Section = struct {
-    geometry: Geometry = .{},
+    geometry: Pair = .{ .{}, .{} },
     instances: Ranges.Range = .{},
     shared: []u32 = &.{}, // Zellen, deren gemeinsames Netz benutzt wird
     dirty: bool = false,
 };
 
-const FreeMesh = struct { geometry: Geometry, instances: u32 = 0 };
+const FreeMesh = struct { geometry: Geometry, mask: u32, instances: u32 = 0 };
 
 pub const World = struct {
     gpa: Allocator,
@@ -132,6 +137,9 @@ pub const World = struct {
 
     attributes: Ranges = .{},
     attributes_gpu: gpu.Buffer = .{},
+    smooth: Ranges = .{},
+    smooth_gpu: gpu.Buffer = .{},
+    clear: [256]bool = @splat(false), // durchsichtige Materialien
 
     slots: Ranges = .{},
     instances: std.ArrayList(optix.Instance) = .empty,
@@ -148,7 +156,7 @@ pub const World = struct {
     grid_size: [3]u32,
     grid_gpu: gpu.Buffer = .{},
 
-    mesh: mesher.Mesh = .{}, // Arbeitsspeicher
+    mesh: [2]mesher.Mesh = .{ .{}, .{} }, // Arbeitsspeicher
     shared_list: std.ArrayList(u32) = .empty,
     shared_at: std.ArrayList([3]f32) = .empty,
 
@@ -170,20 +178,21 @@ pub const World = struct {
     pub fn deinit(w: *World) void {
         const gpa = w.gpa;
         for (w.sections) |*s| {
-            w.g.freeAccel(&s.geometry.accel);
+            for (&s.geometry) |*x| w.g.freeAccel(&x.accel);
             gpa.free(s.shared);
         }
         var it = w.cells.valueIterator();
-        while (it.next()) |c| w.g.freeAccel(&c.shared.accel);
+        while (it.next()) |c| for (&c.shared) |*x| w.g.freeAccel(&x.accel);
         for (w.meshes.items) |*m| if (m.*) |*x| w.g.freeAccel(&x.geometry.accel);
         for (w.retired.items) |*x| w.g.freeAccel(&x.accel);
         w.g.freeAccel(&w.scene);
-        for ([_]*gpu.Buffer{ &w.dag_gpu, &w.attributes_gpu, &w.instances_gpu, &w.lights_gpu, &w.grid_gpu }) |b| b.deinit(w.g);
+        for ([_]*gpu.Buffer{ &w.dag_gpu, &w.attributes_gpu, &w.smooth_gpu, &w.instances_gpu, &w.lights_gpu, &w.grid_gpu }) |b| b.deinit(w.g);
         gpa.free(w.sections);
         w.dag.deinit();
         w.cells.deinit(gpa);
         w.placed.deinit(gpa);
-        w.mesh.deinit(gpa);
+        for (&w.mesh) |*m| m.deinit(gpa);
+        w.smooth.free.deinit(gpa);
         w.attributes.free.deinit(gpa);
         w.slots.free.deinit(gpa);
         inline for (.{ "handles", "unused", "dirty", "instances", "instances_dirty", "meshes", "lights", "retired", "shared_list", "shared_at" }) |f| @field(w, f).deinit(gpa);
@@ -206,8 +215,27 @@ pub const World = struct {
 
     fn cell(w: *World, id: u32) Error!*Cell {
         const e = try w.cells.getOrPut(w.gpa, id);
-        if (!e.found_existing) e.value_ptr.* = .{ .solid = w.dag.isSolid(id) };
+        if (!e.found_existing) e.value_ptr.* = .{ .kind = w.classify(id) };
         return e.value_ptr;
+    }
+
+    fn classify(w: *const World, id: u32) @FieldType(Cell, "kind") {
+        var v: dagm.Voxels = undefined;
+        w.dag.readCell(id, &v);
+        var solid = true;
+        var clear = true;
+        for (v) |m| {
+            solid = solid and m != 0 and !w.clear[m];
+            clear = clear and w.clear[m];
+        }
+        return if (solid) .solid else if (clear) .clear else .mixed;
+    }
+
+    /// Ob ein Material durchsichtig ist, bestimmt die Netze; es muss vor den Voxeln feststehen.
+    pub fn setClear(w: *World, material: u32, clear: bool) Error!void {
+        if (w.clear[material] == clear) return;
+        if (w.cells.count() != 0 or w.placed.count() != 0) return invalid("Wasser muss festgelegt sein, bevor es Zellen oder Netze gibt", .{});
+        w.clear[material] = clear;
     }
 
     fn inside(w: *const World, p: [3]i32, scale: i32) bool {
@@ -420,6 +448,15 @@ pub const World = struct {
         x.attributes = w.attributes.take(@intCast(m.len()));
         errdefer w.attributes.give(w.gpa, x.attributes) catch {};
         try w.attributes_gpu.grow(w.g, @as(usize, w.attributes.end) * 8);
+        if (m.smooth.items.len != 0) {
+            x.smooth = w.smooth.take(@intCast(m.smooth.items.len));
+            errdefer w.smooth.give(w.gpa, x.smooth) catch {};
+            if (w.smooth.end >= 1 << 24) return invalid("mehr als 2^24 Dreiecke mit Eckennormalen", .{});
+            try w.smooth_gpu.grow(w.g, @as(usize, w.smooth.end) * 12);
+            try w.g.write(w.smooth_gpu.ptr + @as(u64, x.smooth.start) * 12, std.mem.sliceAsBytes(m.smooth.items));
+            for (m.attributes.items, 1..) |*a, i| a.material |= (x.smooth.start + @as(u32, @intCast(i))) << 8;
+        }
+        errdefer w.smooth.give(w.gpa, x.smooth) catch {};
         try w.g.write(w.attributes_gpu.ptr + @as(u64, x.attributes.start) * 8, std.mem.sliceAsBytes(m.attributes.items));
         return x;
     }
@@ -427,29 +464,43 @@ pub const World = struct {
     fn drop(w: *World, x: *Geometry) Error!void {
         w.g.freeAccel(&x.accel);
         try w.attributes.give(w.gpa, x.attributes);
+        try w.smooth.give(w.gpa, x.smooth);
         x.* = .{};
     }
 
-    pub fn createMesh(w: *World, positions: []const [3]f32, indices: ?[]const u32, materials: []const u8) Error!u32 {
-        w.mesh.clear();
+    pub fn createMesh(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u8) Error!u32 {
+        const mesh = &w.mesh[0];
+        mesh.clear();
+        var mask: u32 = 0;
         for (materials, 0..) |m, i| {
             var t: mesher.Triangle = undefined;
-            for (&t, 0..) |*p, k| {
+            var corner: [3]u32 = undefined;
+            for (&t, &corner, 0..) |*p, *c, k| {
                 const v = if (indices) |x| x[i * 3 + k] else i * 3 + k;
                 if (v >= positions.len) return invalid("Index {d} liegt nicht im Netz", .{v});
                 p.* = positions[v];
+                if (normals) |q| {
+                    const s = @abs(q[v][0]) + @abs(q[v][1]) + @abs(q[v][2]);
+                    if (!(s > 0) or !std.math.isFinite(s)) return invalid("Normale {d} ist ungültig", .{v});
+                    c.* = mesher.packNormal(q[v]);
+                }
             }
             if (m == 0) return invalid("Material 0 ist Luft", .{});
-            try w.mesh.add(w.gpa, t, m);
+            const before = mesh.len();
+            try mesh.add(w.gpa, t, m);
+            if (mesh.len() == before) continue; // entartet
+            if (normals != null) try mesh.smooth.append(w.gpa, corner);
+            mask |= mask_of[@intFromBool(w.clear[m])];
         }
-        if (w.mesh.len() == 0) return invalid("Netz ohne Fläche", .{});
+        if (mask == 3) return invalid("Wasser und anderes Material brauchen getrennte Netze", .{});
+        if (mesh.len() == 0) return invalid("Netz ohne Fläche", .{});
         const i = for (w.meshes.items, 0..) |m, i| {
             if (m == null) break i;
         } else blk: {
             try w.meshes.append(w.gpa, null);
             break :blk w.meshes.items.len - 1;
         };
-        w.meshes.items[i] = .{ .geometry = try w.upload(&w.mesh) }; // bei Fehler bleibt der Platz leer
+        w.meshes.items[i] = .{ .geometry = try w.upload(mesh), .mask = mask }; // bei Fehler bleibt der Platz leer
         return @intCast(i);
     }
 
@@ -478,7 +529,7 @@ pub const World = struct {
         const r = try w.takeSlots(1);
         errdefer w.giveSlots(r) catch {};
         try w.placed.put(w.gpa, r.start, mesh);
-        w.instances.items[r.start] = .{ .transform = transform.*, .instanceId = m.geometry.attributes.start | flag, .traversableHandle = m.geometry.accel.handle };
+        w.instances.items[r.start] = .{ .transform = transform.*, .instanceId = m.geometry.attributes.start | flag, .visibilityMask = m.mask, .traversableHandle = m.geometry.accel.handle };
         m.instances += 1;
         return r.start;
     }
@@ -587,7 +638,8 @@ pub const World = struct {
             out.stats.sections += 1;
         }
         for (w.unused.items) |id| if (w.cells.getPtr(id)) |c| if (c.uses == 0 and c.refs == 0) {
-            try w.drop(&c.shared);
+            for (&c.shared) |*x| try w.drop(x);
+            c.built = false;
         };
         try w.tidy();
         const words = w.dag.words.items;
@@ -636,13 +688,16 @@ pub const World = struct {
         for (w.unused.items) |id| {
             const c = w.cells.getPtr(id) orelse continue;
             if (c.uses != 0) continue;
-            if (c.refs != 0 or c.shared.accel.handle != 0) { // noch in der sichtbaren Szene
+            if (c.refs != 0 or c.built) { // noch in der sichtbaren Szene
                 w.unused.items[kept] = id;
                 kept += 1;
             } else if (c.handle == 0) _ = w.cells.remove(id);
         }
         w.unused.shrinkRetainingCapacity(kept);
-        if (w.dag.words.items.len > w.dag_limit) try w.collect();
+        if (w.dag.words.items.len > w.dag_limit) w.collect() catch {
+            // kein Platz für die Kopie: später erneut versuchen
+            w.dag_limit = w.dag.words.items.len + w.dag.words.items.len / 4;
+        };
     }
 
     /// Räumt nicht mehr erreichbare DAG-Knoten weg; alle Verweise ändern sich.
@@ -675,7 +730,7 @@ pub const World = struct {
     fn rebuild(w: *World, index: u32) Error!void {
         const gpa = w.gpa;
         const s = &w.sections[index];
-        try w.drop(&s.geometry);
+        for (&s.geometry) |*x| try w.drop(x);
         try w.giveSlots(s.instances);
         s.instances = .{};
         for (s.shared) |id| {
@@ -691,66 +746,94 @@ pub const World = struct {
         var ids: [18 * 18 * 18]u32 = undefined;
         if (!w.gather(org, &ids)) return;
         var solid: mesher.Grid = undefined;
+        var clear: mesher.Grid = undefined;
+        var filled: mesher.Grid = undefined;
         var last: u32 = 0;
-        var last_solid = false;
-        var partial = false;
-        for (&solid, ids) |*f, id| {
+        var kind: ?@FieldType(Cell, "kind") = null;
+        var mixed = false;
+        var water = false;
+        for (&solid, &clear, &filled, ids) |*a, *b, *c, id| {
             if (id != last) {
                 last = id;
-                last_solid = id != 0 and w.cells.get(id).?.solid;
+                kind = if (id == 0) null else w.cells.get(id).?.kind;
             }
-            f.* = last_solid;
-            partial = partial or (id != 0 and !last_solid);
+            a.* = kind == .solid;
+            b.* = kind == .clear;
+            c.* = a.* or b.*;
+            mixed = mixed or kind == .mixed;
+            water = water or b.*;
         }
-        w.mesh.clear();
+        for (&w.mesh) |*m| m.clear();
         w.shared_list.clearRetainingCapacity();
         w.shared_at.clearRetainingCapacity();
-        try mesher.surface(&w.mesh, gpa, &solid, &solid, 1, .{ 0, 0, 0 });
-        if (partial) for (0..16) |z| for (0..16) |y| for (0..16) |x| {
+        try mesher.surface(&w.mesh[0], gpa, &solid, &solid, 1, .{ 0, 0, 0 });
+        if (water) try mesher.surface(&w.mesh[1], gpa, &clear, &filled, 1, .{ 0, 0, 0 });
+        if (mixed) for (0..16) |z| for (0..16) |y| for (0..16) |x| {
             const at = mesher.gridIndex(x + 1, y + 1, z + 1);
             const id = ids[at];
-            if (id == 0 or solid[at]) continue;
+            if (id == 0 or filled[at]) continue;
             if (solid[at - 1] and solid[at + 1] and solid[at - 18] and solid[at + 18] and solid[at - 324] and solid[at + 324]) continue;
             const o = [3]f32{ @floatFromInt(x), @floatFromInt(y), @floatFromInt(z) };
             if (w.cells.get(id).?.uses >= share_min) {
                 try w.shared_list.append(gpa, id);
                 try w.shared_at.append(gpa, o);
-            } else try w.addCell(&w.mesh, id, o);
+            } else try w.addCell(id, o);
         };
-        s.geometry = try w.upload(&w.mesh);
-        const own: u32 = @intFromBool(s.geometry.accel.handle != 0);
+        for (&s.geometry, &w.mesh) |*x, *m| x.* = try w.upload(m);
         if (w.shared_list.items.len != 0) s.shared = try gpa.dupe(u32, w.shared_list.items);
         for (s.shared) |id| w.cells.getPtr(id).?.refs += 1;
-        s.instances = try w.takeSlots(own + @as(u32, @intCast(s.shared.len)));
-        const base = [3]f32{ @floatFromInt(org[0]), @floatFromInt(org[1]), @floatFromInt(org[2]) };
-        if (own != 0) w.instances.items[s.instances.start] = instance(s.geometry, base, .{ 0, 0, 0 });
-        for (s.shared, w.shared_at.items, 0..) |id, o, i| {
+        var count: u32 = 0;
+        for (s.geometry) |x| count += @intFromBool(x.accel.handle != 0);
+        for (s.shared) |id| {
             const c = w.cells.getPtr(id).?;
-            if (c.shared.accel.handle == 0) {
-                w.mesh.clear();
-                try w.addCell(&w.mesh, id, .{ 0, 0, 0 });
-                c.shared = try w.upload(&w.mesh);
+            if (!c.built) {
+                errdefer for (&c.shared) |*x| w.drop(x) catch {};
+                for (&w.mesh) |*m| m.clear();
+                try w.addCell(id, .{ 0, 0, 0 });
+                for (&c.shared, &w.mesh) |*x, *m| x.* = try w.upload(m);
+                c.built = true;
             }
-            w.instances.items[s.instances.start + own + i] = instance(c.shared, base, o);
+            for (c.shared) |x| count += @intFromBool(x.accel.handle != 0);
         }
+        s.instances = try w.takeSlots(count);
+        const base = [3]f32{ @floatFromInt(org[0]), @floatFromInt(org[1]), @floatFromInt(org[2]) };
+        var i = s.instances.start;
+        for (s.geometry, mask_of) |x, mask| if (x.accel.handle != 0) {
+            w.instances.items[i] = instance(x, mask, base, .{ 0, 0, 0 });
+            i += 1;
+        };
+        for (s.shared, w.shared_at.items) |id, o| for (w.cells.getPtr(id).?.shared, mask_of) |x, mask| if (x.accel.handle != 0) {
+            w.instances.items[i] = instance(x, mask, base, o);
+            i += 1;
+        };
     }
 
-    fn instance(x: Geometry, base: [3]f32, o: [3]f32) optix.Instance {
+    fn instance(x: Geometry, mask: u32, base: [3]f32, o: [3]f32) optix.Instance {
         return .{
             .transform = .{ 1, 0, 0, base[0] + o[0], 0, 1, 0, base[1] + o[1], 0, 0, 1, base[2] + o[2] },
             .instanceId = x.attributes.start,
+            .visibilityMask = mask,
             .traversableHandle = x.accel.handle,
         };
     }
 
-    fn addCell(w: *World, m: *mesher.Mesh, id: u32, origin: [3]f32) Error!void {
+    fn addCell(w: *World, id: u32, origin: [3]f32) Error!void {
         var v: dagm.Voxels = undefined;
         w.dag.readCell(id, &v);
-        var grid: mesher.Grid = @splat(false);
+        var solid: mesher.Grid = @splat(false);
+        var clear: mesher.Grid = @splat(false);
+        var filled: mesher.Grid = @splat(false);
+        var water = false;
         for (0..16) |z| for (0..16) |y| for (0..16) |x| {
-            grid[mesher.gridIndex(x + 1, y + 1, z + 1)] = v[dagm.voxelIndex(x, y, z)] != 0;
+            const m = v[dagm.voxelIndex(x, y, z)];
+            const at = mesher.gridIndex(x + 1, y + 1, z + 1);
+            solid[at] = m != 0 and !w.clear[m];
+            clear[at] = w.clear[m];
+            filled[at] = m != 0;
+            water = water or clear[at];
         };
-        try mesher.surface(m, w.gpa, &grid, &grid, 1.0 / 16.0, origin);
+        try mesher.surface(&w.mesh[0], w.gpa, &solid, &solid, 1.0 / 16.0, origin);
+        if (water) try mesher.surface(&w.mesh[1], w.gpa, &clear, &filled, 1.0 / 16.0, origin);
     }
 
     /// Zellen eines Abschnitts mit einer Zelle Rand; false = Abschnitt leer.

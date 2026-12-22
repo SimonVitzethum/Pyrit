@@ -2,7 +2,10 @@
 //!
 //!   zig build demo                      Fenster (Wayland)
 //!   zig build demo -- --bench           ohne Fenster: Rundflug und Änderungen messen
-//!   Weitere Optionen: --size 1920x1080, --frames 480, --out bild.ppm
+//!   zig build demo -- --out bild.ppm    Bild ohne Fenster; Ansicht mit --at 0..1 (Rundflug)
+//!                                       oder --view x,h,z,Richtung,Neigung (h über Grund)
+//!                                       --move s fährt s Einheiten je Bild seitwärts
+//!   Weitere Optionen: --size 1920x1080, --frames 480
 //!
 //! Steuerung: W/A/S/D fliegen, Leertaste hoch, Umschalt runter, Strg schneller,
 //! linke Maustaste ziehen dreht, rechts entfernt den Block im Fadenkreuz, Mitte
@@ -21,7 +24,7 @@ fn now() f64 {
     return @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).toNanoseconds())) / 1e6;
 }
 
-const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null };
+const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null, at: f32 = 0.75, view: ?[5]f32 = null, move: f32 = 0, region: i32 = 0, spin: bool = false, dump: ?[]const u8 = null };
 
 fn parse(args: []const [:0]const u8) !Options {
     var o = Options{};
@@ -32,6 +35,10 @@ fn parse(args: []const [:0]const u8) !Options {
             o.bench = true;
             continue;
         }
+        if (std.mem.eql(u8, a, "--spin")) {
+            o.spin = true;
+            continue;
+        }
         i += 1;
         if (i == args.len) return error.Usage;
         if (std.mem.eql(u8, a, "--size")) {
@@ -40,13 +47,26 @@ fn parse(args: []const [:0]const u8) !Options {
             o.height = try std.fmt.parseInt(u32, args[i][x + 1 ..], 10);
         } else if (std.mem.eql(u8, a, "--frames")) {
             o.frames = @max(1, try std.fmt.parseInt(u32, args[i], 10));
+        } else if (std.mem.eql(u8, a, "--at")) {
+            o.at = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, a, "--region")) {
+            o.region = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--export")) {
+            o.dump = args[i];
+        } else if (std.mem.eql(u8, a, "--move")) {
+            o.move = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, a, "--view")) {
+            var it = std.mem.splitScalar(u8, args[i], ',');
+            var v: [5]f32 = undefined;
+            for (&v) |*x| x.* = try std.fmt.parseFloat(f32, it.next() orelse return error.Usage);
+            o.view = v;
         } else if (std.mem.eql(u8, a, "--out")) {
             o.out = args[i];
         } else return error.Usage;
     }
     if (o.width == 0) {
-        o.width = if (o.bench) 1920 else 1280;
-        o.height = if (o.bench) 1080 else 720;
+        o.width = if (o.bench or o.out != null) 1920 else 1280;
+        o.height = if (o.bench or o.out != null) 1080 else 720;
     }
     return o;
 }
@@ -62,37 +82,44 @@ pub fn main(init: std.process.Init) !void {
     const ctx = c.?;
     defer p.pyr_destroy(ctx);
     const t0 = now();
-    var world = try worldm.World.build(init.gpa, ctx);
+    var world = try worldm.World.build(init.gpa, ctx, o.region, o.dump);
     defer world.deinit();
     const t1 = now();
     var st: p.CommitStats = undefined;
     try check(p.pyr_commit(ctx, &st));
     print("Welt {d}x{d}x{d} Voxel, {d} Lichter: erzeugt in {d:.0} ms, auf der GPU in {d:.0} ms\n", .{ worldm.size[0] * 16, worldm.size[1] * 16, worldm.size[2] * 16, world.lights.items.len, t1 - t0, st.ms });
     print("HashDAG {d:.1} MB, {d} Abschnitte, {d} Dreiecke, {d} Instanzen, RT-Strukturen {d:.0} MB\n", .{ mb(st.dag_bytes), st.sections, st.triangles, st.instances, mb(st.gpu_bytes) });
-    if (o.bench) try bench(init.gpa, ctx, &world, o) else try interactive(ctx, &world);
+    if (o.bench) try bench(init.gpa, ctx, &world, o);
+    if (o.out) |path| try picture(init.gpa, ctx, &world, o, path);
+    if (!o.bench and o.out == null) try interactive(ctx, &world);
 }
 fn mb(x: u64) f64 {
     return @as(f64, @floatFromInt(x)) / 1e6;
 }
 
-const V3 = @Vector(3, f32);
-fn norm(a: V3) V3 {
-    return a / @as(V3, @splat(@sqrt(@reduce(.Add, a * a))));
-}
+const V3 = worldm.V3;
 
-/// Rundflug um die Skulptur, s in 0..1
+/// Rundflug um See und Skulptur, s in 0..1
 fn flight(w: *const worldm.World, s: f32) p.Camera {
     const a = s * std.math.tau;
     var eye = [3]f32{ 256 + 118 * @cos(a), 0, 256 + 100 * @sin(a) };
     var ground: f32 = 0;
     for (0..13) |j| for (0..13) |i| {
-        const x: i32 = @intFromFloat(eye[0] + (@as(f32, @floatFromInt(i)) - 6) * 2);
-        const z: i32 = @intFromFloat(eye[2] + (@as(f32, @floatFromInt(j)) - 6) * 2);
-        ground += @floatFromInt(w.height(x, z));
+        ground += w.height(eye[0] + (@as(f32, @floatFromInt(i)) - 6) * 2, eye[2] + (@as(f32, @floatFromInt(j)) - 6) * 2);
     };
-    eye[1] = ground / 169 + 17 + 5 * @sin(3 * a);
-    const at = V3{ 256 + 30 * @cos(a + 1.9), 66, 256 + 30 * @sin(a + 1.9) };
-    return .{ .eye = eye, .forward = norm(at - @as(V3, eye)), .up = .{ 0, 1, 0 }, .fov_y = 2 * std.math.atan(@as(f32, 0.62)) };
+    eye[1] = ground / 169 + 15 + 5 * @sin(3 * a);
+    const at = V3{ 256 + 30 * @cos(a + 1.9), 60, 256 + 30 * @sin(a + 1.9) };
+    return .{ .eye = eye, .forward = worldm.norm(at - @as(V3, eye)), .up = .{ 0, 1, 0 }, .fov_y = 2 * std.math.atan(@as(f32, 0.62)) };
+}
+
+/// Drehung auf der Stelle über der Mitte, für den Vergleich in bench/three
+fn panorama(s: f32) p.Camera {
+    const a = s * std.math.tau;
+    return .{ .eye = .{ 256, 66, 300 }, .forward = .{ @cos(a), -0.22, @sin(a) }, .up = .{ 0, 1, 0 }, .fov_y = 1.05 };
+}
+
+fn look(time: f32) p.Settings {
+    return .{ .exposure = 0.92, .adapt = 0.4, .time = time };
 }
 
 const Stats = struct {
@@ -118,7 +145,7 @@ fn bench(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options) 
     var slow: u32 = 0;
     for (total, 0..) |*t, i| {
         var s: p.RenderStats = undefined;
-        try check(p.pyr_render(ctx, &flight(w, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(o.frames))), null, &s));
+        try check(p.pyr_render(ctx, &(if (o.spin) panorama(@as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(o.frames))) else flight(w, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(o.frames)))), &look(@as(f32, @floatFromInt(i)) / 60), &s));
         t.* = s.trace_ms + s.filter_ms;
         trace += s.trace_ms;
         slow += @intFromBool(t.* > 6.25);
@@ -134,9 +161,9 @@ fn bench(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options) 
         for (&edit) |*t| {
             const x = r.intRangeLessThan(i32, 180, 330);
             const z = r.intRangeLessThan(i32, 180, 330);
-            const y = w.height(x, z);
+            const y: i32 = @intFromFloat(w.height(@floatFromInt(x), @floatFromInt(z)));
             const start = now();
-            if (big) try w.blast(.{ x * 16 + 5, y * 16 + 9, z * 16 + 3 }, 40) else try w.setBlock(.{ x, y, z }, if (r.boolean()) .air else .plank);
+            if (big) try w.blast(.{ x * 16 + 5, y * 16 + 9, z * 16 + 3 }, 40) else try w.setBlock(.{ x, y, z }, r.boolean());
             var st: p.CommitStats = undefined;
             try check(p.pyr_commit(ctx, &st));
             t.* = now() - start;
@@ -145,9 +172,22 @@ fn bench(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options) 
         const e = sorted(&edit);
         print("{s}: Median {d:.2} ms, p99 {d:.2}, max {d:.2} ms, {d:.1} Abschnitte je Änderung\n", .{ if (big) "Kugel aus 268 000 Voxeln entfernen" else "Block ändern", e.at(0.5), e.at(0.99), e.at(1), @as(f64, @floatFromInt(sections)) / edit.len });
     }
+}
 
-    const path = o.out orelse return;
-    for (0..60) |_| try check(p.pyr_render(ctx, &flight(w, 0.12), null, null));
+/// Rendert eine ruhige Ansicht und schreibt sie als PPM.
+fn picture(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options, path: []const u8) !void {
+    var cam = if (o.spin) panorama(o.at) else flight(w, o.at);
+    if (o.view) |v| {
+        cam.eye = .{ v[0], v[1] + w.height(v[0], v[2]), v[2] }; // Höhe über Grund
+        cam.forward = .{ @cos(v[4]) * @cos(v[3]), @sin(v[4]), @cos(v[4]) * @sin(v[3]) };
+        cam.fov_y = 1.05;
+    }
+    const goal: V3 = cam.eye;
+    const side = worldm.norm(.{ -cam.forward[2], 0, cam.forward[0] });
+    for (0..o.frames) |i| {
+        cam.eye = goal - side * @as(V3, @splat(o.move * @as(f32, @floatFromInt(o.frames - 1 - i))));
+        try check(p.pyr_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 60), null));
+    }
     const n = @as(usize, o.width) * o.height;
     const img = try gpa.alloc([4]u8, n);
     defer gpa.free(img);
@@ -166,11 +206,12 @@ fn interactive(ctx: *p.Context, world: *worldm.World) !void {
     var height: u32 = 720;
     try win.openWindow("Pyrit", width, height);
     width = 0; // erste Runde legt alles passend an
-    const first = flight(world, 0.12);
+    const first = flight(world, 0.75);
     var eye: V3 = first.eye;
     var yaw = std.math.atan2(first.forward[2], first.forward[0]);
     var pitch = std.math.asin(first.forward[1]);
-    var last = now();
+    const begin = now();
+    var last = begin;
     var shown = last;
     var frames: u32 = 0;
     while (W.running and !W.esc) {
@@ -210,13 +251,13 @@ fn interactive(ctx: *p.Context, world: *worldm.World) !void {
                 var at: [3]i32 = undefined;
                 for (&at, hit.voxel) |*a, v| a.* = v >> 4;
                 if (W.blast) try world.blast(hit.voxel, 40);
-                if (W.remove) try world.setBlock(at, .air);
+                if (W.remove) try world.setBlock(at, false);
                 if (W.place) {
                     for (&at, hit.voxel, hit.normal) |*a, v, n| a.* = (v + n) >> 4;
                     const inside = for (at, worldm.size) |a, s| {
                         if (a < 0 or a >= s) break false;
                     } else true;
-                    if (inside) try world.setBlock(at, .plank);
+                    if (inside) try world.setBlock(at, true);
                 }
                 try check(p.pyr_commit(ctx, null));
             }
@@ -225,7 +266,7 @@ fn interactive(ctx: *p.Context, world: *worldm.World) !void {
             W.blast = false;
         }
 
-        try check(p.pyr_render(ctx, &.{ .eye = eye, .forward = forward, .up = .{ 0, 1, 0 }, .fov_y = 1.1 }, null, null));
+        try check(p.pyr_render(ctx, &.{ .eye = eye, .forward = forward, .up = .{ 0, 1, 0 }, .fov_y = 1.1 }, &look(@floatCast((t - begin) / 1000)), null));
         const k = try win.acquireBuffer();
         const bytes = @as(usize, width) * height * 4;
         const out = W.mem[bytes * k ..][0..bytes];

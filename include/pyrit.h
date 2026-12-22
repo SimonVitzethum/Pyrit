@@ -26,11 +26,15 @@ typedef struct {
 } PyrInfo;
 
 typedef struct {
-    float color[3];           /* linear albedo; for PYR_WATER the body colour */
-    float emission;           /* > 1: visible glow (light itself: pyr_set_lights) */
-    uint32_t kind;            /* PYR_MATTE or PYR_WATER (mirror with Fresnel) */
+    float color[3];           /* linear albedo; for PYR_WATER the colour of deep water */
+    float emission;           /* PYR_MATTE: visible glow (light itself: pyr_set_lights) */
+    uint32_t kind;            /* PYR_WATER must be set before any cell or mesh uses it */
 } PyrMaterial;
-enum { PYR_MATTE = 0, PYR_WATER = 1 };
+enum {
+    PYR_MATTE = 0,
+    PYR_WATER = 1,            /* clear: mirror image, refraction, moving waves on top faces */
+    PYR_METAL = 2             /* tinted mirror */
+};
 
 typedef struct { int32_t x, y, z; uint32_t material; } PyrVoxel;   /* material 0 = air */
 typedef struct { float position[3], intensity, color[3]; } PyrLight; /* reach: 14 units */
@@ -48,15 +52,21 @@ typedef struct {
 } PyrCamera;
 
 typedef struct {
-    uint32_t bounces;         /* indirect bounces, 0..16 */
+    uint32_t bounces;         /* pyr_render_reference only: indirect bounces, 0..16.
+                                 pyr_render follows light without a limit, spread over time */
     uint32_t light_samples;   /* light candidates per pixel, 1..64 */
     uint32_t history;         /* temporal accumulation in frames, 1..1024 */
     uint32_t filter_passes;   /* denoiser passes, 2..6 */
     uint32_t flags;
+    float exposure;           /* 1 = neutral */
+    float glow;               /* share of light scattered around bright spots, 0 = none (sharp) */
+    float adapt;              /* 0..1: how far the exposure follows the brightness of the image */
+    float time;               /* seconds, moves the waves */
 } PyrSettings;
 enum {
     PYR_NO_RESTIR = 1,        /* no temporal reuse of light samples */
-    PYR_RESET = 2             /* forget the history (camera cut) */
+    PYR_RESET = 2,            /* forget the history (camera cut) */
+    PYR_NO_AA = 4             /* no anti-aliasing: exact pixel centres */
 };
 
 typedef struct { float trace_ms, filter_ms; } PyrRenderStats;
@@ -87,9 +97,10 @@ int pyr_get_voxel(PyrContext *ctx, int32_t x, int32_t y, int32_t z, uint32_t *ma
 /* First voxel along a ray (CPU, voxels only). *found is 0 or 1. */
 int pyr_raycast(PyrContext *ctx, const float origin[3], const float direction[3], float max_t, PyrHit *hit, int *found);
 
-/* Any triangle mesh. materials: one byte per triangle. indices may be NULL (triangle soup). */
+/* Any triangle mesh. materials: one byte per triangle. indices may be NULL (triangle
+ * soup). normals: one per vertex for smooth shading, or NULL for flat triangles. */
 int pyr_create_mesh(PyrContext *ctx, const float *positions, uint32_t vertex_count,
-                    const uint32_t *indices, uint32_t triangle_count, const uint8_t *materials, uint32_t *mesh);
+                    const uint32_t *indices, const float *normals, uint32_t triangle_count, const uint8_t *materials, uint32_t *mesh);
 /* Fails while instances of the mesh exist. */
 int pyr_destroy_mesh(PyrContext *ctx, uint32_t mesh);
 /* transform: row-major 3x4, any invertible matrix */
@@ -100,6 +111,14 @@ int pyr_remove_instance(PyrContext *ctx, uint32_t instance);
 /* Point lights. Each 16^3-cell region uses at most 31 of the lights that reach it. */
 int pyr_set_lights(PyrContext *ctx, const PyrLight *lights, uint32_t count);
 int pyr_set_sun(PyrContext *ctx, const float direction[3], const float color[3]);
+
+/* Sky as an octahedral map of size x size pixels (multiple of 64), up = +y in the
+ * centre: x/s and z/s with s = |x|+|y|+|z|, lower half folded outwards. 4 floats per
+ * pixel: radiance without the sun disc, and how much of the sun disc shines through. */
+int pyr_set_environment(PyrContext *ctx, uint32_t size, const float *rgba);
+/* Haze: optical density per unit at base_height (as a power of 2), halving every
+ * half_height units above. Takes its colour from the sky at the horizon. */
+int pyr_set_fog(PyrContext *ctx, float density, float base_height, float half_height);
 
 /* Makes all changes visible. stats may be NULL. PYR_MEMORY: not enough GPU memory
  * (256 MB always stay free for the desktop). Nothing can be rendered then, but the

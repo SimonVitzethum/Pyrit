@@ -10,6 +10,7 @@
 //! Änderung deshalb nur das neue Ende.
 
 const std = @import("std");
+const memory = @import("memory.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Voxels = [4096]u8;
@@ -24,8 +25,9 @@ pub inline fn voxelIndex(x: usize, y: usize, z: usize) usize {
 pub const Dag = struct {
     gpa: Allocator,
     words: std.ArrayList(u32) = .empty,
-    /// Obergrenze in Wörtern (2 GB): lieber ein Fehler als ein Rechner ohne Speicher
-    max_words: usize = 1 << 29,
+    /// Reichweite der Verweise: 2^32 Wörter = 16 GB. Davor entscheidet der freie
+    /// Arbeitsspeicher, siehe `reserve`.
+    max_words: usize = std.math.maxInt(u32),
     table: []Slot = &.{},
     used: usize = 0,
     root: u32 = 0,
@@ -63,7 +65,7 @@ pub const Dag = struct {
                 std.mem.eql(u32, d.words.items[s.offset..][0..data.len], data)) return s.offset;
         }
         const off = d.words.items.len;
-        if (off + data.len + 1 > d.max_words) return error.Full;
+        if (off + data.len + 1 > d.words.capacity) try d.reserve(off + data.len + 1);
         try d.words.appendSlice(d.gpa, data);
         if (data.len & 1 != 0) try d.words.append(d.gpa, 0); // Masken liegen auf 8 Byte
         d.table[i] = .{ .offset = @intCast(off), .hash = hash };
@@ -71,8 +73,18 @@ pub const Dag = struct {
         return @intCast(off);
     }
 
+    /// Vergrößert den Speicher um ein Viertel, solange dem System genug bleibt.
+    fn reserve(d: *Dag, words: usize) Error!void {
+        if (words > d.max_words) return error.Full;
+        const cap = @min(d.max_words, words + @max(words / 4, 1 << 16));
+        const more = (cap - d.words.capacity) * 4;
+        if (more >= 16 << 20 and !memory.fits(more)) return error.Full;
+        try d.words.ensureTotalCapacityPrecise(d.gpa, cap);
+    }
+
     fn grow(d: *Dag) Error!void {
         const old = d.table;
+        if (old.len * 16 >= 16 << 20 and !memory.fits(old.len * 16)) return error.Full;
         const new = try d.gpa.alloc(Slot, old.len * 2);
         @memset(new, .{ .offset = 0, .hash = 0 });
         for (old) |s| if (s.offset != 0) {
@@ -272,13 +284,6 @@ pub const Dag = struct {
         try map.put(d.gpa, n, m);
         return m;
     }
-
-    pub fn isSolid(d: *const Dag, cell: u32) bool {
-        if (cell == 0) return false;
-        var v: Voxels = undefined;
-        d.readCell(cell, &v);
-        return std.mem.indexOfScalar(u8, &v, 0) == null;
-    }
 };
 
 test "gleiche Inhalte teilen Speicher, Schreiben und Lesen stimmen" {
@@ -377,6 +382,7 @@ test "verstreute Zellen in einem Durchgang; Obergrenze lässt die Welt unveränd
         try std.testing.expectEqual(cell, d.getCell(p[0], p[1], p[2]));
     }
     d.max_words = d.words.items.len;
+    d.words.shrinkAndFree(gpa, d.words.items.len);
     const root = d.root;
     try std.testing.expectError(error.Full, d.setCells(.{ .min = .{ 1, 2, 3 }, .size = .{ 1, 1, 1 } }, &.{cell}));
     try std.testing.expectEqual(root, d.root);
