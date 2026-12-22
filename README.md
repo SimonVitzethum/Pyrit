@@ -40,16 +40,47 @@ sphere of voxels, F11 fullscreen, Esc quits.
 ## Measured
 
 RTX 5070 Laptop, driver 620.85, 1920 x 1080. GPU time per frame over 480 frames of
-flight through the demo world (26 million stored triangles, 790,625 instances, which
+flight through the demo world (22 million stored triangles, 853,747 instances, which
 stand for 555 million triangles when written out): **5.1 ms mean, 6.0 p99, 6.1 max**.
 
 | Edit, until renderable | median | p99 | max |
 |---|---|---|---|
-| One block | 11.6 ms | 35 ms | 37 ms |
-| Ball of 268,000 voxels | 26 ms | 71 ms | 76 ms |
+| One block | 2.8 ms | 3.5 ms | 3.9 ms |
+| Ball of 268,000 voxels | 19 ms | 27 ms | 31 ms |
 
-Edits rebuild the top level structure, so they get slower with the number of
-instances (27 ms per block in the 1024 world).
+Most of a block edit is refitting the scene structure, which grows with the number of
+instances: 9.3 ms per block and 52 ms per ball in the 1024 world. After these 400 edits
+the flight takes 5.2 ms. With a still camera, the picture outside an edit flickers no more
+in the frames after it than before.
+
+Building the world on the GPU takes 11 s (25 s for 1024), nearly all of it in 68,000 small
+ray tracing structures; meshing on the CPU takes 0.3 s of that.
+
+### Against other renderers, look
+
+![Same scene in four renderers](docs/look.png)
+
+Same voxels, colours, sky, sun, camera and tone curve; 96² units, 31 M triangles when
+written out, all surfaces matt, no haze. Error against Cycles with 2048 samples, in steps
+of 0..255 after the tone curve:
+
+| Picture | Time per frame | Mean error | SSIM | Brightness |
+|---|---|---|---|---|
+| **Pyrit**, still | 4.0 ms | 4.9 | 0.923 | -1.0 % |
+| **Pyrit**, moving sideways | 4.0 ms | 6.2 | 0.900 | -1.3 % |
+| Pyrit, very first frame | 4.8 ms | 8.0 | 0.840 | -4.7 % |
+| three.js WebGL, shadow map, MSAA | 8.7 ms | 30.8 | 0.640 | +26 % |
+| three.js WebGPU, + GTAO, TRAA | 13.7 ms | 19.9 | 0.748 | +16 % |
+| Cycles, 1 sample + OptiX denoiser | see below | 6.8 | 0.873 | -0.1 % |
+| Cycles, 4 samples + OptiX denoiser | see below | 4.5 | 0.936 | -0.1 % |
+| Cycles, 64 samples | about 1.3 s | 2.1 | 0.971 | -0.1 % |
+
+three.js has no light bounces and does not block skylight under trees, hence the pale
+shadows; baked light would help it in a world that never changes. Cycles needs about 25 ms
+per sample here, plus 1.4 s to set up each picture. It is the more exact renderer: Pyrit's
+light cache makes narrow gaps in blossoms and autumn leaves a little too bright, and its
+sharpening differs from a plain pixel average. One view of one scene; water and metal are
+not part of it. Reproduce with [`bench/look`](bench/look).
 
 ### Against three.js, growing world
 
@@ -77,9 +108,9 @@ approximated. For small scenes plain rasterising is faster. Reproduce with
    along the path to the root, so only the new tail is uploaded. When the pool has
    doubled, unreachable nodes are dropped.
 2. **Sections** (`src/world.zig`): the world is split into 16³ cells. Full cells merge
-   into large rectangles; partly filled cells that occur at least 4 times share one
-   mesh and are instanced. An edit rebuilds only the sections it touches, then the
-   top level structure.
+   into large rectangles; every other cell content has one mesh and is instanced. An edit
+   meshes only new contents and refits the scene structure. It is rebuilt when a section
+   outgrows its spare slots, since refitting over long distances ruins it.
 3. **Shading** (`src/pyrit.ptx.S`): a hit on a voxel surface reads its material from
    the DAG, a hit on a free mesh from the triangle.
 4. **Frame** (`src/renderer.zig`): one path vertex per pixel, the rest of the light comes

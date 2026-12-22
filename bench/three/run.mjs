@@ -1,4 +1,5 @@
 // node run.mjs <Datenordner> <Region> webgl|webgpu [Bild.png Blick]
+// VIEW=x,y,z,dx,dy,dz: Bildvergleich, siehe bench/look
 // Braucht: npm i three puppeteer-core, Chromium. Daten: pyrit-demo --region N --export Ordner
 import http from 'node:http';
 import fs from 'node:fs';
@@ -30,7 +31,7 @@ try {
   await page.setViewport({ width: 1920, height: 1080 });
   await page.goto(`http://127.0.0.1:${server.address().port}/`);
   await page.waitForFunction('window.run', { polling: 100 });
-  const r = await page.evaluate((o) => window.run(o), { dir: '/data', region: Number(region), mode, width: 1920, height: 1080, frames: 240 });
+  const r = await page.evaluate((o) => window.run(o), { dir: '/data', region: Number(region), mode, width: 1920, height: 1080, frames: 240, view: process.env.VIEW?.split(',').map(Number) });
   console.log(JSON.stringify({ region: Number(region), mode, ...r }));
   if (shot) {
     await page.evaluate(async (s) => { for (let i = 0; i < 40; i++) await window.draw(s); }, at);

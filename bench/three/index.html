@@ -4,13 +4,31 @@
 <style>body{margin:0;background:#000}canvas{display:block}</style>
 <script type="importmap">{"imports":{"three":"/three/build/three.module.js","three/webgpu":"/three/build/three.webgpu.js","three/tsl":"/three/build/three.tsl.js","three/addons/":"/three/examples/jsm/"}}</script>
 <script type="module">
+// Pyrits oktaedrische Himmelskarte als Längen-Breiten-Bild
+const loadSky = async (THREE, dir) => {
+  const n = 2048, from = new Float32Array(await (await fetch(`${dir}/sky.bin`)).arrayBuffer());
+  const w = 4096, h = 2048, to = new Uint16Array(w * h * 4);
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+    const a = ((i + 0.5) / w - 0.5) * 2 * Math.PI, b = ((j + 0.5) / h - 0.5) * Math.PI;
+    const x = Math.cos(b) * Math.cos(a), y = Math.sin(b), z = Math.cos(b) * Math.sin(a), s = Math.abs(x) + Math.abs(y) + Math.abs(z);
+    let u = x / s, v = z / s;
+    if (y < 0) [u, v] = [(1 - Math.abs(v)) * (u < 0 ? -1 : 1), (1 - Math.abs(u)) * (v < 0 ? -1 : 1)];
+    const q = 4 * (Math.min(n - 1, Math.floor((u + 1) / 2 * n)) + n * Math.min(n - 1, Math.floor((v + 1) / 2 * n)));
+    for (let k = 0; k < 4; k++) to[4 * (j * w + i) + k] = THREE.DataUtils.toHalfFloat(k === 3 ? 1 : from[q + k]);
+  }
+  const t = new THREE.DataTexture(to, w, h, THREE.RGBAFormat, THREE.HalfFloatType);
+  t.mapping = THREE.EquirectangularReflectionMapping; t.colorSpace = THREE.LinearSRGBColorSpace;
+  t.minFilter = t.magFilter = THREE.LinearFilter; t.needsUpdate = true;
+  return t;
+};
 // Zwei übliche Wege, dieselbe Welt gut aussehen zu lassen:
 //   webgl   WebGLRenderer, PBR-Material, 4x MSAA
 //   webgpu  WebGPURenderer, dazu Umgebungsverdeckung (GTAO) und zeitliche Glättung (TRAA)
 // Beide mit weichem Schatten aus einer Schattenkarte (8192²), Himmel samt Umgebungslicht,
 // Nebel und ACES. Zugunsten von three.js: die Schattenkarte entsteht nur einmal, die
 // Geometrie ist schon verschmolzen und in Feldern zerlegt (Sichtprüfung je Feld).
-window.run = async ({ dir, region, mode, width, height, frames }) => {
+// Mit `view` (Bildvergleich, bench/look): Himmel, Sonne und Kamera genau wie in Pyrit, kein Nebel.
+window.run = async ({ dir, region, mode, width, height, frames, view }) => {
   const gpu = mode === 'webgpu';
   const THREE = await import(gpu ? 'three/webgpu' : 'three');
   const renderer = gpu ? new THREE.WebGPURenderer({ antialias: false, trackTimestamp: false }) : new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance', preserveDrawingBuffer: true });
@@ -30,13 +48,26 @@ window.run = async ({ dir, region, mode, width, height, frames }) => {
     u.sunPosition.value.copy(toSun); u.turbidity.value = 3; u.rayleigh.value = 1.2;
     return sky;
   };
-  scene.add(await makeSky());
-  const only = new THREE.Scene(); only.add(await makeSky());
-  scene.fog = new THREE.FogExp2(0xa8b8c8, 0.0022);
-  scene.environment = new THREE.PMREMGenerator(renderer).fromScene(only).texture;
-  scene.environmentIntensity = 0.5;
+  if (view) {
+    renderer.toneMappingExposure = 0.92 * 0.6; // three.js teilt bei ACES durch 0,6
+    scene.background = await loadSky(THREE, dir);
+    scene.environment = new THREE.PMREMGenerator(renderer).fromEquirectangular(scene.background).texture;
+  } else {
+    scene.add(await makeSky());
+    const only = new THREE.Scene(); only.add(await makeSky());
+    scene.fog = new THREE.FogExp2(0xa8b8c8, 0.0022);
+    scene.environment = new THREE.PMREMGenerator(renderer).fromScene(only).texture;
+    scene.environmentIntensity = 0.5;
+  }
   const sun = new THREE.DirectionalLight(0xffe2bd, 5);
+  const list = await (await fetch(`${dir}/index.json`)).json();
   const mid = new THREE.Vector3(256, 50, 256);
+  if (view) {
+    const s = new Float32Array(await (await fetch(`${dir}/sun.bin`)).arrayBuffer());
+    sun.color.setRGB(s[3], s[4], s[5]); sun.intensity = Math.PI;
+    const at = list.map((c) => c[0].split('.')[0].split('_').map(Number));
+    for (const [k, i] of [['x', 0], ['z', 1]]) mid[k] = Math.min(...at.map((a) => a[i])) + region / 2;
+  }
   sun.position.copy(mid).addScaledVector(toSun, 600);
   sun.target.position.copy(mid);
   sun.castShadow = true;
@@ -47,8 +78,8 @@ window.run = async ({ dir, region, mode, width, height, frames }) => {
   scene.add(sun, sun.target);
 
   const solid = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95 });
+  if (view) solid.roughness = 1;
   const water = new THREE.MeshStandardMaterial({ color: 0x0a5560, roughness: 0.06, transparent: true, opacity: 0.72 });
-  const list = await (await fetch(`${dir}/index.json`)).json();
   const most = Math.max(...list.map((c) => c[1] + c[2]));
   const index = new Uint32Array(most * 6);
   for (let i = 0; i < most; i++) index.set([4 * i, 4 * i + 1, 4 * i + 2, 4 * i, 4 * i + 2, 4 * i + 3], 6 * i);
@@ -118,7 +149,8 @@ window.run = async ({ dir, region, mode, width, height, frames }) => {
   const gl = gpu ? null : renderer.getContext(), pixel = new Uint8Array(4);
   window.draw = async (s) => {
     const a = s * Math.PI * 2;
-    camera.lookAt(256 + Math.cos(a), 66 - 0.22, 300 + Math.sin(a));
+    if (view) { camera.position.set(...view); camera.lookAt(view[0] + view[3], view[1] + view[4], view[2] + view[5]); }
+    else camera.lookAt(256 + Math.cos(a), 66 - 0.22, 300 + Math.sin(a));
     camera.updateMatrixWorld();
     render();
     if (gpu) await renderer.backend.device.queue.onSubmittedWorkDone();

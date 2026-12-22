@@ -409,6 +409,12 @@ const Ground = enum(u8) { sand, shore, grass, meadow, stony, rock, frost, snow }
 /// Inhalt einer Geländezelle: Eckhöhen in Voxeln relativ zur Zelle
 const GroundKey = struct { h: [4]i16, ground: Ground, variant: u8, wet: bool };
 
+/// Für den Bildvergleich mit anderen Renderern (bench/look): nur Voxel, alles matt,
+/// keine Lampen, kein Dunst. Was dann abweicht, liegt am Licht und nicht am Stoff.
+pub var plain = false;
+/// Mitte des Ausschnitts bei `region`
+pub var middle = [2]i32{ 256, 256 };
+
 pub const World = struct {
     gpa: Allocator,
     ctx: *p.Context,
@@ -429,12 +435,14 @@ pub const World = struct {
             defer b.cells.deinit(gpa);
             try b.generate();
             if (region != 0) b.crop(region);
+            if (out) |dir| if (plain) try writeLight(gpa, dir);
             if (out) |dir| return exporter.write(gpa, b.grid, b.cells.items, nx, ny, nz, region, dir);
             try b.upload();
         }
         var v: Voxels = undefined;
         for (&v, 0..) |*x, i| x.* = if (i >> 4 & 3 == 0) flat(.plank, 0) else tone(.plank, @intCast((i & 15) / 5), @intCast((i >> 4 & 15) / 4), @intCast((i >> 8) / 5));
         try check(p.pyr_create_cell(ctx, &v, &w.block));
+        if (plain) return w;
         try w.meshes(if (region == 0) 0 else 256 - @divFloor(region, 2));
         try check(p.pyr_set_lights(ctx, w.lights.items.ptr, @intCast(w.lights.items.len)));
         return w;
@@ -863,16 +871,16 @@ const Builder = struct {
     }
 
     fn crop(b: *Builder, region: i32) void {
-        const lo = 256 - @divFloor(region, 2);
+        const lo = [2]i32{ middle[0] - @divFloor(region, 2), middle[1] - @divFloor(region, 2) };
         for (b.grid, 0..) |*g, i| {
             const x: i32 = @intCast(i % nx);
             const z: i32 = @intCast(i / (nx * ny));
-            if (x < lo or z < lo or x >= lo + region or z >= lo + region) g.* = 0;
+            if (x < lo[0] or z < lo[1] or x >= lo[0] + region or z >= lo[1] + region) g.* = 0;
         }
         var i: usize = 0;
         while (i < b.w.lights.items.len) {
             const o = b.w.lights.items[i].position;
-            if (o[0] < float(lo) or o[2] < float(lo) or o[0] > float(lo + region) or o[2] > float(lo + region)) _ = b.w.lights.swapRemove(i) else i += 1;
+            if (o[0] < float(lo[0]) or o[2] < float(lo[1]) or o[0] > float(lo[0] + region) or o[2] > float(lo[1] + region)) _ = b.w.lights.swapRemove(i) else i += 1;
         }
     }
 
@@ -921,6 +929,20 @@ const palette = [_]Row{
     .{ .autumn, .{ 0.62, 0.235, 0.035 }, 0.32 },
 };
 
+/// Himmelskarte (Kantenlänge 2048, siehe pyr_set_environment) und Farbe der Sonne
+fn writeLight(gpa: Allocator, dir: []const u8) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const map = try sky.build(gpa, 2048, norm(sun_direction), sun_strength);
+    defer gpa.free(map);
+    var name: [512]u8 = undefined;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}/sky.bin", .{dir}), .data = std.mem.sliceAsBytes(map) });
+    const color: [3]f32 = sky.sunlight(norm(sun_direction)) * splat(sun_strength);
+    const sun = [2][3]f32{ sun_direction, color };
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}/sun.bin", .{dir}), .data = std.mem.asBytes(&sun) });
+}
+
+const sun_strength = 7.5;
+
 fn materials(gpa: Allocator, ctx: *p.Context) !void {
     for (palette) |m| for (0..4) |s| {
         const f = 1 + m[2] * (float(s) - 1.5) / 1.5;
@@ -933,13 +955,15 @@ fn materials(gpa: Allocator, ctx: *p.Context) !void {
     try check(p.pyr_set_material(ctx, flat(.glow, 1), &.{ .color = .{ 1.0, 0.45, 0.14 }, .emission = 1.5 }));
     try check(p.pyr_set_material(ctx, flat(.lamp, 0), &.{ .color = .{ 1.0, 0.56, 0.22 }, .emission = 14 }));
 
-    const strength = 7.5;
+    const strength = sun_strength;
     const color = sky.sunlight(norm(sun_direction)) * splat(strength);
     try check(p.pyr_set_sun(ctx, &sun_direction, &@as([3]f32, color)));
     const map = try sky.build(gpa, 2048, norm(sun_direction), strength);
     defer gpa.free(map);
     try check(p.pyr_set_environment(ctx, 2048, map.ptr));
-    try check(p.pyr_set_fog(ctx, 0.0030, sea, 26));
+    if (plain) {
+        for (4..4 * (@as(usize, @backingInt(Stuff.autumn)) + 1)) |m| try check(p.pyr_set_material(ctx, @intCast(m), &.{ .color = colorOf(@intCast(m)) }));
+    } else try check(p.pyr_set_fog(ctx, 0.0030, sea, 26));
 }
 
 // ---------------------------------------------------------------- Flächen

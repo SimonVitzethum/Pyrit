@@ -39,6 +39,10 @@ fn parse(args: []const [:0]const u8) !Options {
             o.spin = true;
             continue;
         }
+        if (std.mem.eql(u8, a, "--compare")) {
+            worldm.plain = true;
+            continue;
+        }
         i += 1;
         if (i == args.len) return error.Usage;
         if (std.mem.eql(u8, a, "--size")) {
@@ -51,6 +55,9 @@ fn parse(args: []const [:0]const u8) !Options {
             o.at = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, a, "--region")) {
             o.region = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--middle")) {
+            const k = std.mem.indexOfScalar(u8, args[i], ',') orelse return error.Usage;
+            worldm.middle = .{ try std.fmt.parseInt(i32, args[i][0..k], 10), try std.fmt.parseInt(i32, args[i][k + 1 ..], 10) };
         } else if (std.mem.eql(u8, a, "--export")) {
             o.dump = args[i];
         } else if (std.mem.eql(u8, a, "--move")) {
@@ -119,6 +126,7 @@ fn panorama(s: f32) p.Camera {
 }
 
 fn look(time: f32) p.Settings {
+    if (worldm.plain) return .{ .exposure = 0.92 };
     return .{ .exposure = 0.92, .adapt = 0.4, .time = time };
 }
 
@@ -186,12 +194,17 @@ fn picture(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
         cam.forward = .{ @cos(v[4]) * @cos(v[3]), @sin(v[4]), @cos(v[4]) * @sin(v[3]) };
         cam.fov_y = 1.05;
     }
+    if (worldm.plain) print("Kamera {d},{d},{d},{d},{d},{d}\n", .{ cam.eye[0], cam.eye[1], cam.eye[2], cam.forward[0], cam.forward[1], cam.forward[2] });
     const goal: V3 = cam.eye;
     const side = worldm.norm(.{ -cam.forward[2], 0, cam.forward[0] });
+    var ms: f64 = 0;
     for (0..o.frames) |i| {
+        var s: p.RenderStats = undefined;
         cam.eye = goal - side * @as(V3, @splat(o.move * @as(f32, @floatFromInt(o.frames - 1 - i))));
-        try check(p.pyr_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 60), null));
+        try check(p.pyr_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 60), &s));
+        ms += s.trace_ms + s.filter_ms;
     }
+    print("{d} Bilder, Mittel {d:.2} ms\n", .{ o.frames, ms / @as(f64, @floatFromInt(o.frames)) });
     const n = @as(usize, o.width) * o.height;
     const img = try gpa.alloc([4]u8, n);
     defer gpa.free(img);

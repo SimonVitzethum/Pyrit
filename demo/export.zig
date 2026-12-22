@@ -9,7 +9,7 @@ const Vertex = extern struct { at: [3]u16, pad: u16 = 0, normal: [4]i8, color: [
 pub fn write(gpa: std.mem.Allocator, grid: []const u32, cells: []const [4096]u8, nx: usize, ny: usize, nz: usize, region: i32, dir: []const u8) !world.World {
     const io = std.Io.Threaded.global_single_threaded.io();
     const n: usize = if (region == 0) nx else @intCast(region);
-    const lo = if (region == 0) 0 else 256 - n / 2;
+    const lo: [2]usize = if (region == 0) .{ 0, 0 } else .{ @as(usize, @intCast(world.middle[0])) - n / 2, @as(usize, @intCast(world.middle[1])) - n / 2 };
     var total: usize = 0;
     const count_only = std.mem.eql(u8, dir, "-"); // nur zählen
     var list: [2]std.ArrayList(Vertex) = .{ .empty, .empty };
@@ -22,10 +22,10 @@ pub fn write(gpa: std.mem.Allocator, grid: []const u32, cells: []const [4096]u8,
     for (full, cells) |*f, *c| f.* = for (c) |v| {
         if (v == 0 or world.isWater(v)) break false;
     } else true;
-    var cz = lo;
-    while (cz < lo + n) : (cz += 32) {
-        var cx = lo;
-        while (cx < lo + n) : (cx += 32) {
+    var cz = lo[1];
+    while (cz < lo[1] + n) : (cz += 32) {
+        var cx = lo[0];
+        while (cx < lo[0] + n) : (cx += 32) {
             for (&list) |*l| l.clearRetainingCapacity();
             for (cz..@min(cz + 32, nz)) |z| for (0..ny) |y| for (cx..@min(cx + 32, nx)) |x| {
                 const id = grid[x + nx * (y + ny * z)];
@@ -82,12 +82,12 @@ fn face(gpa: std.mem.Allocator, list: *[2]std.ArrayList(Vertex), cell: *const [4
                     i += 1;
                     continue;
                 }
-                // zusammenfassen, solange der Stoff gleich ist; der Farbton darf wechseln
+                // zusammenfassen, solange der Stoff gleich ist; der Farbton darf wechseln (außer im Bildvergleich)
                 var w: usize = 1;
-                while (i + w < 16 and mask[i + w + 16 * j] >> 2 == m >> 2 and mask[i + w + 16 * j] != 0) w += 1;
+                while (i + w < 16 and same(mask[i + w + 16 * j], m)) w += 1;
                 var h: usize = 1;
                 grow: while (j + h < 16) : (h += 1) {
-                    for (mask[i + 16 * (j + h) ..][0..w]) |o| if (o >> 2 != m >> 2 or o == 0) break :grow;
+                    for (mask[i + 16 * (j + h) ..][0..w]) |o| if (!same(o, m)) break :grow;
                 }
                 for (0..h) |y| @memset(mask[i + 16 * (j + y) ..][0..w], 0);
                 const c = world.colorOf(m);
@@ -105,6 +105,9 @@ fn face(gpa: std.mem.Allocator, list: *[2]std.ArrayList(Vertex), cell: *const [4
             }
         }
     }
+}
+fn same(a: u8, b: u8) bool {
+    return if (world.plain) a == b else a != 0 and a >> 2 == b >> 2;
 }
 fn byte(x: f32) u8 { // Wurzel, damit dunkle Töne genau bleiben
     return @intFromFloat(@sqrt(std.math.clamp(x, 0, 1)) * 255);
