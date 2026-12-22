@@ -108,6 +108,7 @@ pub export fn pyr_set_material(c: *Context, index: u32, m: *const Material) c_in
         2 => -2,
         else => m.emission,
     };
+    c.r.settle = renderer.settle_frames;
     return result(setMaterial(c, index, .{ m.color[0], m.color[1], m.color[2], w }));
 }
 fn setMaterial(c: *Context, index: u32, v: [4]f32) !void {
@@ -137,6 +138,13 @@ pub export fn pyr_raycast(c: *Context, origin: *const [3]f32, direction: *const 
     return 0;
 }
 
+pub export fn pyr_create_shape(c: *Context, positions: [*]const [3]f32, vertex_count: u32, indices: ?[*]const u32, normals: ?[*]const [3]f32, triangle_count: u32, materials: [*]const u8, out: *u32) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    if (indices == null and @as(u64, triangle_count) * 3 > vertex_count) return bad("zu wenige Eckpunkte");
+    out.* = c.world.createShape(positions[0..vertex_count], if (indices) |i| i[0 .. @as(usize, triangle_count) * 3] else null, if (normals) |n| n[0..vertex_count] else null, materials[0..triangle_count]) catch |e| return code(e);
+    return 0;
+}
 pub export fn pyr_create_mesh(c: *Context, positions: [*]const [3]f32, vertex_count: u32, indices: ?[*]const u32, normals: ?[*]const [3]f32, triangle_count: u32, materials: [*]const u8, out: *u32) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
@@ -184,6 +192,7 @@ pub export fn pyr_set_environment(c: *Context, size: u32, rgba: [*]const [4]f32)
 
 pub export fn pyr_set_fog(c: *Context, density: f32, base_height: f32, half_height: f32) c_int {
     if (!(density >= 0) or !(half_height > 0) or !std.math.isFinite(density + base_height)) return bad("ungültiger Nebel");
+    c.r.settle = renderer.settle_frames;
     c.r.params.fog = .{ density, 1 / half_height, base_height, 0 };
     return 0;
 }

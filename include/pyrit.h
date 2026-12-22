@@ -89,6 +89,12 @@ int pyr_set_material(PyrContext *ctx, uint32_t index, const PyrMaterial *materia
 
 /* Registers 16^3 voxels (x + 16*(y + 16*z)); equal content yields equal storage. Handle 0 = empty cell. */
 int pyr_create_cell(PyrContext *ctx, const uint8_t voxels[4096], uint32_t *cell);
+/* A cell of any shape: a triangle mesh inside 0..1 on each axis, arguments as in
+ * pyr_create_mesh. The handle works like one from pyr_create_cell: each shape is stored
+ * once and instanced wherever pyr_set_cells puts it. Voxel functions see it rounded to
+ * 16^3 voxels; pyr_set_voxels inside such a cell turns that cell into voxels. */
+int pyr_create_shape(PyrContext *ctx, const float *positions, uint32_t vertex_count,
+                     const uint32_t *indices, const float *normals, uint32_t triangle_count, const uint8_t *materials, uint32_t *cell);
 /* Writes a box of cells, handles in x + size[0]*(y + size[1]*z) order. */
 int pyr_set_cells(PyrContext *ctx, const int32_t origin[3], const int32_t size[3], const uint32_t *cells);
 /* Writes single voxels anywhere, independent of cells. */

@@ -74,6 +74,7 @@ pub fn main() !void {
 
     ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &c));
     ctx = c.?;
+    try shapes();
     try meshes();
     try reference();
     p.pyr_destroy(ctx);
@@ -220,6 +221,108 @@ fn sphere(list: *std.ArrayList([3]f32), t: ?*const [12]f32) !void {
     };
 }
 
+/// Formzellen müssen aussehen wie freie Netze am selben Ort, auch nach Änderungen
+/// und Aufräumen.
+fn shapes() !void {
+    const gpa = std.heap.c_allocator;
+    for (1..256) |i| ok(p.pyr_set_material(ctx, @intCast(i), &.{ .color = .{ 0.6, 0.1 * @as(f32, @floatFromInt(i % 8)), 0.2 } }));
+    var soup: std.ArrayList([3]f32) = .empty;
+    defer soup.deinit(gpa);
+    var normal: std.ArrayList([3]f32) = .empty;
+    defer normal.deinit(gpa);
+    try sphere(&normal, null);
+    var kinds: [3]u32 = undefined;
+    var again: [2]u32 = undefined;
+    var mesh: [2]u32 = undefined;
+    // zwei Kugeln, die auf 16^3 Voxel vergröbert gleich sind
+    for (0..4) |i| {
+        const s: f32 = if (i % 2 == 0) 0.45 else 0.451;
+        const mats: [1600]u8 = @splat(3);
+        soup.clearRetainingCapacity();
+        try sphere(&soup, &.{ s, 0, 0, 0.5, 0, s, 0, 0.5, 0, 0, s, 0.5 });
+        const n: u32 = @intCast(soup.items.len);
+        ok(p.pyr_create_shape(ctx, soup.items.ptr, n, null, normal.items.ptr, n / 3, &mats, if (i < 2) &kinds[i] else &again[i - 2]));
+        if (i < 2) ok(p.pyr_create_mesh(ctx, soup.items.ptr, n, null, normal.items.ptr, n / 3, &mats, &mesh[i]));
+    }
+    var good = kinds[0] != kinds[1] and kinds[0] == again[0] and kinds[1] == again[1];
+    soup.items[0][0] = 2;
+    good = good and p.pyr_create_shape(ctx, soup.items.ptr, 3, null, null, 1, &.{3}, &again[0]) == 2;
+    const v: [4096]u8 = @splat(5);
+    ok(p.pyr_create_cell(ctx, &v, &kinds[2]));
+
+    const n = 12;
+    var prng = std.Random.DefaultPrng.init(3);
+    const r = prng.random();
+    var cells: [n * n * n]u32 = undefined;
+    for (&cells) |*x| x.* = if (r.int(u8) < 60) kinds[r.uintLessThan(usize, 3)] else 0;
+    const at = [3]i32{ 20, 10, 20 };
+    var st: p.CommitStats = undefined;
+    // eine Lampe ohne Abpraller: rauschfrei, hängt an Normalen und Schatten
+    ok(p.pyr_set_lights(ctx, &.{.{ .position = .{ 18, 21, 17 }, .intensity = 50, .color = .{ 1, 1, 1 } }}, 1));
+    const s = p.Settings{ .bounces = 0, .flags = 4 };
+    const cam = look(.{ 17, 25, 15 }, .{ 26, 16, 26 });
+    const a = try gpa.alloc(f32, w * h * 3);
+    defer gpa.free(a);
+    const b = try gpa.alloc(f32, w * h * 3);
+    defer gpa.free(b);
+    var wrong: usize = 0;
+    var seen: usize = 0;
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    for (0..4) |round| {
+        if (round != 0) for (0..60) |_| {
+            cells[r.uintLessThan(usize, cells.len)] = kinds[r.uintLessThan(usize, 3)];
+        };
+        ctx.world.dag_limit = if (round == 2) 0 else 1 << 30;
+        ok(p.pyr_set_cells(ctx, &at, &.{ n, n, n }, &cells));
+        ok(p.pyr_commit(ctx, &st));
+        ok(p.pyr_render_reference(ctx, &cam, &s, 1));
+        ok(p.pyr_read_light(ctx, 1, b.ptr, b.len));
+        // dasselbe mit freien Netzen
+        var plain = cells;
+        for (&plain, 0..) |*x, i| for (kinds[0..2], mesh) |k, m| if (x.* == k) {
+            x.* = 0;
+            var t = [12]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+            for (0..3, [3]usize{ i % n, i / n % n, i / (n * n) }) |c, q| t[c * 4 + 3] = @floatFromInt(at[c] + @as(i32, @intCast(q)));
+            ok(p.pyr_add_instance(ctx, m, &t, try ids.addOne(gpa)));
+            break;
+        };
+        ok(p.pyr_set_cells(ctx, &at, &.{ n, n, n }, &plain));
+        ok(p.pyr_commit(ctx, null));
+        ok(p.pyr_render_reference(ctx, &cam, &s, 1));
+        ok(p.pyr_read_light(ctx, 1, a.ptr, a.len));
+        for (0..w * h) |i| {
+            wrong += @intFromBool(@abs(a[i * 3] - b[i * 3]) > 0.01 * (a[i * 3] + b[i * 3]));
+            seen += @intFromBool(a[i * 3] > 0);
+        }
+        for (ids.items) |i| ok(p.pyr_remove_instance(ctx, i));
+        ids.clearRetainingCapacity();
+    }
+    // Voxelsicht: Strahl trifft die Kugel, ein gesetzter Voxel macht die Zelle zu Voxeln
+    ok(p.pyr_set_cells(ctx, &at, &.{ 1, 1, 1 }, kinds[0..1]));
+    var hit: p.Hit = undefined;
+    var found: c_int = 0;
+    ok(p.pyr_raycast(ctx, &.{ 20.5, 10.5, 5 }, &.{ 0, 0, 1 }, 100, &hit, &found));
+    good = good and found == 1 and hit.material == 3 and @abs(hit.t - 15.05) < 0.07;
+    ok(p.pyr_set_voxels(ctx, &.{.{ .x = 320, .y = 160, .z = 320, .material = 5 }}, 1));
+    ok(p.pyr_commit(ctx, &st));
+    var m: u32 = 0;
+    ok(p.pyr_get_voxel(ctx, 328, 168, 320, &m));
+    good = good and m == 3;
+    const empty: [n * n * n]u32 = @splat(0);
+    ok(p.pyr_set_cells(ctx, &at, &.{ n, n, n }, &empty));
+    for (mesh) |x| ok(p.pyr_destroy_mesh(ctx, x));
+    ok(p.pyr_set_lights(ctx, &.{}, 0));
+    ok(p.pyr_commit(ctx, &st));
+    ok(p.pyr_commit(ctx, &st));
+    report("Formzellen wie freie Netze", good and wrong < seen / 300 and seen > w * h / 4 and st.instances == 0 and st.triangles == 0, "{d} von {d} Objektpixeln weichen ab", .{ wrong, seen });
+}
+
+/// Bild nach genug Bildern, dass zwei davon sich nicht mehr im Rauschen unterscheiden
+fn settled(cam: *const p.Camera) void {
+    for (0..64) |i| ok(p.pyr_render(ctx, cam, &.{ .flags = if (i == 0) 6 else 4, .glow = 0 }, null));
+}
+
 fn meshes() !void {
     for (1..256) |i| ok(p.pyr_set_material(ctx, @intCast(i), &.{ .color = .{ 0.6, 0.6, 0.6 } }));
     // schief, gestreckt, gespiegelt
@@ -235,8 +338,7 @@ fn meshes() !void {
     ok(p.pyr_create_mesh(ctx, soup.items.ptr, @intCast(soup.items.len), null, null, @intCast(soup.items.len / 3), &mats, &mesh));
     ok(p.pyr_add_instance(ctx, mesh, &.{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 }, &id));
     ok(p.pyr_commit(ctx, null));
-    const s = p.Settings{ .flags = 6, .glow = 0 };
-    ok(p.pyr_render(ctx, &cam, &s, null));
+    settled(&cam);
     ok(p.pyr_read_image(ctx, @ptrCast(&a), @sizeOf(@TypeOf(a))));
     const busy = p.pyr_destroy_mesh(ctx, mesh);
     ok(p.pyr_remove_instance(ctx, id));
@@ -248,7 +350,7 @@ fn meshes() !void {
     ok(p.pyr_commit(ctx, null));
     ok(p.pyr_move_instance(ctx, id, &t));
     ok(p.pyr_commit(ctx, null));
-    ok(p.pyr_render(ctx, &cam, &s, null));
+    settled(&cam);
     ok(p.pyr_read_image(ctx, @ptrCast(&img), @sizeOf(@TypeOf(img))));
     var wrong: usize = 0;
     var differs: usize = 0;

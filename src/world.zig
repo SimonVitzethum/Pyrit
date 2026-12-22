@@ -3,7 +3,8 @@
 //! Die Welt ist in Abschnitte von 16^3 Zellen geteilt; ein Abschnitt entspricht
 //! genau einem DAG-Knoten der Ebene 2. Er hat ein Netz aus den Außenflächen voller
 //! Zellen (zusammengefasst). Jeder andere Zelleninhalt hat genau ein Netz und je
-//! Vorkommen eine Instanz.
+//! Vorkommen eine Instanz. Eine Formzelle bringt ihr Netz selbst mit, statt es aus Voxeln
+//! zu bekommen; alles andere (teilen, instanziieren, ändern, aufräumen) ist gleich.
 //!
 //! Alle Instanzen, auch freie Netze, liegen in einer Struktur. Jeder Abschnitt hat
 //! darin etwas Reserve; so genügt es bei Änderungen, neue Zelleninhalte zu vernetzen
@@ -109,6 +110,7 @@ const node_section = 1 << 23;
 const Cell = struct {
     /// Ganz gefüllte Zellen verdecken die Flächen ihrer Nachbarn
     kind: enum { mixed, solid, clear },
+    shape: u32 = 0, // Nummer + 1 in `shapes`: Netz von dort statt aus den Voxeln
     uses: u32 = 0, // Vorkommen in der Welt
     refs: u32 = 0, // Abschnitte, die `shared` instanziieren (je Instanz eins)
     handle: u32 = 0,
@@ -127,6 +129,9 @@ const Section = struct {
 
 /// Vorkommen einer Zelle in einem Abschnitt; `at` = x + 16 (y + 16 z)
 const Use = struct { id: u32, at: u16 };
+
+/// Vorgegebenes Netz einer Zelle in [0, 1]^3; `mesh.smooth` liegt schon auf der GPU
+const Shape = struct { mesh: mesher.Mesh, clear: bool, handle: u32, hash: u64 };
 
 const FreeMesh = struct { geometry: Geometry, mask: u32, instances: u32 = 0 };
 
@@ -177,6 +182,7 @@ pub const World = struct {
 
     meshes: std.ArrayList(?FreeMesh) = .empty,
     placed: std.AutoHashMapUnmanaged(u32, u32) = .empty, // Instanzplatz -> Netz
+    shapes: std.ArrayList(Shape) = .empty,
 
     lights: std.ArrayList(GpuLight) = .empty,
     lights_dirty: bool = true,
@@ -232,11 +238,12 @@ pub const World = struct {
         w.cells.deinit(gpa);
         w.placed.deinit(gpa);
         w.mesh.deinit(gpa);
+        for (w.shapes.items) |*x| x.mesh.deinit(gpa);
         w.smooth.free.deinit(gpa);
         w.attributes.free.deinit(gpa);
         w.slots.free.deinit(gpa);
         w.numbers.free.deinit(gpa);
-        inline for (.{ "nodes", "nodes_dirty", "handles", "unused", "dirty", "instances", "instances_dirty", "meshes", "lights", "retired", "shared_list" }) |f| @field(w, f).deinit(gpa);
+        inline for (.{ "nodes", "nodes_dirty", "handles", "unused", "dirty", "instances", "instances_dirty", "meshes", "shapes", "lights", "retired", "shared_list" }) |f| @field(w, f).deinit(gpa);
         w.* = undefined;
     }
 
@@ -245,13 +252,72 @@ pub const World = struct {
     pub fn createCell(w: *World, v: *const dagm.Voxels) Error!u32 {
         const id = try w.dag.makeCell(v);
         if (id == 0) return 0;
-        const c = try w.cell(id);
+        return w.handle(id, try w.cell(id));
+    }
+
+    fn handle(w: *World, id: u32, c: *Cell) Error!u32 {
         if (c.handle == 0) {
             if (w.handles.items.len == 0) try w.handles.append(w.gpa, 0);
             try w.handles.append(w.gpa, id);
             c.handle = @intCast(w.handles.items.len - 1);
         }
         return c.handle;
+    }
+
+    /// Zelle aus einem Netz in [0, 1]^3. Im DAG steht sie vergröbert auf 16^3 Voxel (für
+    /// `getVoxel` und `raycast`) mit eigener Kennung: ähnliche Formen bleiben verschieden,
+    /// gleiche gibt es nur einmal.
+    pub fn createShape(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u8) Error!u32 {
+        const gpa = w.gpa;
+        const mask = try w.readMesh(positions, indices, normals, materials);
+        var v: dagm.Voxels = @splat(0);
+        var hash = std.hash.Wyhash.init(0);
+        for (w.mesh.triangles.items, w.mesh.attributes.items) |t, a| {
+            for (t) |q| for (q) |x| if (!(x >= -1e-4 and x <= 1.0001)) return invalid("Form ragt aus ihrer Zelle (0..1)", .{});
+            rasterize(&v, t, @truncate(a.material));
+        }
+        inline for (.{ "triangles", "attributes", "smooth" }) |f| hash.update(std.mem.sliceAsBytes(@field(w.mesh, f).items));
+        const h = hash.final();
+        for (w.shapes.items) |s| {
+            if (s.hash != h) continue;
+            const same = inline for (.{ "triangles", "smooth" }) |f| {
+                if (!std.mem.eql(u8, std.mem.sliceAsBytes(@field(w.mesh, f).items), std.mem.sliceAsBytes(@field(s.mesh, f).items))) break false;
+            } else for (w.mesh.attributes.items, s.mesh.attributes.items) |a, b| {
+                if (a.material != b.material & 255) break false; // dort steht schon die Normalennummer
+            } else true;
+            if (same) return s.handle;
+        }
+        try w.shapes.ensureUnusedCapacity(gpa, 1);
+        const tag: u32 = @intCast(w.shapes.items.len + 1);
+        const id = try w.dag.makeTagged(&v, tag);
+        const c = try w.cell(id);
+        c.kind = .mixed; // verdeckt nie die Flächen der Nachbarn
+        var mesh = mesher.Mesh{};
+        errdefer mesh.deinit(gpa);
+        inline for (.{ "triangles", "attributes", "smooth" }) |f| try @field(mesh, f).appendSlice(gpa, @field(w.mesh, f).items);
+        const r = try w.uploadSmooth(&mesh);
+        errdefer w.smooth.give(gpa, r) catch {};
+        const n = try w.handle(id, c);
+        c.shape = tag;
+        w.shapes.appendAssumeCapacity(.{ .mesh = mesh, .clear = mask == mask_of[1], .handle = n, .hash = h });
+        return n;
+    }
+
+    /// Trägt ein Dreieck in ein 16^3-Raster ein; abgetastet in halber Voxelweite.
+    fn rasterize(v: *dagm.Voxels, t: mesher.Triangle, material: u8) void {
+        var long: f32 = 0;
+        for (0..3) |a| {
+            const b = t[(a + 1) % 3];
+            long = @max(long, @max(@abs(b[0] - t[a][0]), @max(@abs(b[1] - t[a][1]), @abs(b[2] - t[a][2]))));
+        }
+        const n: usize = @intFromFloat(@ceil(long * 32) + 1);
+        for (0..n + 1) |i| for (0..n + 1 - i) |j| {
+            const p = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n));
+            const q = @as(f32, @floatFromInt(j)) / @as(f32, @floatFromInt(n));
+            var at: [3]usize = undefined;
+            for (&at, 0..) |*x, a| x.* = @intFromFloat(std.math.clamp((t[0][a] * (1 - p - q) + t[1][a] * p + t[2][a] * q) * 16, 0, 15.5));
+            v[dagm.voxelIndex(at[0], at[1], at[2])] = material;
+        };
     }
 
     fn cell(w: *World, id: u32) Error!*Cell {
@@ -517,17 +583,22 @@ pub const World = struct {
         x.attributes = w.attributes.take(@intCast(m.len()));
         errdefer w.attributes.give(w.gpa, x.attributes) catch {};
         try w.attributes_gpu.grow(w.g, @as(usize, w.attributes.end) * 8);
-        if (m.smooth.items.len != 0) {
-            x.smooth = w.smooth.take(@intCast(m.smooth.items.len));
-            errdefer w.smooth.give(w.gpa, x.smooth) catch {};
-            if (w.smooth.end >= 1 << 24) return invalid("mehr als 2^24 Dreiecke mit Eckennormalen", .{});
-            try w.smooth_gpu.grow(w.g, @as(usize, w.smooth.end) * 12);
-            try w.g.write(w.smooth_gpu.ptr + @as(u64, x.smooth.start) * 12, std.mem.sliceAsBytes(m.smooth.items));
-            for (m.attributes.items, 1..) |*a, i| a.material |= (x.smooth.start + @as(u32, @intCast(i))) << 8;
-        }
+        x.smooth = try w.uploadSmooth(m);
         errdefer w.smooth.give(w.gpa, x.smooth) catch {};
         try w.g.write(w.attributes_gpu.ptr + @as(u64, x.attributes.start) * 8, std.mem.sliceAsBytes(m.attributes.items));
         return x;
+    }
+
+    /// Lädt die Eckennormalen und trägt ihre Nummern bei den Dreiecken ein.
+    fn uploadSmooth(w: *World, m: *const mesher.Mesh) Error!Ranges.Range {
+        if (m.smooth.items.len == 0) return .{};
+        const r = w.smooth.take(@intCast(m.smooth.items.len));
+        errdefer w.smooth.give(w.gpa, r) catch {};
+        if (w.smooth.end >= 1 << 24) return invalid("mehr als 2^24 Dreiecke mit Eckennormalen", .{});
+        try w.smooth_gpu.grow(w.g, @as(usize, w.smooth.end) * 12);
+        try w.g.write(w.smooth_gpu.ptr + @as(u64, r.start) * 12, std.mem.sliceAsBytes(m.smooth.items));
+        for (m.attributes.items, 1..) |*a, i| a.material |= (r.start + @as(u32, @intCast(i))) << 8;
+        return r;
     }
 
     fn drop(w: *World, x: *Geometry) Error!void {
@@ -537,7 +608,8 @@ pub const World = struct {
         x.* = .{};
     }
 
-    pub fn createMesh(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u8) Error!u32 {
+    /// Prüft ein Netz und legt es in `w.mesh` ab. Ergebnis: seine Strahlenmaske
+    fn readMesh(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u8) Error!u32 {
         const mesh = &w.mesh;
         mesh.clear();
         var mask: u32 = 0;
@@ -563,13 +635,18 @@ pub const World = struct {
         }
         if (mask == 3) return invalid("Wasser und anderes Material brauchen getrennte Netze", .{});
         if (mesh.len() == 0) return invalid("Netz ohne Fläche", .{});
+        return mask;
+    }
+
+    pub fn createMesh(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u8) Error!u32 {
+        const mask = try w.readMesh(positions, indices, normals, materials);
         const i = for (w.meshes.items, 0..) |m, i| {
             if (m == null) break i;
         } else blk: {
             try w.meshes.append(w.gpa, null);
             break :blk w.meshes.items.len - 1;
         };
-        w.meshes.items[i] = .{ .geometry = try w.upload(mesh), .mask = mask }; // bei Fehler bleibt der Platz leer
+        w.meshes.items[i] = .{ .geometry = try w.upload(&w.mesh), .mask = mask }; // bei Fehler bleibt der Platz leer
         return @intCast(i);
     }
 
@@ -787,10 +864,10 @@ pub const World = struct {
     /// Räumt nicht mehr erreichbare DAG-Knoten weg; alle Verweise ändern sich.
     fn collect(w: *World) Error!void {
         const gpa = w.gpa;
-        var keep: std.ArrayList(u32) = .empty;
+        var keep: std.ArrayList(Dag.Keep) = .empty;
         defer keep.deinit(gpa);
-        var it = w.cells.keyIterator();
-        while (it.next()) |k| try keep.append(gpa, k.*);
+        var it = w.cells.iterator();
+        while (it.next()) |x| try keep.append(gpa, .{ .cell = x.key_ptr.*, .tag = x.value_ptr.shape });
         var cells: @TypeOf(w.cells) = .empty;
         errdefer cells.deinit(gpa);
         try cells.ensureTotalCapacity(gpa, w.cells.count());
@@ -977,8 +1054,10 @@ pub const World = struct {
                     k.failed = true;
                     return;
                 };
-                const number = k.w.cells.get(id).?.number;
-                for (k.mesh.attributes.items[start..]) |*x| x.material = number << 8;
+                const c = k.w.cells.get(id).?;
+                if (c.shape == 0) for (k.mesh.attributes.items[start..]) |*x| {
+                    x.material = c.number << 8;
+                };
                 k.counts[2 * i] = @intCast(middle - start);
                 k.counts[2 * i + 1] = @intCast(k.mesh.len() - middle);
             }
@@ -1104,6 +1183,14 @@ pub const World = struct {
 
     /// Hängt das Netz einer Zelle an; ab der zurückgegebenen Stelle ist es durchsichtig.
     fn addCell(w: *const World, m_out: *mesher.Mesh, id: u32) Error!usize {
+        const shape = w.cells.get(id).?.shape;
+        if (shape != 0) {
+            const s = &w.shapes.items[shape - 1];
+            const start = m_out.len();
+            try m_out.triangles.appendSlice(w.gpa, s.mesh.triangles.items);
+            try m_out.attributes.appendSlice(w.gpa, s.mesh.attributes.items);
+            return if (s.clear) start else m_out.len();
+        }
         var v: dagm.Voxels = undefined;
         w.dag.readCell(id, &v);
         var solid: mesher.Grid = @splat(false);

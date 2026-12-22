@@ -16,7 +16,6 @@
 .version 8.0
 .target sm_80
 .address_size 64
-.const .align 16 .b8 params[512];
 
 #define P_AS 0
 #define P_ATTR 8
@@ -82,12 +81,30 @@
 #define P_METER 472
 #define P_ADAPT 480
 #define P_NODES 488
+#define P_SH 496
+#define P_SHQ 504
 
-#define CF(r, off) ld.const.f32 r, [params+off];
-#define CU(r, off) ld.const.u32 r, [params+off];
-#define CP(r, off) ld.const.u64 r, [params+off];
-#define CV3(x, y, z, off) { .reg .f32 pad_;  ld.const.v4.f32 {x, y, z, pad_}, [params+off]; }
-#define CV4(x, y, z, w, off) ld.const.v4.f32 {x, y, z, w}, [params+off];
+// This file is built twice. The path tracer runs in OptiX; the image passes (IMAGE) trace no
+// rays and run as plain CUDA kernels, which start faster and get registers of their own.
+#ifdef IMAGE
+#define ENTRY(name) .visible .entry name(.param .align 16 .b8 params[528])
+#define FROM ld.param
+#define INDEX(px, py) { .reg .u32 a_, b_;  .reg .pred q_; \
+    mov.u32 a_, %ctaid.x;  mov.u32 b_, %ntid.x;  mul.lo.u32 px, a_, b_;  mov.u32 a_, %tid.x;  add.u32 px, px, a_; \
+    mov.u32 a_, %ctaid.y;  mov.u32 b_, %ntid.y;  mul.lo.u32 py, a_, b_;  mov.u32 a_, %tid.y;  add.u32 py, py, a_; \
+    ld.param.u32 a_, [params+512];  ld.param.u32 b_, [params+516]; \
+    setp.ge.u32 q_, px, a_;  setp.ge.or.u32 q_, py, b_, q_;  @q_ ret; }
+#else
+.const .align 16 .b8 params[512];
+#define ENTRY(name) .visible .entry __raygen__##name()
+#define FROM ld.const
+#define INDEX(px, py) call (px), _optix_get_launch_index_x, ();  call (py), _optix_get_launch_index_y, ();
+#endif
+#define CF(r, off) FROM.f32 r, [params+off];
+#define CU(r, off) FROM.u32 r, [params+off];
+#define CP(r, off) FROM.u64 r, [params+off];
+#define CV3(x, y, z, off) { .reg .f32 pad_;  FROM.v4.f32 {x, y, z, pad_}, [params+off]; }
+#define CV4(x, y, z, w, off) FROM.v4.f32 {x, y, z, w}, [params+off];
 #define DOT(d, ax, ay, az, bx, by, bz) \
     mul.f32 d, ax, bx;  fma.rn.f32 d, ay, by, d;  fma.rn.f32 d, az, bz, d;
 #define CROSS(x, y, z, ax, ay, az, bx, by, bz) { .reg .f32 m_; \
@@ -245,7 +262,7 @@
 
 // transmittance T of height fog over distance t from the eye along (X, Y, Z)
 #define FOG(T, t, Y) { .reg .f32 k_, h_, y_, z_, a_, b_, e_;  .reg .pred q_;  CV4(k_, h_, y_, z_, P_FOG) \
-    ld.const.f32 a_, [params+P_EYE+4];  sub.f32 a_, a_, y_;  max.f32 a_, a_, 0.0;  mul.f32 a_, a_, h_;  neg.f32 a_, a_;  ex2.approx.f32 a_, a_; \
+    FROM.f32 a_, [params+P_EYE+4];  sub.f32 a_, a_, y_;  max.f32 a_, a_, 0.0;  mul.f32 a_, a_, h_;  neg.f32 a_, a_;  ex2.approx.f32 a_, a_; \
     mul.f32 b_, Y, t;  mul.f32 b_, b_, h_;  max.f32 b_, b_, -8.0; \
     abs.f32 e_, b_;  setp.lt.f32 q_, e_, 1e-3;  selp.f32 b_, 1e-3, b_, q_; \
     neg.f32 e_, b_;  ex2.approx.f32 e_, e_;  sub.f32 e_, 1.0, e_;  rcp.approx.f32 b_, b_;  mul.f32 e_, e_, b_; \
@@ -335,9 +352,11 @@
     fma.rn.f32 f_, tsum, 0.012, 1.0;  rcp.approx.f32 f_, f_;  mul.f32 gx, gx, f_;  mul.f32 gz, gz, f_; \
     neg.f32 nx, gx;  mov.f32 ny, 1.0;  neg.f32 nz, gz;  NORMALIZE(nx, ny, nz) }
 
-.visible .entry __raygen__render()
+#ifndef IMAGE
+ENTRY(render)
 {
     .reg .u32 num;
+    .reg .f32 sns, sdist, hv, hd, hn;                      // sun: n.s, distance to what blocks it, history
     .reg .pred fresh;
     .reg .u32 px, py, pw, ph, pix, rng, nq, nid0, trimat, mat, alb8, nmir, sel, b, nb, flags, tu, ncand, w0, w1, rm, ppi, mask0;
     .reg .u32 ck0, cn0, ck1, cn1, ck2, cn2, wet;
@@ -349,8 +368,7 @@
     .reg .f32 c0r, c0g, c0b, c0v, c1r, c1g, c1b, c1v, c2r, c2g, c2b, c2v, gr, gg, gb, a1r, a1g, a1b, ns1, sr, sg, sb, sv;
     .reg .pred hit, p, vis, rest, haspp, f0, f1, f2;
 
-    call (px), _optix_get_launch_index_x, ();
-    call (py), _optix_get_launch_index_y, ();
+    INDEX(px, py)
     CU(pw, P_W)  CU(ph, P_H)  CP(as, P_AS)  CU(flags, P_FLAGS)
     mad.lo.u32 pix, py, pw, px;
     CU(rng, P_FRAME)
@@ -387,6 +405,7 @@
     mov.f32 mr, 1.0;  mov.f32 mg, 1.0;  mov.f32 mb, 1.0;  mov.f32 tsum, 0.0;  mov.u32 nmir, 0;  mov.u32 wet, 0;  mov.u32 mask0, 3;  mov.f32 mz, 0.0;
     mov.f32 er, 0.0;  mov.f32 eg, 0.0;  mov.f32 eb, 0.0;
     mov.f32 ir, 0.0;  mov.f32 ig, 0.0;  mov.f32 ib, 0.0;
+    mov.f32 sns, 0.0;  mov.f32 sdist, 0.0;  mov.f32 sv0, 0.0;  mov.f32 hw, 0.0;  mov.f32 hv, 0.0;  mov.f32 hd, 0.0;  mov.f32 hn, 0.0;
 
     // ---------------- primary visibility, followed through water and metal
 PRIM:
@@ -414,7 +433,7 @@ DRY:
     setp.gt.f32 p, mz, 0.0;  selp.u32 alb8, 1, 0, p;
     mov.f32 hl, 0.0;
     CP(a, P_RES)  mad.wide.u32 a, pix, 8, a;  mov.u32 w0, 0;  st.global.v2.u32 [a], {w0, w0};
-    bra STORE;
+    bra GUIDES;
 PHIT:
     add.f32 tsum, tsum, th;
     MATERIAL
@@ -507,17 +526,15 @@ SOLID:
     max.f32 r0, aw, 0.0;
     mul.f32 r1, r0, mr;  fma.rn.f32 er, r1, ar, er;  mul.f32 r1, r0, mg;  fma.rn.f32 eg, r1, ag, eg;  mul.f32 r1, r0, mb;  fma.rn.f32 eb, r1, ab, eb;
     mul.f32 ar, ar, mr;  mul.f32 ag, ag, mg;  mul.f32 ab, ab, mb;
-    // ---------------- sun on the primary surface: sharp, not denoised
-    mov.f32 sv0, 0.0;
+    // ---------------- sun on the primary surface; the last filter pass adds it
     DOT(r3, nx, ny, nz, sx, sy, sz)
     setp.le.f32 p, r3, 0.0;
     @p bra NOSUN;
+    mov.f32 sns, r3;
     SHADOW(ox, oy, oz, sx, sy, sz, 1e5)
-    @!vis bra NOSUN;
-    mov.f32 sv0, 1.0;
-    mul.f32 r0, ar, r3;  fma.rn.f32 er, r0, scr, er;
-    mul.f32 r0, ag, r3;  fma.rn.f32 eg, r0, scg, eg;
-    mul.f32 r0, ab, r3;  fma.rn.f32 eb, r0, scb, eb;
+    selp.f32 sv0, 1.0, 0.0, vis;
+    @vis bra NOSUN;
+    call (sdist), _optix_hitobject_get_ray_tmax, ();
 NOSUN:
     FOG(r3, tsum, d0y)
     max.f32 r4, d0y, 0.03;  SKYLOW(r0, r1, r2, d0x, r4, d0z)  sub.f32 r4, 1.0, r3;
@@ -547,6 +564,85 @@ NOSUN:
     setp.gt.and.f32 haspp, ppx, 0.0, haspp;  setp.gt.and.f32 haspp, ppy, 0.0, haspp;
     setp.lt.and.f32 haspp, ppx, r0, haspp;   setp.lt.and.f32 haspp, ppy, r1, haspp;
     setp.gt.and.f32 haspp, pz, 0.01, haspp;  setp.eq.and.f32 haspp, mz, 0.0, haspp;
+
+    // Everything that only the primary surface needs is finished here, before the rays that
+    // follow: what is not alive across a trace call does not have to be saved for it.
+    // ---------------- temporal accumulation, bilinear with surface test
+    mov.f32 hr, 0.0;  mov.f32 hg, 0.0;  mov.f32 hb, 0.0;  mov.f32 hl, 0.0;  mov.f32 hw, 0.0;
+    @!haspp bra GUIDES;
+    {
+        .reg .f32 fx, fy, w, wx, wy, c0, c1, c2, c3;
+        .reg .s32 ix, iy, i, jx, jy, sw, sh;
+        .reg .u32 q0, q1, q2, idx;
+        .reg .u64 gp, hp, aa, sp;
+        .reg .pred q;
+        CP(gp, P_GP)  CP(hp, P_HIST)  CP(sp, P_SHQ)
+        mov.b32 sw, pw;  mov.b32 sh, ph;
+        add.f32 fx, ppx, -0.5;  add.f32 fy, ppy, -0.5;
+        cvt.rmi.s32.f32 ix, fx;  cvt.rmi.s32.f32 iy, fy;
+        cvt.rn.f32.s32 wx, ix;  cvt.rn.f32.s32 wy, iy;
+        sub.f32 fx, fx, wx;  sub.f32 fy, fy, wy;
+        mov.s32 i, 0;
+      TAP:
+        and.b32 jx, i, 1;  shr.s32 jy, i, 1;
+        setp.eq.s32 q, jx, 1;  sub.f32 w, 1.0, fx;  selp.f32 w, fx, w, q;
+        setp.eq.s32 q, jy, 1;  sub.f32 wy, 1.0, fy;  selp.f32 wy, fy, wy, q;
+        mul.f32 w, w, wy;
+        add.s32 jx, jx, ix;  add.s32 jy, jy, iy;
+        setp.ge.s32 q, jx, 0;  setp.ge.and.s32 q, jy, 0, q;  setp.lt.and.s32 q, jx, sw, q;  setp.lt.and.s32 q, jy, sh, q;
+        @!q bra TAPN;
+        mad.lo.s32 jy, jy, sw, jx;  mov.b32 idx, jy;
+        mad.wide.u32 aa, idx, 16, gp;  ld.global.v2.u32 {q0, q1}, [aa];  ld.global.u32 q2, [aa+12];
+        NDIFF(q2, nq, q2)
+        mov.b32 c0, q0;  shr.u32 q1, q1, 24;
+        sub.f32 c0, c0, pz;  abs.f32 c0, c0;  mul.f32 c1, pz, 0.03;
+        setp.lt.f32 q, c0, c1;  setp.eq.and.u32 q, q1, nid0, q;  setp.lt.and.u32 q, q2, 24, q;
+        @!q bra TAPN;
+        mad.wide.u32 aa, idx, 8, hp;  ld.global.v2.u32 {q0, q1}, [aa];
+        UNHALF2(c0, c1, q0)
+        UNHALF2(c2, c3, q1)
+        fma.rn.f32 hr, w, c0, hr;  fma.rn.f32 hg, w, c1, hg;  fma.rn.f32 hb, w, c2, hb;  fma.rn.f32 hl, w, c3, hl;
+        mad.wide.u32 aa, idx, 8, sp;  ld.global.v2.u32 {q0, q1}, [aa];
+        UNHALF2(c0, c1, q0)
+        UNHALF2(c2, c3, q1)
+        fma.rn.f32 hv, w, c0, hv;  fma.rn.f32 hd, w, c2, hd;  fma.rn.f32 hn, w, c3, hn;
+        add.f32 hw, hw, w;
+      TAPN:
+        add.s32 i, i, 1;
+        setp.lt.s32 q, i, 4;
+        @q bra TAP;
+    }
+    setp.lt.f32 p, hw, 0.01;
+    @p bra GUIDES;
+    rcp.approx.f32 r0, hw;
+    mul.f32 hr, hr, r0;  mul.f32 hg, hg, r0;  mul.f32 hb, hb, r0;  mul.f32 hl, hl, r0;
+GUIDES:
+    // ---------------- how much of the sun is seen, averaged over time where its shadow is soft.
+    // Entry: visibility, n.s | width of the half shadow in units, frames
+    {
+        .reg .f32 k, n, d, e, ux, uy, uz;
+        setp.lt.f32 p, hw, 0.01;  max.f32 k, hw, 0.01;  rcp.approx.f32 k, k;  selp.f32 k, 0.0, k, p;
+        mul.f32 hv, hv, k;  mul.f32 hd, hd, k;  mul.f32 hn, hn, k;
+        CF(e, P_SUNR)  mul.f32 e, e, 2.0;  mul.f32 e, e, sdist;
+        setp.gt.f32 p, hd, 0.0;  sub.f32 d, e, hd;  fma.rn.f32 d, d, 0.2, hd;  selp.f32 d, d, e, p;
+        mul.f32 e, hd, 0.97;  setp.gt.f32 p, sdist, 0.0;  selp.f32 d, d, e, p;
+        // in pixels; sharp edges keep no history, they would blur
+        CV3(ux, uy, uz, P_U)  DOT(k, ux, uy, uz, ux, uy, uz)  sqrt.approx.f32 k, k;  mul.f32 k, k, 2.0;  mul.f32 k, k, zv;
+        cvt.rn.f32.u32 e, pw;  mul.f32 e, e, d;  max.f32 k, k, 1e-6;  div.approx.f32 e, e, k;
+        add.f32 e, e, -1.0;  fma.rn.f32 e, e, 8.0, 1.0;  max.f32 e, e, 1.0;
+        CU(tu, P_CCAP)  setp.lt.u32 p, tu, 64;  selp.f32 n, 6.0, 24.0, p;  min.f32 e, e, n;
+        add.f32 n, hn, 1.0;  min.f32 n, n, e;  rcp.approx.f32 k, n;
+        sub.f32 e, sv0, hv;  fma.rn.f32 hv, e, k, hv;
+        HALF2(w0, hv, sns)  HALF2(w1, d, n)
+        CP(a, P_SH)  mad.wide.u32 a, pix, 8, a;  st.global.v2.u32 [a], {w0, w1};
+    }
+    HALF2(w0, er, eg)
+    HALF2(w1, eb, eb)
+    bfi.b32 w1, nq, w1, 16, 16;
+    shl.b32 tu, nid0, 24;  or.b32 alb8, alb8, tu;
+    setp.gt.f32 p, mz, 0.0;  selp.f32 zv, mz, zv, p;  mov.b32 tu, zv;
+    CP(a, P_G)  mad.wide.u32 a, pix, 16, a;  st.global.v4.u32 [a], {tu, alb8, w0, w1};
+    setp.eq.u32 p, nid0, 255;  @p bra STORE;
 
     // ---------------- torches on the primary surface: RIS + temporal reservoir (ReSTIR DI)
     mov.f32 wsum, 0.0;  mov.f32 selp_, 0.0;  mov.u32 sel, 0;  mov.u32 rm, 1;
@@ -580,9 +676,37 @@ NOTEMP0:
     mov.u32 rm, 1;
 NOTEMP:
     mov.f32 W, 0.0;
-    setp.le.f32 p, selp_, 0.0;
-    @p bra NOTORCH;
+    setp.le.f32 vis, selp_, 0.0;
+    @vis bra KEPT;
     cvt.rn.f32.u32 r0, rm;  mul.f32 r0, r0, selp_;  rcp.approx.f32 r0, r0;  mul.f32 W, wsum, r0;
+KEPT:
+    shl.b32 rm, rm, 24;  or.b32 w0, sel, rm;
+    CP(a, P_RES)  mad.wide.u32 a, pix, 8, a;  mov.b32 w1, W;  st.global.v2.u32 [a], {w0, w1};
+
+    // ---------------- then one bounce and the cache. Where the cache knows the place well,
+    // a pixel traces every other frame (checkerboard) and lives on its history in between
+    // New on screen: this entry becomes the first light of the pixel. Ask up to half a cell
+    // beside it, so that cells still being learned show as grain, which the filter removes,
+    // and not as tiles, which it takes for lighting.
+    mov.f32 ex, 0.0;  mov.f32 ey, 0.0;  mov.f32 ez, 0.0;
+    setp.ge.f32 p, hw, 0.01;
+    @p bra PLACED;
+    RND(ex)  RND(ey)  RND(ez)
+    add.f32 ex, ex, -0.5;  add.f32 ey, ey, -0.5;  add.f32 ez, ez, -0.5;
+    DOT(r0, ex, ey, ez, nx, ny, nz)  neg.f32 r0, r0;
+    fma.rn.f32 ex, nx, r0, ex;  fma.rn.f32 ey, ny, r0, ey;  fma.rn.f32 ez, nz, r0, ez;
+    mul.f32 r0, tsum, 0.0104;  max.f32 r0, r0, 0.125;
+    mul.f32 ex, ex, r0;  mul.f32 ey, ey, r0;  mul.f32 ez, ez, r0;
+PLACED:
+    add.f32 ox, ox, ex;  add.f32 oy, oy, ey;  add.f32 oz, oz, ez;
+    CACHEFIND(sl0, ck0, f0, cn0, c0r, c0g, c0b, c0v)
+    sub.f32 ox, ox, ex;  sub.f32 oy, oy, ey;  sub.f32 oz, oz, ez;
+    shr.u32 tu, px, 3;  shr.u32 w0, py, 2;  add.u32 tu, tu, w0;  CU(w0, P_FRAME)  add.u32 tu, tu, w0;  and.b32 tu, tu, 1;
+    setp.eq.u32 rest, tu, 0;  setp.gt.and.u32 rest, cn0, 3, rest;  and.b32 tu, flags, 2;  setp.eq.and.u32 rest, tu, 0, rest;
+    setp.ge.f32 p, hw, 0.01;  setp.gt.or.u32 p, cn0, 32, p;  and.pred rest, rest, p;     // no history and a cell still learning
+    @rest bra HISTORY;
+    setp.eq.f32 p, W, 0.0;
+    @p bra NOTORCH;
     TORCH(r3, sel)
     SHADOW(ox, oy, oz, qx, qy, qz, 0.98)
     @!vis bra NOTORCH;
@@ -590,20 +714,10 @@ NOTEMP:
     LIGHTCOL(ir, ig, ib, sel)
     mul.f32 ir, ir, r0;  mul.f32 ig, ig, r0;  mul.f32 ib, ib, r0;
 NOTORCH:
-    shl.b32 rm, rm, 24;  or.b32 sel, sel, rm;
-    CP(a, P_RES)  mad.wide.u32 a, pix, 8, a;  mov.b32 w1, W;  st.global.v2.u32 [a], {sel, w1};
-
-    CACHEFIND(sl0, ck0, f0, cn0, c0r, c0g, c0b, c0v)
-    setp.ne.u32 rest, flags, flags;
     and.b32 tu, flags, 2;
     setp.ne.u32 p, tu, 0;
     @p bra REFPATH;
 
-    // ---------------- one bounce, then the cache. Where the cache knows the place well,
-    // a pixel traces every other frame (checkerboard) and lives on its history in between
-    shr.u32 tu, px, 3;  shr.u32 w0, py, 2;  add.u32 tu, tu, w0;  CU(w0, P_FRAME)  add.u32 tu, tu, w0;  and.b32 tu, tu, 1;
-    setp.eq.u32 rest, tu, 0;  setp.gt.and.u32 rest, cn0, 3, rest;
-    @rest bra HISTORY;
     BLUE(r0, r1, 0)
     COSDIR(r0, r1)
     mov.f32 gr, 0.0;  mov.f32 gg, 0.0;  mov.f32 gb, 0.0;
@@ -739,51 +853,8 @@ PATHEND:
     add.f32 hr, hr, ir;  add.f32 hg, hg, ig;  add.f32 hb, hb, ib;  add.f32 hl, hl, 1.0;
     st.global.v4.f32 [a], {hr, hg, hb, hl};
 HISTORY:
-    // ---------------- temporal accumulation, bilinear with surface test
-    mov.f32 hr, 0.0;  mov.f32 hg, 0.0;  mov.f32 hb, 0.0;  mov.f32 hl, 0.0;  mov.f32 hw, 0.0;
-    @!haspp bra SEED;
-    {
-        .reg .f32 fx, fy, w, wx, wy, c0, c1, c2, c3;
-        .reg .s32 ix, iy, i, jx, jy, sw, sh;
-        .reg .u32 q0, q1, q2, idx;
-        .reg .u64 gp, hp, aa;
-        .reg .pred q;
-        CP(gp, P_GP)  CP(hp, P_HIST)
-        mov.b32 sw, pw;  mov.b32 sh, ph;
-        add.f32 fx, ppx, -0.5;  add.f32 fy, ppy, -0.5;
-        cvt.rmi.s32.f32 ix, fx;  cvt.rmi.s32.f32 iy, fy;
-        cvt.rn.f32.s32 wx, ix;  cvt.rn.f32.s32 wy, iy;
-        sub.f32 fx, fx, wx;  sub.f32 fy, fy, wy;
-        mov.s32 i, 0;
-      TAP:
-        and.b32 jx, i, 1;  shr.s32 jy, i, 1;
-        setp.eq.s32 q, jx, 1;  sub.f32 w, 1.0, fx;  selp.f32 w, fx, w, q;
-        setp.eq.s32 q, jy, 1;  sub.f32 wy, 1.0, fy;  selp.f32 wy, fy, wy, q;
-        mul.f32 w, w, wy;
-        add.s32 jx, jx, ix;  add.s32 jy, jy, iy;
-        setp.ge.s32 q, jx, 0;  setp.ge.and.s32 q, jy, 0, q;  setp.lt.and.s32 q, jx, sw, q;  setp.lt.and.s32 q, jy, sh, q;
-        @!q bra TAPN;
-        mad.lo.s32 jy, jy, sw, jx;  mov.b32 idx, jy;
-        mad.wide.u32 aa, idx, 16, gp;  ld.global.v2.u32 {q0, q1}, [aa];  ld.global.u32 q2, [aa+12];
-        NDIFF(q2, nq, q2)
-        mov.b32 c0, q0;  shr.u32 q1, q1, 24;
-        sub.f32 c0, c0, pz;  abs.f32 c0, c0;  mul.f32 c1, pz, 0.03;
-        setp.lt.f32 q, c0, c1;  setp.eq.and.u32 q, q1, nid0, q;  setp.lt.and.u32 q, q2, 24, q;
-        @!q bra TAPN;
-        mad.wide.u32 aa, idx, 8, hp;  ld.global.v2.u32 {q0, q1}, [aa];
-        UNHALF2(c0, c1, q0)
-        UNHALF2(c2, c3, q1)
-        fma.rn.f32 hr, w, c0, hr;  fma.rn.f32 hg, w, c1, hg;  fma.rn.f32 hb, w, c2, hb;  fma.rn.f32 hl, w, c3, hl;
-        add.f32 hw, hw, w;
-      TAPN:
-        add.s32 i, i, 1;
-        setp.lt.s32 q, i, 4;
-        @q bra TAP;
-    }
     setp.lt.f32 p, hw, 0.01;
     @p bra SEED;
-    rcp.approx.f32 r0, hw;
-    mul.f32 hr, hr, r0;  mul.f32 hg, hg, r0;  mul.f32 hb, hb, r0;  mul.f32 hl, hl, r0;
     @!rest bra BLEND;
     mov.f32 ir, hr;  mov.f32 ig, hg;  mov.f32 ib, hb;
     bra STORE;
@@ -792,7 +863,8 @@ SEED:
     mov.f32 hl, 0.0;
     and.b32 tu, flags, 4;  setp.ne.u32 p, tu, 0;  setp.lt.or.u32 p, cn0, 4, p;
     @p bra BLEND;
-    mov.f32 hr, c0r;  mov.f32 hg, c0g;  mov.f32 hb, c0b;  mov.f32 hl, 6.0;
+    mov.f32 hr, c0r;  mov.f32 hg, c0g;  mov.f32 hb, c0b;
+    cvt.rn.f32.u32 hl, cn0;  mul.f32 hl, hl, 0.0625;          // its error is shared by the whole cell: trust it late
     @!rest bra BLEND;
     mov.f32 ir, hr;  mov.f32 ig, hg;  mov.f32 ib, hb;
     bra STORE;
@@ -807,27 +879,26 @@ STORE:
     HALF2(w0, ir, ig)
     HALF2(w1, ib, hl)
     CP(a, P_IRR)  mad.wide.u32 a, pix, 8, a;  st.global.v2.u32 [a], {w0, w1};
-    HALF2(w0, er, eg)
-    HALF2(w1, eb, eb)
-    bfi.b32 w1, nq, w1, 16, 16;
-    shl.b32 nid0, nid0, 24;  or.b32 alb8, alb8, nid0;
-    setp.gt.f32 p, mz, 0.0;  selp.f32 zv, mz, zv, p;  mov.b32 tu, zv;
-    CP(a, P_G)  mad.wide.u32 a, pix, 16, a;  st.global.v4.u32 [a], {tu, alb8, w0, w1};
     ret;
 }
 
+.visible .entry __miss__ms() { ret; }
+.visible .entry __closesthit__ch() { ret; }
+
+#else
 // Edge-aware a-trous filter on demodulated light; the last pass also composes
-.visible .entry __raygen__filter()
+ENTRY(filter)
 {
     .reg .u32 px, py, pw, ph, pix, nid, w0, w1, g0, g1, g2, g3, last, tu, q0, q1, q2, nq, t0, t1, idx;
-    .reg .s32 i, j, sx, sy, step, sw, sh, spx, spy;
+    .reg .s32 i, j, sx, sy, step, reach, sw, sh, spx, spy;
     .reg .u64 X, G, a;
     .reg .f32 r, g, b, len, l0, lum, z, zc, c0, c, k, kz, w, ws, sr, sg, sb, cr, cg, cb, cl, u, v;
     .reg .f32 ua, va, wa, iw, ih, er, eg, eb, ar, ag, ab, x;
+    .reg .f32 sv, sns, sd, sn, lo, hi, ds, dn;
+    .reg .u64 S;
     .reg .pred p, q;
-    call (px), _optix_get_launch_index_x, ();
-    call (py), _optix_get_launch_index_y, ();
-    CU(pw, P_W)  CU(ph, P_H)  CP(X, P_X)  CP(G, P_G)  CU(tu, P_STEP)  mov.b32 step, tu;
+    INDEX(px, py)
+    CP(S, P_SH)  CU(pw, P_W)  CU(ph, P_H)  CP(X, P_X)  CP(G, P_G)  CU(tu, P_STEP)  mov.b32 step, tu;
     mov.b32 sw, pw;  mov.b32 sh, ph;  mov.b32 spx, px;  mov.b32 spy, py;
     mad.lo.u32 pix, py, pw, px;
     mad.wide.u32 a, pix, 16, G;  ld.global.v4.u32 {g0, g1, g2, g3}, [a];
@@ -837,6 +908,10 @@ STORE:
     mov.b32 z, g0;
     shr.u32 nid, g1, 24;
     mov.f32 sr, r;  mov.f32 sg, g;  mov.f32 sb, b;
+    mad.wide.u32 a, pix, 8, S;  ld.global.v2.u32 {t0, t1}, [a];
+    UNHALF2(sv, sns, t0)
+    UNHALF2(sd, sn, t1)
+    mov.f32 lo, sv;  mov.f32 hi, sv;  max.f32 ds, sd, 1e-6;  rcp.approx.f32 ds, ds;  setp.gt.f32 p, sd, 0.0;  selp.f32 dn, 1.0, 0.0, p;  selp.f32 ds, ds, 0.0, p;
     setp.eq.u32 p, nid, 255;
     @p bra FDONE;
     // signed distance along the surface normal: n.eye + (n.W + u n.U + v n.V) * z
@@ -858,13 +933,15 @@ STORE:
     mul.f32 l0, r, 0.3;  fma.rn.f32 l0, g, 0.6, l0;  fma.rn.f32 l0, b, 0.1, l0;
     max.f32 k, len, 1.0;  rcp.approx.f32 k, k;  fma.rn.f32 k, k, 4.0, 0.35;      // wide while history is short
     add.f32 x, l0, 0.05;  mul.f32 k, k, x;  rcp.approx.f32 k, k;
+    // later passes reach further where there is hardly any history yet
+    mov.s32 reach, step;  setp.gt.s32 p, step, 1;  setp.lt.and.f32 p, len, 16.0, p;  @p mad.lo.s32 reach, step, 2, 1;
     mov.f32 ws, 1.0;
     mov.s32 j, -1;
 YL: mov.s32 i, -1;
 XL: or.b32 sx, i, j;
     setp.eq.s32 p, sx, 0;
     @p bra XN;
-    mad.lo.s32 sx, i, step, spx;  mad.lo.s32 sy, j, step, spy;
+    mad.lo.s32 sx, i, reach, spx;  mad.lo.s32 sy, j, reach, spy;
     setp.ge.s32 p, sx, 0;  setp.ge.and.s32 p, sy, 0, p;  setp.lt.and.s32 p, sx, sw, p;  setp.lt.and.s32 p, sy, sh, p;
     @!p bra XN;
     cvt.rn.f32.s32 u, sx;  cvt.rn.f32.s32 v, sy;
@@ -885,10 +962,61 @@ XL: or.b32 sx, i, j;
     neg.f32 c, c;  ex2.approx.f32 w, c;
     mul.lo.s32 sx, i, j;  setp.eq.s32 p, sx, 0;  selp.f32 x, 0.6, 0.36, p;  mul.f32 w, w, x;
     fma.rn.f32 sr, w, cr, sr;  fma.rn.f32 sg, w, cg, sg;  fma.rn.f32 sb, w, cb, sb;  add.f32 ws, ws, w;
+    setp.ne.s32 p, step, 1;  @p bra XN;
+    mad.wide.u32 a, idx, 8, S;  ld.global.v2.u32 {t0, t1}, [a];
+    UNHALF2(cr, cg, t0)
+    UNHALF2(cb, cl, t1)
+    min.f32 lo, lo, cr;  max.f32 hi, hi, cr;  setp.gt.f32 p, cb, 0.0;  max.f32 cb, cb, 1e-6;  rcp.approx.f32 cb, cb;  @p add.f32 ds, ds, cb;  @p add.f32 dn, dn, 1.0;
 XN: add.s32 i, i, 1;  setp.le.s32 p, i, 1;  @p bra XL;
     add.s32 j, j, 1;  setp.le.s32 p, j, 1;  @p bra YL;
     rcp.approx.f32 ws, ws;
     mul.f32 sr, sr, ws;  mul.f32 sg, sg, ws;  mul.f32 sb, sb, ws;
+    // ---------------- soft shadow of the sun: average over a disc no wider than the half
+    // shadow itself (from the distance to what blocks the sun), so contact shadows stay sharp
+    // (the first pass looks around for one and hands its width on, 0 = none)
+    setp.ne.s32 q, step, 1;  sub.f32 x, hi, lo;  setp.ge.or.f32 q, x, 0.004, q;
+    setp.le.f32 p, sns, 0.0;  setp.eq.or.f32 p, dn, 0.0, p;  @!q mov.f32 sd, 0.0;
+    @p bra FDONE;  @!q bra FDONE;
+    { .reg .f32 ux, uy, uz, vx, vy, vz, wx, wy, wz, ox, oy, oz, tx, ty, tz, lx, ly, lz, rad, rho, phi, n, f, e, tv;
+      .reg .u32 m, cnt;
+      rcp.approx.f32 ds, ds;  mul.f32 sd, ds, dn;                                                      // harmonic mean: the near blocker draws the edge
+      CV3(ux, uy, uz, P_U)  CV3(vx, vy, vz, P_V)  CV3(wx, wy, wz, P_WD)  CV3(lx, ly, lz, P_SUN)
+      DOT(rad, ux, uy, uz, ux, uy, uz)  sqrt.approx.f32 rad, rad;  mul.f32 rad, rad, iw;  mul.f32 rad, rad, z;       // size of a pixel
+      mul.f32 rho, sd, 0.5;  div.approx.f32 rad, rho, rad;
+      setp.lt.f32 p, rad, 1.0;  @p mov.f32 sd, 0.0;  @p bra FDONE;
+      min.f32 rad, rad, 32.0;
+      mov.u32 cnt, 16;  setp.gt.s32 p, step, 1;  @p mov.u32 cnt, 8;  @p mul.f32 rad, rad, 0.5;
+      cvt.rn.f32.u32 n, cnt;  rcp.approx.f32 n, n;
+#define RAY(X_, Y_, zz, a0, a1, a2) fma.rn.f32 e, X_, iw, -1.0;  fma.rn.f32 f, Y_, ih, 1.0; \
+      fma.rn.f32 a0, ux, e, wx;  fma.rn.f32 a0, vx, f, a0;  mul.f32 a0, a0, zz;  fma.rn.f32 a1, uy, e, wy;  fma.rn.f32 a1, vy, f, a1;  mul.f32 a1, a1, zz; \
+      fma.rn.f32 a2, uz, e, wz;  fma.rn.f32 a2, vz, f, a2;  mul.f32 a2, a2, zz;
+      cvt.rn.f32.s32 u, spx;  add.f32 u, u, 0.5;  cvt.rn.f32.s32 v, spy;  add.f32 v, v, 0.5;
+      RAY(u, v, z, ox, oy, oz)
+      BLUE(phi, f, 5)  mul.f32 phi, phi, 6.2831853;
+      mul.f32 rho, rho, rho;  rcp.approx.f32 rho, rho;
+      mov.f32 ws, 1.0;  mov.u32 m, 0;
+    VL: cvt.rn.f32.u32 e, m;  fma.rn.f32 tx, e, 2.3999632, phi;  add.f32 e, e, f;  mul.f32 e, e, n;  sqrt.approx.f32 e, e;  mul.f32 e, e, rad;
+      cos.approx.f32 ty, tx;  sin.approx.f32 tz, tx;  mul.f32 ty, ty, e;  mul.f32 tz, tz, e;  mov.f32 tv, f;
+      cvt.rni.s32.f32 sx, ty;  cvt.rni.s32.f32 sy, tz;  add.s32 sx, sx, spx;  add.s32 sy, sy, spy;
+      setp.ge.s32 p, sx, 0;  setp.ge.and.s32 p, sy, 0, p;  setp.lt.and.s32 p, sx, sw, p;  setp.lt.and.s32 p, sy, sh, p;
+      @!p bra VN;
+      cvt.rn.f32.s32 u, sx;  add.f32 u, u, 0.5;  cvt.rn.f32.s32 v, sy;  add.f32 v, v, 0.5;
+      mad.lo.s32 sy, sy, sw, sx;  mov.b32 idx, sy;
+      mad.wide.u32 a, idx, 16, G;  ld.global.v2.u32 {q0, q1}, [a];  ld.global.u32 q2, [a+12];
+      shr.u32 q1, q1, 24;  NDIFF(q2, nq, q2)
+      setp.ne.u32 p, q1, nid;  setp.gt.or.u32 p, q2, 40, p;
+      @p bra VN;
+      mov.b32 zc, q0;
+      { .reg .f32 fk;  mov.f32 fk, f;  RAY(u, v, zc, tx, ty, tz)  mov.f32 f, fk; }
+      sub.f32 tx, tx, ox;  sub.f32 ty, ty, oy;  sub.f32 tz, tz, oz;
+      DOT(c, tx, ty, tz, ar, ag, ab)  abs.f32 c, c;  mul.f32 c, c, kz;                          // off the plane
+      DOT(e, tx, ty, tz, tx, ty, tz)  DOT(x, tx, ty, tz, lx, ly, lz)  mul.f32 x, x, x;  sub.f32 e, e, x;   // across the light
+      mul.f32 e, e, rho;  sub.f32 e, 1.0, e;  max.f32 e, e, 0.0;
+      neg.f32 c, c;  ex2.approx.f32 c, c;  mul.f32 e, e, c;
+      mad.wide.u32 a, idx, 8, S;  ld.global.u32 t0, [a];  UNHALF2(tv, x, t0)
+      fma.rn.f32 sv, tv, e, sv;  add.f32 ws, ws, e;
+    VN: add.u32 m, m, 1;  setp.lt.u32 p, m, cnt;  @p bra VL;
+      rcp.approx.f32 ws, ws;  mul.f32 sv, sv, ws; }
 FDONE:
     CU(last, P_LAST)
     setp.ne.u32 p, last, 0;
@@ -896,12 +1024,16 @@ FDONE:
     HALF2(w0, sr, sg)
     HALF2(w1, sb, len)
     CP(a, P_Y)  mad.wide.u32 a, pix, 8, a;  st.global.v2.u32 [a], {w0, w1};
+    HALF2(w0, sv, sns)  HALF2(w1, sd, sn)
+    CP(a, P_SHQ)  mad.wide.u32 a, pix, 8, a;  st.global.v2.u32 [a], {w0, w1};
     ret;
 COMPOSE:
     UNHALF2(er, eg, g2)
     UNHALF2(eb, x, g3)
 #define ALBCH(d, pos) bfe.u32 tu, g1, pos, 8;  cvt.rn.f32.u32 d, tu;  mul.f32 d, d, 0.00392157;  mul.f32 d, d, d;
     ALBCH(ar, 0)  ALBCH(ag, 8)  ALBCH(ab, 16)
+    { .reg .f32 x0, x1, x2;  CV3(x0, x1, x2, P_SUNC)  mul.f32 sv, sv, sns;
+      fma.rn.f32 sr, x0, sv, sr;  fma.rn.f32 sg, x1, sv, sg;  fma.rn.f32 sb, x2, sv, sb; }
     fma.rn.f32 er, ar, sr, er;  fma.rn.f32 eg, ag, sg, eg;  fma.rn.f32 eb, ab, sb, eb;
     mov.f32 x, 1.0;  max.f32 er, er, 0.0;  max.f32 eg, eg, 0.0;  max.f32 eb, eb, 0.0;
     HALF2(w0, er, eg)  HALF2(w1, eb, x)
@@ -909,7 +1041,7 @@ COMPOSE:
     ret;
 }
 
-#define PIXEL call (px), _optix_get_launch_index_x, ();  call (py), _optix_get_launch_index_y, (); \
+#define PIXEL INDEX(px, py) \
     CU(pw, P_W)  CU(ph, P_H)  mov.b32 sw, pw;  mov.b32 sh, ph;  mov.b32 spx, px;  mov.b32 spy, py;  mad.lo.u32 pix, py, pw, px;
 #define CLAMPXY(x, y, W, H) { .reg .s32 t_;  max.s32 x, x, 0;  sub.s32 t_, W, 1;  min.s32 x, x, t_;  max.s32 y, y, 0;  sub.s32 t_, H, 1;  min.s32 y, y, t_; }
 #define LOAD4(r, g, b, w, BASE, x, y, W) { .reg .s32 i_;  .reg .u32 j_, q0_, q1_;  .reg .u64 a_;  mad.lo.s32 i_, y, W, x;  mov.b32 j_, i_; \
@@ -928,17 +1060,18 @@ COMPOSE:
 
 // Temporal anti-aliasing: every frame looks through another point of the pixel; the
 // history is fetched where the surface was and limited to colours seen around it now.
-.visible .entry __raygen__resolve()
+ENTRY(resolve)
 {
     .reg .u32 px, py, pw, ph, pix, flags, tu, w0, w1;
     .reg .s32 sw, sh, spx, spy, i, j, x, y, qx, qy, ix, iy;
     .reg .u64 X, H, G, a;
     .reg .f32 r, g, b, w, k, ws, cr, cg, cb, m1r, m1g, m1b, m2r, m2g, m2b, jx, jy, z, zn, fx, fy, u, v, t;
-    .reg .f32 limit, p0, p1, p2, e0, e1, e2, iw, ih, cap, pzz, hr, hg, hb, hn, hw, a0, a1, a2, a3, b0, b1, b2, b3;
+    .reg .f32 mv, zfar, br, bg, bb, bw, pull, limit, p0, p1, p2, e0, e1, e2, iw, ih, cap, pzz, hr, hg, hb, hn, hw, a0, a1, a2, a3, b0, b1, b2, b3;
     .reg .pred p, q;
     PIXEL
     CP(X, P_X)  CP(H, P_HIST)  CP(G, P_G)  CF(jx, P_JX)  CF(jy, P_JY)
-    mov.f32 cr, 0.0;  mov.f32 cg, 0.0;  mov.f32 cb, 0.0;  mov.f32 ws, 0.0;  mov.f32 z, 1e9;  mov.s32 qx, spx;  mov.s32 qy, spy;
+    mov.f32 cr, 0.0;  mov.f32 cg, 0.0;  mov.f32 cb, 0.0;  mov.f32 ws, 0.0;  mov.f32 z, 1e9;  mov.f32 zfar, 0.0;  mov.s32 qx, spx;  mov.s32 qy, spy;
+    mov.f32 br, 0.0;  mov.f32 bg, 0.0;  mov.f32 bb, 0.0;  mov.f32 bw, 0.0;
     mov.f32 m1r, 0.0;  mov.f32 m1g, 0.0;  mov.f32 m1b, 0.0;  mov.f32 m2r, 0.0;  mov.f32 m2g, 0.0;  mov.f32 m2b, 0.0;
     mov.s32 j, -1;
 NY: mov.s32 i, -1;
@@ -948,14 +1081,15 @@ NX: add.s32 x, spx, i;  add.s32 y, spy, j;  CLAMPXY(x, y, sw, sh)
     add.f32 m1r, m1r, r;  add.f32 m1g, m1g, g;  add.f32 m1b, m1b, b;
     fma.rn.f32 m2r, r, r, m2r;  fma.rn.f32 m2g, g, g, m2g;  fma.rn.f32 m2b, b, b, m2b;
     cvt.rn.f32.s32 u, i;  add.f32 u, u, jx;  cvt.rn.f32.s32 v, j;  add.f32 v, v, jy;
-    mul.f32 k, u, u;  fma.rn.f32 k, v, v, k;  mul.f32 k, k, -6.0;  ex2.approx.f32 k, k;
+    mul.f32 k, u, u;  fma.rn.f32 k, v, v, k;  mul.f32 t, k, -1.8;  ex2.approx.f32 t, t;  mul.f32 k, k, -6.0;  ex2.approx.f32 k, k;
+    fma.rn.f32 br, r, t, br;  fma.rn.f32 bg, g, t, bg;  fma.rn.f32 bb, b, t, bb;  add.f32 bw, bw, t;
     fma.rn.f32 cr, r, k, cr;  fma.rn.f32 cg, g, k, cg;  fma.rn.f32 cb, b, k, cb;  add.f32 ws, ws, k;
     { .reg .s32 i_;  .reg .u32 j_;  mad.lo.s32 i_, y, sw, x;  mov.b32 j_, i_;  mad.wide.u32 a, j_, 16, G;  ld.global.f32 zn, [a]; }
-    setp.lt.f32 p, zn, z;  selp.f32 z, zn, z, p;  @p mov.s32 qx, x;  @p mov.s32 qy, y;
+    max.f32 zfar, zfar, zn;  setp.lt.f32 p, zn, z;  selp.f32 z, zn, z, p;  @p mov.s32 qx, x;  @p mov.s32 qy, y;
     add.s32 i, i, 1;  setp.le.s32 p, i, 1;  @p bra NX;
     add.s32 j, j, 1;  setp.le.s32 p, j, 1;  @p bra NY;
     rcp.approx.f32 ws, ws;  mul.f32 cr, cr, ws;  mul.f32 cg, cg, ws;  mul.f32 cb, cb, ws;
-    mov.f32 hn, 0.0;  mov.f32 cap, 64.0;
+    mov.f32 hn, 0.0;  mov.f32 cap, 64.0;  mov.f32 pull, 1.0;
     CU(flags, P_FLAGS)  and.b32 tu, flags, 16;  setp.eq.u32 p, tu, 0;
     @p bra AA;
     LOAD4(cr, cg, cb, w, X, spx, spy, sw)  SQUASH(cr, cg, cb)  YCOCG(cr, cg, cb)     // anti-aliasing off
@@ -971,10 +1105,11 @@ AA: and.b32 tu, flags, 8;  setp.ne.u32 p, tu, 0;
     CV3(e0, e1, e2, P_V)  fma.rn.f32 p0, e0, v, p0;  fma.rn.f32 p1, e1, v, p1;  fma.rn.f32 p2, e2, v, p2;
     CV3(e0, e1, e2, P_EYE)  fma.rn.f32 p0, p0, z, e0;  fma.rn.f32 p1, p1, z, e1;  fma.rn.f32 p2, p2, z, e2;
     CV3(e0, e1, e2, P_PEYE)  sub.f32 p0, p0, e0;  sub.f32 p1, p1, e1;  sub.f32 p2, p2, e2;
-    CV3(e0, e1, e2, P_PW)  DOT(t, p0, p1, p2, e0, e1, e2)  setp.le.f32 p, t, 1e-3;  @p bra KEEP;  mul.f32 pzz, t, 0.88;  rcp.approx.f32 t, t;
+    CV3(e0, e1, e2, P_PW)  DOT(t, p0, p1, p2, e0, e1, e2)  setp.le.f32 p, t, 1e-3;  @p bra KEEP;  mul.f32 pzz, t, 0.98;  rcp.approx.f32 t, t;
     CV3(e0, e1, e2, P_PU)  DOT(fx, p0, p1, p2, e0, e1, e2)  mul.f32 fx, fx, t;
     CV3(e0, e1, e2, P_PV)  DOT(fy, p0, p1, p2, e0, e1, e2)  mul.f32 fy, fy, t;
     sub.f32 fx, fx, u;  mul.f32 fx, fx, 0.5;  mul.f32 fx, fx, iw;  sub.f32 fy, v, fy;  mul.f32 fy, fy, 0.5;  mul.f32 fy, fy, ih;
+    abs.f32 mv, fx;  abs.f32 t, fy;  add.f32 mv, mv, t;
     cvt.rn.f32.u32 t, px;  add.f32 fx, fx, t;  cvt.rn.f32.u32 t, py;  add.f32 fy, fy, t;        // in pixel indices
     setp.lt.f32 p, fx, -0.5;  setp.lt.or.f32 p, fy, -0.5, p;  sub.f32 t, iw, 0.5;  setp.gt.or.f32 p, fx, t, p;  sub.f32 t, ih, 0.5;  setp.gt.or.f32 p, fy, t, p;
     @p bra KEEP;
@@ -982,30 +1117,54 @@ AA: and.b32 tu, flags, 8;  setp.ne.u32 p, tu, 0;
     cvt.rni.s32.f32 x, fx;  cvt.rni.s32.f32 y, fy;  CLAMPXY(x, y, sw, sh)
     { .reg .s32 i_;  .reg .u32 j_;  mad.lo.s32 i_, y, sw, x;  mov.b32 j_, i_;  CP(a, P_GP)  mad.wide.u32 a, j_, 16, a;  ld.global.f32 zn, [a]; }
     setp.lt.f32 p, zn, pzz;  @p bra KEEP;
+    // or right next to it: then its edge is mixed into the colour kept here
+    sub.f32 t, zfar, z;  sub.f32 pzz, pzz, t;
+#define PDEPTH(I, J) { .reg .s32 i_;  .reg .u32 j_;  add.s32 qx, x, I;  add.s32 qy, y, J;  CLAMPXY(qx, qy, sw, sh)  mad.lo.s32 i_, qy, sw, qx;  mov.b32 j_, i_; \
+    CP(a, P_GP)  mad.wide.u32 a, j_, 16, a;  ld.global.f32 t, [a];  min.f32 zn, zn, t; }
+    PDEPTH(-1, -1) PDEPTH(0, -1) PDEPTH(1, -1) PDEPTH(-1, 0) PDEPTH(1, 0) PDEPTH(-1, 1) PDEPTH(0, 1) PDEPTH(1, 1)
+    setp.lt.f32 p, zn, pzz;  @p bra KEEP;
     cvt.rmi.s32.f32 ix, fx;  cvt.rmi.s32.f32 iy, fy;  cvt.rn.f32.s32 t, ix;  sub.f32 fx, fx, t;  cvt.rn.f32.s32 t, iy;  sub.f32 fy, fy, t;
     // every fetch between pixels softens the history a little: rely on it for fewer frames
-    sub.f32 t, 1.0, fx;  min.f32 t, t, fx;  sub.f32 u, 1.0, fy;  min.f32 u, u, fy;  add.f32 t, t, u;  mul.f32 t, t, 5.0;  min.f32 t, t, 1.0;  fma.rn.f32 cap, t, -54.0, cap;  fma.rn.f32 limit, t, -2.6, 4.0;
+    sub.f32 t, 1.0, fx;  min.f32 t, t, fx;  sub.f32 u, 1.0, fy;  min.f32 u, u, fy;  add.f32 t, t, u;  fma.rn.f32 t, t, 5.0, -0.2;  max.f32 t, t, 0.0;  min.f32 t, t, 1.0;  fma.rn.f32 cap, t, -54.0, cap;  fma.rn.f32 limit, t, -2.6, 4.0;
+    // Camera at rest (rounding errors aside): the limit would throw away soft shadows, since now and then all nine
+    // samples there are dark. Without it when the world rests too, else gently.
+    setp.lt.f32 p, mv, 0.04;  @p mov.f32 pull, 0.3;
+    CU(tu, P_CCAP)  setp.ge.and.u32 p, tu, 64, p;  @p mov.f32 limit, 1e6;
     // reflections in curved metal slide over the surface: short memory
     mul.wide.u32 a, pix, 16;  add.u64 a, a, G;  ld.global.u32 tu, [a+4];
     setp.eq.u32 p, tu, 0xff000001;  shr.u32 w0, tu, 24;  and.b32 w1, w0, 16;  setp.ne.u32 q, w1, 0;  setp.ne.and.u32 q, w0, 255, q;
     @p min.f32 cap, cap, 5.0;  @q min.f32 cap, cap, 5.0;
     // seen through water: the waves move even when the camera does not
-    setp.ne.u32 p, w0, 0;  setp.ne.and.u32 p, w0, 255, p;  @p min.f32 cap, cap, 10.0;  @p min.f32 limit, limit, 1.4;
+    setp.ne.u32 p, w0, 0;  setp.ne.and.u32 p, w0, 255, p;  @p min.f32 cap, cap, 10.0;  @p min.f32 limit, limit, 1.4;  @p mov.f32 pull, 1.0;
     CUBIC(a0, a1, a2, a3, fx)
     CUBIC(b0, b1, b2, b3, fy)
     mov.f32 hr, 0.0;  mov.f32 hg, 0.0;  mov.f32 hb, 0.0;  mov.f32 hn, 0.0;
 #define HTAP(I, J, WX, WY) { .reg .f32 k_;  add.s32 x, ix, I;  add.s32 y, iy, J;  CLAMPXY(x, y, sw, sh)  LOAD4(r, g, b, w, H, x, y, sw) \
     mul.f32 k_, WX, WY;  fma.rn.f32 hr, r, k_, hr;  fma.rn.f32 hg, g, k_, hg;  fma.rn.f32 hb, b, k_, hb;  fma.rn.f32 hn, w, k_, hn; }
 #define HROW(J, WY) HTAP(-1, J, a0, WY) HTAP(0, J, a1, WY) HTAP(1, J, a2, WY) HTAP(2, J, a3, WY)
-    HROW(-1, b0) HROW(0, b1) HROW(1, b2) HROW(2, b3)
+#define RANGE min.f32 lr, lr, r;  max.f32 ur, ur, r;  min.f32 lg, lg, g;  max.f32 ug, ug, g;  min.f32 lb, lb, b;  max.f32 ub, ub, b;
+#define HMID(J, WY) HTAP(-1, J, a0, WY) HTAP(0, J, a1, WY) RANGE HTAP(1, J, a2, WY) RANGE HTAP(2, J, a3, WY)
+    { .reg .f32 lr, lg, lb, ur, ug, ub;
+      mov.f32 lr, 1e9;  mov.f32 lg, 1e9;  mov.f32 lb, 1e9;  mov.f32 ur, 0.0;  mov.f32 ug, 0.0;  mov.f32 ub, 0.0;
+      HROW(-1, b0) HMID(0, b1) HMID(1, b2) HROW(2, b3)
+      // the cubic overshoots at edges, and frame after frame that adds up to dark seams
+      min.f32 hr, hr, ur;  max.f32 hr, hr, lr;  min.f32 hg, hg, ug;  max.f32 hg, hg, lg;  min.f32 hb, hb, ub;  max.f32 hb, hb, lb; }
     max.f32 hr, hr, 0.0;  max.f32 hg, hg, 0.0;  max.f32 hb, hb, 0.0;  max.f32 hn, hn, 0.0;
     // limit to mean +- spread of the 3x3 neighbourhood
     YCOCG(hr, hg, hb)
-#define LIMIT(h, m1, m2, cc) { .reg .f32 m_, s_, l_;  mul.f32 m_, m1, 0.11111111;  mul.f32 s_, m2, 0.11111111;  mul.f32 l_, m_, m_;  sub.f32 s_, s_, l_;  max.f32 s_, s_, 0.0; \
-    sqrt.approx.f32 s_, s_;  fma.rn.f32 s_, s_, limit, 0.002;  sub.f32 l_, m_, s_;  max.f32 h, h, l_;  add.f32 l_, m_, s_;  min.f32 h, h, l_; }
-    LIMIT(hr, m1r, m2r, cr)  LIMIT(hg, m1g, m2g, cg)  LIMIT(hb, m1b, m2b, cb)
+    // (all channels shortened alike: one by one they would turn into a colour nobody saw)
+#define SPREAD(h, m1, m2) { .reg .f32 s_, l_;  mul.f32 m1, m1, 0.11111111;  mul.f32 s_, m2, 0.11111111;  mul.f32 l_, m1, m1;  sub.f32 s_, s_, l_;  max.f32 s_, s_, 0.0; \
+    sqrt.approx.f32 s_, s_;  fma.rn.f32 s_, s_, limit, 0.002;  sub.f32 l_, h, m1;  abs.f32 l_, l_;  max.f32 l_, l_, 1e-6;  div.approx.f32 s_, s_, l_;  min.f32 k, k, s_; }
+    mov.f32 k, 1.0;
+    SPREAD(hr, m1r, m2r)  SPREAD(hg, m1g, m2g)  SPREAD(hb, m1b, m2b)
+    sub.f32 k, 1.0, k;  mul.f32 k, k, pull;
+    sub.f32 t, m1r, hr;  fma.rn.f32 hr, t, k, hr;  sub.f32 t, m1g, hg;  fma.rn.f32 hg, t, k, hg;  sub.f32 t, m1b, hb;  fma.rn.f32 hb, t, k, hb;
 KEEP:
     add.f32 hn, hn, 1.0;  min.f32 hn, hn, cap;  rcp.approx.f32 k, hn;
+    and.b32 tu, flags, 16;  setp.ne.u32 p, tu, 0;  @p bra FIRST;
+    // short memory (just uncovered): lean on the neighbours, else its edges are stairs
+    rcp.approx.f32 bw, bw;  sub.f32 t, hn, 1.0;  fma.rn.f32 t, t, -0.25, 1.0;  max.f32 t, t, 0.0;  mul.f32 bw, bw, t;  sub.f32 t, 1.0, t;
+    mul.f32 cr, cr, t;  fma.rn.f32 cr, br, bw, cr;  mul.f32 cg, cg, t;  fma.rn.f32 cg, bg, bw, cg;  mul.f32 cb, cb, t;  fma.rn.f32 cb, bb, bw, cb;
     setp.eq.f32 p, hn, 1.0;  @p bra FIRST;
     sub.f32 t, cr, hr;  fma.rn.f32 cr, t, k, hr;  sub.f32 t, cg, hg;  fma.rn.f32 cg, t, k, hg;  sub.f32 t, cb, hb;  fma.rn.f32 cb, t, k, hb;
 FIRST:
@@ -1017,14 +1176,14 @@ FIRST:
 }
 
 // Glow: image at 1/8 size ...
-.visible .entry __raygen__shrink()
+ENTRY(shrink)
 {
     .reg .u32 px, py, bw, idx, w0, w1, pw, ph;
     .reg .s32 i, j, x, y, bx, by, sw, sh;
     .reg .u64 X, a;
     .reg .f32 r, g, b, w, sr, sg, sb;
     .reg .pred p;
-    call (px), _optix_get_launch_index_x, ();  call (py), _optix_get_launch_index_y, ();
+    INDEX(px, py)
     CU(pw, P_W)  CU(ph, P_H)  mov.b32 sw, pw;  mov.b32 sh, ph;  CP(X, P_X)  CU(bw, P_BW)
     mov.b32 bx, px;  mov.b32 by, py;  shl.b32 bx, bx, 3;  shl.b32 by, by, 3;
     mov.f32 sr, 0.0;  mov.f32 sg, 0.0;  mov.f32 sb, 0.0;
@@ -1042,14 +1201,14 @@ SX: add.s32 x, bx, i;  add.s32 y, by, j;  CLAMPXY(x, y, sw, sh)
     ret;
 }
 // ... blurred with growing steps
-.visible .entry __raygen__blur()
+ENTRY(blur)
 {
     .reg .u32 px, py, bw, bh, idx, w0, w1, tu;
     .reg .s32 i, j, x, y, sx, sy, sw, sh, step;
     .reg .u64 X, a;
     .reg .f32 r, g, b, w, sr, sg, sb, ws, k, u;
     .reg .pred p;
-    call (px), _optix_get_launch_index_x, ();  call (py), _optix_get_launch_index_y, ();
+    INDEX(px, py)
     CU(bw, P_BW)  CU(bh, P_BH)  mov.b32 sw, bw;  mov.b32 sh, bh;  CP(X, P_X)  CU(tu, P_STEP)  mov.b32 step, tu;
     mov.b32 sx, px;  mov.b32 sy, py;
     mov.f32 sr, 0.0;  mov.f32 sg, 0.0;  mov.f32 sb, 0.0;  mov.f32 ws, 0.0;
@@ -1068,7 +1227,7 @@ BX: mad.lo.s32 x, i, step, sx;  mad.lo.s32 y, j, step, sy;  CLAMPXY(x, y, sw, sh
 }
 
 // The eye adapts: mean brightness (log) of 256 pixels sets the exposure of the next frames
-.visible .entry __raygen__meter()
+ENTRY(meter)
 {
     .reg .u32 pw, ph, i, x, y, idx, first, flags;
     .reg .u64 X, a;
@@ -1094,7 +1253,7 @@ ML: add.u32 idx, i, first;  mad.lo.u32 x, idx, 3242174889, 0x80000000;  mul.hi.u
 }
 
 // Sharpen, glow, exposure, filmic curve (ACES fit by S. Hill), sRGB, dither
-.visible .entry __raygen__finish()
+ENTRY(finish)
 {
     .reg .u32 px, py, pw, ph, pix, tu, w0, bw_, bh_;
     .reg .s32 sw, sh, spx, spy, x, y, bw, bh, ix, iy, jx, jy;
@@ -1149,6 +1308,4 @@ FIXED:
     CP(a, P_RGBA)  mad.wide.u32 a, pix, 4, a;  st.global.u32 [a], w0;
     ret;
 }
-
-.visible .entry __miss__ms() { ret; }
-.visible .entry __closesthit__ch() { ret; }
+#endif

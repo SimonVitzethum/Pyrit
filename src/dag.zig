@@ -96,8 +96,10 @@ pub const Dag = struct {
         d.table = new;
     }
 
-    fn node(d: *Dag, children: *const [64]u32) Error!u32 {
-        var data: [66]u32 = undefined;
+    /// Knoten mit `tag` != 0 tragen ihn als Wort hinter den Kindern; ein solcher Knoten ist
+    /// nur sich selbst gleich. Wer die Maske liest, bemerkt ihn nicht.
+    fn node(d: *Dag, children: *const [64]u32, tag: u32) Error!u32 {
+        var data: [67]u32 = undefined;
         var mask: u64 = 0;
         var n: usize = 2;
         for (children, 0..) |c, i| if (c != 0) {
@@ -108,6 +110,10 @@ pub const Dag = struct {
         if (mask == 0) return 0;
         data[0] = @truncate(mask);
         data[1] = @truncate(mask >> 32);
+        if (tag != 0) {
+            data[n] = tag;
+            n += 1;
+        }
         return d.intern(data[0..n]);
     }
 
@@ -131,6 +137,10 @@ pub const Dag = struct {
     }
 
     pub fn makeCell(d: *Dag, v: *const Voxels) Error!u32 {
+        return d.makeTagged(v, 0);
+    }
+
+    pub fn makeTagged(d: *Dag, v: *const Voxels, tag: u32) Error!u32 {
         var children: [64]u32 = undefined;
         for (&children, 0..) |*c, k| {
             var brick: [64]u8 = undefined;
@@ -138,7 +148,7 @@ pub const Dag = struct {
             const data: [16]u32 = @bitCast(brick);
             c.* = if (std.mem.allEqual(u32, &data, 0)) 0 else try d.intern(&data);
         }
-        return d.node(&children);
+        return d.node(&children, tag);
     }
 
     pub fn readCell(d: *const Dag, cell: u32, v: *Voxels) void {
@@ -207,7 +217,7 @@ pub const Dag = struct {
             } else true;
             if (hit) c.* = try d.setIn(c.*, level - 1, o, box, cells);
         }
-        return d.node(&children);
+        return d.node(&children, 0);
     }
 
     pub const Update = struct { key: u32, cell: u32 };
@@ -252,35 +262,38 @@ pub const Dag = struct {
             children[c] = try d.setSome(children[c], level - 1, list[i..e]);
             i = e;
         }
-        return d.node(&children);
+        return d.node(&children, 0);
     }
 
     pub const Remap = std.AutoHashMapUnmanaged(u32, u32);
 
-    /// Kopiert alles Erreichbare (Wurzel und `keep`) in einen neuen Speicher.
+    pub const Keep = struct { cell: u32, tag: u32 = 0 };
+
+    /// Kopiert alles Erreichbare (Wurzel und `keep`) in einen neuen Speicher. Zellen mit
+    /// Kennung müssen in `keep` stehen.
     /// Ergebnis: alter Verweis -> neuer Verweis für alle Knoten.
-    pub fn compact(d: *Dag, keep: []const u32) Error!Remap {
+    pub fn compact(d: *Dag, keep: []const Keep) Error!Remap {
         var new = try Dag.init(d.gpa);
         errdefer new.deinit();
         new.max_words = d.max_words;
         var map: Remap = .empty;
         errdefer map.deinit(d.gpa);
-        for (keep) |c| _ = try d.copyInto(&new, &map, c, 0);
-        new.root = try d.copyInto(&new, &map, d.root, levels);
+        for (keep) |c| _ = try d.copyInto(&new, &map, c.cell, 0, c.tag);
+        new.root = try d.copyInto(&new, &map, d.root, levels, 0);
         d.deinit();
         d.* = new;
         return map;
     }
 
-    fn copyInto(d: *const Dag, new: *Dag, map: *Remap, n: u32, level: u32) Error!u32 {
+    fn copyInto(d: *const Dag, new: *Dag, map: *Remap, n: u32, level: u32, tag: u32) Error!u32 {
         if (n == 0) return 0;
         if (map.get(n)) |m| return m;
         var children: [64]u32 = undefined;
         d.expand(n, &children);
         for (&children) |*c| if (c.* != 0) {
-            c.* = if (level == 0) try new.intern(d.words.items[c.*..][0..16]) else try d.copyInto(new, map, c.*, level - 1);
+            c.* = if (level == 0) try new.intern(d.words.items[c.*..][0..16]) else try d.copyInto(new, map, c.*, level - 1, 0);
         };
-        const m = try new.node(&children);
+        const m = try new.node(&children, tag);
         try map.put(d.gpa, n, m);
         return m;
     }
@@ -320,6 +333,13 @@ test "zufällige Änderungen gegen ein flaches Feld, mit Aufräumen" {
         v[i * 37] = 0;
         k.* = try d.makeCell(&v);
     }
+    { // gleicher Inhalt, aber mit Kennung: eine eigene Zelle, auch nach dem Aufräumen
+        var v: Voxels = @splat(4);
+        v[4 * 37] = 0;
+        kinds[5] = try d.makeTagged(&v, 7);
+        try std.testing.expect(kinds[4] != kinds[5]);
+        try std.testing.expectEqual(kinds[5], try d.makeTagged(&v, 7));
+    }
     const n = 24;
     const flat = try gpa.alloc(u32, n * n * n);
     defer gpa.free(flat);
@@ -341,7 +361,9 @@ test "zufällige Änderungen gegen ein flaches Feld, mit Aufräumen" {
         };
         if (step % 50 == 49) {
             const before = d.words.items.len;
-            var map = try d.compact(kinds[1..]);
+            var keep: [5]Dag.Keep = undefined;
+            for (&keep, kinds[1..]) |*k, c| k.* = .{ .cell = c, .tag = if (c == kinds[5]) 7 else 0 };
+            var map = try d.compact(&keep);
             defer map.deinit(gpa);
             for (kinds[1..]) |*k| k.* = map.get(k.*).?;
             for (flat) |*c| if (c.* != 0) {

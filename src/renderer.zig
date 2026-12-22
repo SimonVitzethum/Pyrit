@@ -25,6 +25,8 @@ pub const no_aa = 4;
 const cache_entries = 1 << 21;
 /// Kantenlänge der groben Umgebung für Streulicht
 pub const low_size = 64;
+/// So viele Bilder lang gilt nach einer Änderung noch: schnell umlernen
+pub const settle_frames = 16;
 
 const V3 = @Vector(3, f32);
 fn dot(a: V3, b: V3) f32 {
@@ -44,6 +46,7 @@ pub const Renderer = struct {
     guide: [2]gpu.Ptr = .{ 0, 0 },
     reservoir: [2]gpu.Ptr = .{ 0, 0 },
     light: [4]gpu.Ptr = .{ 0, 0, 0, 0 }, // [2], [3]: Historie
+    shade: [4]gpu.Ptr = .{ 0, 0, 0, 0 }, // Sicht auf die Sonne; [0], [1]: Historie
     image: gpu.Ptr = 0,
     accumulation: gpu.Ptr = 0,
     hdr: gpu.Ptr = 0,
@@ -90,6 +93,7 @@ pub const Renderer = struct {
         for (&r.guide) |*p| r.g.free(p);
         for (&r.reservoir) |*p| r.g.free(p);
         for (&r.light) |*p| r.g.free(p);
+        for (&r.shade) |*p| r.g.free(p);
         for (&r.resolved) |*p| r.g.free(p);
         for (&r.glow) |*p| r.g.free(p);
         r.g.free(&r.hdr);
@@ -106,6 +110,7 @@ pub const Renderer = struct {
         for (&r.guide) |*p| p.* = try r.g.allocZero(n * 16);
         for (&r.reservoir) |*p| p.* = try r.g.allocZero(n * 8);
         for (&r.light) |*p| p.* = try r.g.allocZero(n * 8);
+        for (&r.shade) |*p| p.* = try r.g.allocZero(n * 8);
         for (&r.resolved) |*p| p.* = try r.g.allocZero(n * 8);
         r.params.glow_width = (width + 7) / 8;
         r.params.glow_height = (height + 7) / 8;
@@ -238,6 +243,8 @@ pub const Renderer = struct {
         p.reservoir_prev = r.reservoir[k ^ 1];
         p.history = r.light[2 + (k ^ 1)];
         p.light = r.light[0];
+        p.shade = r.shade[k];
+        p.shade_other = r.shade[k ^ 1];
         p.image = r.image;
         p.accumulation = r.accumulation;
         return p.*;
@@ -257,7 +264,7 @@ pub const Renderer = struct {
     pub fn render(r: *Renderer, world: *const World, c: *const Camera, s: *const Settings) !RenderStats {
         var p = try r.prepare(world, c, s);
         // Nach Änderungen gilt altes Licht nur noch wenig, alte Lichtauswahl gar nicht
-        if (r.scene_changed or r.lights_changed) r.settle = 16;
+        if (r.scene_changed or r.lights_changed) r.settle = settle_frames;
         p.max_history = if (r.scene_changed or r.lights_changed) @min(s.history, 8) else s.history;
         p.cache_history = if (r.settle != 0) 8 else 64;
         p.flags = @as(u32, if (s.flags & no_restir == 0 and !r.lights_changed) gpu.flag_restir else 0) |
@@ -280,6 +287,8 @@ pub const Renderer = struct {
             p.last = @intFromBool(i + 1 == s.filter_passes);
             p.in = r.light[if (i == 0) 0 else if (i == 1) 2 + k else i & 1];
             p.out = r.light[if (i == 0) 2 + k else (i & 1) ^ 1];
+            p.shade = r.shade[if (i == 0) k else 2 + (i - 1 & 1)];
+            p.shade_other = r.shade[2 + (i & 1)];
             add(&passes, &n, .filter, p);
         }
         p.in = r.hdr;

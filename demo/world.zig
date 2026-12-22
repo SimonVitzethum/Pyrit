@@ -438,6 +438,7 @@ pub const World = struct {
             if (out) |dir| if (plain) try writeLight(gpa, dir);
             if (out) |dir| return exporter.write(gpa, b.grid, b.cells.items, nx, ny, nz, region, dir);
             try b.upload();
+            if (!plain) try b.plants();
         }
         var v: Voxels = undefined;
         for (&v, 0..) |*x, i| x.* = if (i >> 4 & 3 == 0) flat(.plank, 0) else tone(.plank, @intCast((i & 15) / 5), @intCast((i >> 4 & 15) / 4), @intCast((i >> 8) / 5));
@@ -578,6 +579,7 @@ const Builder = struct {
     grid: []u32, // Zelle -> Nummer in `cells`
     cells: std.ArrayList(Voxels) = .empty,
     known: std.AutoHashMapUnmanaged(GroundKey, u32) = .empty,
+    planted: u32 = 0,
     taken: std.ArrayList([3]f32) = .empty, // belegte Kreise: Häuser
 
     fn at(x: i32, y: i32, z: i32) ?usize {
@@ -899,6 +901,54 @@ const Builder = struct {
         };
     }
 
+    /// Seerosen und Farne: Formzellen, die im selben Raster stehen wie die Voxel
+    fn plants(b: *Builder) !void {
+        var lilies: [6]u32 = undefined;
+        var ferns: [6]u32 = undefined;
+        for (0..6) |i| {
+            var l = Plant{ .a = b.a };
+            try l.lily(@intCast(i));
+            lilies[i] = try l.create(b.w.ctx);
+            var f = Plant{ .a = b.a };
+            try f.fern(@intCast(i));
+            ferns[i] = try f.create(b.w.ctx);
+        }
+        for (0..nz) |zi| for (0..nx) |xi| {
+            const x: i32 = @intCast(xi);
+            const z: i32 = @intCast(zi);
+            const c = b.w.corner[xi + (nx + 1) * zi ..];
+            const d = b.w.corner[xi + (nx + 1) * (zi + 1) ..];
+            const lo = @min(@min(c[0], c[1]), @min(d[0], d[1]));
+            const hi = @max(@max(c[0], c[1]), @max(d[0], d[1]));
+            const r = r3(x, 700, z);
+            var y: i32 = sea;
+            var id: u32 = 0;
+            if (hi < sea * 16) {
+                const near = smooth(sea - 4.5, sea - 1, float(lo) / 16); // Ufernähe
+                if (r > 1.6 * near * smooth(0.60, 0.72, noise(float(x) / 11, float(z) / 11, 95))) continue;
+                id = lilies[h3(x, 701, z) % 6];
+            } else {
+                y = @divFloor(hi, 16) + 1;
+                // nur wo der Boden knapp unter der Zellgrenze endet
+                if (lo < (sea + 1) * 16 or lo < y * 16 - 5 or hi > 70 * 16) continue;
+                if (r > 1.3 * smooth(0.46, 0.62, noise(float(x) / 38, float(z) / 38, 91))) continue;
+                id = ferns[h3(x, 701, z) % 6];
+            }
+            if (b.grid[at(x, y - 1, z) orelse continue] == 0) continue;
+            // Halme darf die Pflanze ersetzen, sonst nichts
+            const taken = for (b.cells.items[b.grid[at(x, y, z) orelse continue]]) |m| {
+                if (m != 0) switch (@as(Stuff, @fromBackingInt(m >> 2))) {
+                    .grass, .grass_dry, .flower_red, .flower_yellow, .flower_blue => {},
+                    else => break true,
+                };
+            } else false;
+            if (taken) continue;
+            try check(p.pyr_set_cells(b.w.ctx, &.{ x, y, z }, &.{ 1, 1, 1 }, @ptrCast(&id)));
+            b.planted += 1;
+        };
+        std.debug.print("{d} Pflanzen aus 12 Formzellen\n", .{b.planted});
+    }
+
     fn upload(b: *Builder) !void {
         const handles = try b.a.alloc(u32, b.cells.items.len);
         for (handles, b.cells.items) |*h, *v| try check(p.pyr_create_cell(b.w.ctx, v, h));
@@ -908,6 +958,102 @@ const Builder = struct {
         while (z < nz) : (z += 16) {
             for (slab, b.grid[@as(usize, @intCast(z)) * nx * ny ..][0..slab.len]) |*s, id| s.* = handles[id];
             try check(p.pyr_set_cells(b.w.ctx, &.{ 0, 0, z }, &.{ nx, ny, 16 }, slab.ptr));
+        }
+    }
+};
+
+/// Baut eine Formzelle: Dreiecke in [0, 1]^3 mit Eckennormalen
+const Plant = struct {
+    pos: std.ArrayList(V3) = .empty,
+    normal: std.ArrayList([3]f32) = .empty,
+    mats: std.ArrayList(u8) = .empty,
+    a: Allocator,
+
+    fn tri(m: *Plant, q: [3]V3, n: ?[3]V3, material: u8) !void {
+        const f = norm(cross(q[1] - q[0], q[2] - q[0]));
+        for (q, 0..) |x, i| {
+            try m.pos.append(m.a, .{ std.math.clamp(x[0], 0, 1), std.math.clamp(x[1], 0, 1), std.math.clamp(x[2], 0, 1) });
+            try m.normal.append(m.a, if (n) |k| k[i] else f);
+        }
+        try m.mats.append(m.a, material);
+    }
+
+    fn create(m: *const Plant, ctx: *p.Context) !u32 {
+        const list = try m.a.alloc([3]f32, m.pos.items.len);
+        for (list, m.pos.items) |*x, q| x.* = q;
+        var id: u32 = 0;
+        try check(p.pyr_create_shape(ctx, list.ptr, @intCast(list.len), null, m.normal.items.ptr, @intCast(m.mats.items.len), m.mats.items.ptr, &id));
+        return id;
+    }
+
+    /// Schwimmblätter mit Kerbe, bei jeder zweiten Sorte eine Blüte
+    fn lily(m: *Plant, seed: i32) !void {
+        const n = 22;
+        for (0..3) |k| {
+            const s: i32 = @intCast(k);
+            const turn = float(s) * 2.2 + 6 * r3(seed, 1, 0);
+            const r = 0.17 + 0.09 * r3(seed, 2, s);
+            const c = V3{ 0.5 + 0.23 * @cos(turn), 0.03 + 0.012 * float(s), 0.5 + 0.23 * @sin(turn) };
+            const notch = 6 * r3(seed, 3, s);
+            for (0..n) |i| {
+                var rim: [2][2]V3 = undefined;
+                var up: [2][2]V3 = undefined;
+                for (0..2) |j| {
+                    const a = notch + 0.22 + float(i + j) / n * (std.math.tau - 0.44);
+                    const d = V3{ @cos(a), 0, @sin(a) };
+                    rim[j] = .{ c + d * splat(r * 0.8), c + d * splat(r) + V3{ 0, 0.018, 0 } };
+                    up[j] = .{ norm(V3{ 0, 1, 0 } + d * splat(0.1 * @sin(a * 9))), norm(V3{ 0, 1, 0 } - d * splat(0.7)) };
+                }
+                const m0 = flat(.leaf_light, @intCast((i / 3 + k) & 1));
+                try m.tri(.{ c, rim[0][0], rim[1][0] }, .{ .{ 0, 1, 0 }, up[0][0], up[1][0] }, m0);
+                try m.tri(.{ rim[0][0], rim[0][1], rim[1][1] }, .{ up[0][0], up[0][1], up[1][1] }, m0);
+                try m.tri(.{ rim[0][0], rim[1][1], rim[1][0] }, .{ up[0][0], up[1][1], up[1][0] }, m0);
+            }
+        }
+        if (seed & 1 == 0) return;
+        const c = V3{ 0.5, 0.05, 0.5 };
+        for (0..3) |ring| for (0..9) |i| {
+            const a = (float(i) + 0.5 * float(ring)) / 9 * std.math.tau;
+            const d = V3{ @cos(a), 0, @sin(a) };
+            const e = V3{ -@sin(a), 0, @cos(a) };
+            const lift = 0.05 + 0.055 * float(ring);
+            const long = 0.15 - 0.03 * float(ring);
+            const mid = c + d * splat(long * 0.55) + V3{ 0, lift * 0.45, 0 };
+            const tip = c + d * splat(long) + V3{ 0, lift + 0.03, 0 };
+            const color: Stuff = if (seed & 2 == 0) .blossom else .snow;
+            try m.tri(.{ c, mid - e * splat(0.032), mid + e * splat(0.032) }, null, flat(color, 1));
+            try m.tri(.{ mid - e * splat(0.032), tip, mid + e * splat(0.032) }, null, flat(color, 2));
+        };
+        for (0..8) |i| {
+            const a = float(i) / 8 * std.math.tau;
+            const b = float(i + 1) / 8 * std.math.tau;
+            try m.tri(.{ c + V3{ 0, 0.09, 0 }, c + V3{ 0.035 * @cos(b), 0.06, 0.035 * @sin(b) }, c + V3{ 0.035 * @cos(a), 0.06, 0.035 * @sin(a) } }, null, flat(.flower_yellow, 1));
+        }
+    }
+
+    /// Wedel aus Fiederblättchen, die nach außen überhängen
+    fn fern(m: *Plant, seed: i32) !void {
+        const fronds = 11;
+        for (0..fronds) |k| {
+            const s: i32 = @intCast(k);
+            const a = (float(s) + 0.6 * r3(seed, 4, s)) / fronds * std.math.tau;
+            const d = V3{ @cos(a), 0, @sin(a) };
+            const e = V3{ -@sin(a), 0, @cos(a) };
+            const long = 0.34 + 0.13 * r3(seed, 5, s);
+            const high = 0.35 + 0.4 * r3(seed, 6, s);
+            const color = flat(if (r3(seed, 7, s) < 0.3) .leaf_light else .leaf, @intCast(k & 3));
+            const steps = 13;
+            for (0..steps) |i| {
+                const t0 = float(i) / steps;
+                const t1 = float(i + 1) / steps;
+                const q0 = V3{ 0.5, 0, 0.5 } + d * splat(long * t0) + V3{ 0, high * @sin(t0 * 2.3), 0 };
+                const q1 = V3{ 0.5, 0, 0.5 } + d * splat(long * t1) + V3{ 0, high * @sin(t1 * 2.3), 0 };
+                const wide = 0.13 * @sin(std.math.pi * @min(1, t0 * 0.9 + 0.12)) + 0.006;
+                for ([_]f32{ -1, 1 }) |side| {
+                    const tip = (q0 + q1) * splat(0.5) + d * splat(0.03) + e * splat(side * wide) - V3{ 0, 0.25 * wide, 0 };
+                    if (side > 0) try m.tri(.{ q0, tip, q1 }, null, color) else try m.tri(.{ q0, q1, tip }, null, color);
+                }
+            }
         }
     }
 };
