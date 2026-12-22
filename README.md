@@ -10,14 +10,17 @@ No graphics API: Pyrit talks to CUDA and OptiX in the driver and hands back an i
   tracing structure. Rays do not know the difference.
 - **No blocks.** The unit is a voxel (16 per world unit, 255 materials). Trees, houses
   and terrain of the demo are shaped from voxels; repeated cells are shared by Pyrit.
+- **Any shape as a cell.** `pyr_create_shape` turns a triangle mesh into a cell of the voxel
+  grid. It is stored once however often it is placed, and is edited like a voxel.
 - **HashDAG storage.** Equal parts of the world are stored once. The demo world,
-  8192 x 2048 x 8192 voxels, takes 50 MB.
+  8192 x 2048 x 8192 voxels, takes 54 MB.
 - **Edits at run time**, from single voxels to large boxes, plus moving meshes.
 - **Lighting:** sun with soft shadow edges, sky from an environment map, point lights
   with reservoir sampling (ReSTIR DI), indirect light of any depth through a world-space
   light cache, water with reflection, refraction and waves, polished metal, height fog.
-- **Sharp, not smeared:** direct sunlight and textures never pass the denoiser, there is no
-  motion blur or depth of field, and glow is off unless asked for.
+- **Sharp, not smeared:** textures never pass the denoiser, sun shadows are filtered only as
+  wide as their own soft edge, there is no motion blur or depth of field, and glow is off
+  unless asked for.
 
 ## Build
 
@@ -40,18 +43,19 @@ sphere of voxels, F11 fullscreen, Esc quits.
 ## Measured
 
 RTX 5070 Laptop, driver 620.85, 1920 x 1080. GPU time per frame over 480 frames of
-flight through the demo world (22 million stored triangles, 853,747 instances, which
-stand for 555 million triangles when written out): **4.9 ms mean, 5.7 p99, 5.7 max**.
+flight through the demo world (22 million stored triangles, 855,168 instances, which
+stand for over 555 million triangles when written out): **4.5 ms mean, 5.3 p99, 5.3 max**.
+Turning on the spot: 4.9 mean, 5.6 p99, 6.1 max.
 
 | Edit, until renderable | median | p99 | max |
 |---|---|---|---|
-| One block | 2.8 ms | 3.5 ms | 3.9 ms |
-| Ball of 268,000 voxels | 19 ms | 27 ms | 31 ms |
+| One block | 2.9 ms | 3.7 ms | 3.9 ms |
+| Ball of 268,000 voxels | 19 ms | 27 ms | 32 ms |
 
 Most of a block edit is refitting the scene structure, which grows with the number of
-instances: 9.3 ms per block and 52 ms per ball in the 1024 world. After these 400 edits
-the flight takes 5.0 ms (6.0 max). With a still camera, the picture outside an edit flickers no more
-in the frames after it than before.
+instances: 9.4 ms per block and 53 ms per ball in the 1024 world. After these 400 edits
+the flight takes 4.6 ms (5.5 max). With a still camera, the picture outside an edit changes by
+0.3 of 255 on average in the frame after it, against 0.12 between any two frames.
 
 Building the world on the GPU takes 11 s (25 s for 1024), nearly all of it in 68,000 small
 ray tracing structures; meshing on the CPU takes 0.3 s of that.
@@ -66,9 +70,9 @@ of 0..255 after the tone curve:
 
 | Picture | Time per frame | Mean error | SSIM | Brightness |
 |---|---|---|---|---|
-| **Pyrit**, still | 3.7 ms | 3.3 | 0.953 | -0.4 % |
-| **Pyrit**, moving sideways | 3.7 ms | 5.7 | 0.912 | -0.3 % |
-| Pyrit, very first frame | 4.5 ms | 9.6 | 0.799 | -5.0 % |
+| **Pyrit**, still | 3.3 ms | 3.0 | 0.960 | -0.1 % |
+| **Pyrit**, moving sideways | 3.3 ms | 5.6 | 0.912 | -0.2 % |
+| Pyrit, very first frame | 4.3 ms | 8.1 | 0.834 | -2.1 % |
 | three.js WebGL, shadow map, MSAA | 8.7 ms | 30.8 | 0.640 | +26 % |
 | three.js WebGPU, + GTAO, TRAA | 13.7 ms | 19.9 | 0.748 | +16 % |
 | Cycles, 1 sample + OptiX denoiser | see below | 6.8 | 0.873 | -0.1 % |
@@ -79,9 +83,34 @@ of 0..255 after the tone curve:
 three.js has no light bounces and does not block skylight under trees, hence the pale
 shadows; baked light would help it in a world that never changes. Cycles needs about 25 ms
 per sample here, plus 1.4 s to set up each picture. It is the more exact renderer: Pyrit's
-light cache cannot resolve the narrowest gaps in foliage, a moving picture keeps some noise,
-and its sharpening differs from a plain pixel average. One view of one scene; water and metal are
-not part of it. Reproduce with [`bench/look`](bench/look).
+light cache cannot resolve the narrowest gaps in foliage, and its sharpening differs from a
+plain pixel average. One view of one scene; water and metal are not part of it.
+
+Grain on smooth surfaces, RMS in steps of 0..255, over four views (Cycles: one of them):
+
+| Pyrit, still | Pyrit, moving | Cycles 64 | Cycles 256 | Cycles 2048 | Cycles 16 + denoiser |
+|---|---|---|---|---|---|
+| 0.40 to 0.43 | 0.43 to 0.61 | 2.86 | 1.24 | 0.35 | 0.24 |
+
+### Difficult shapes
+
+![Gyroid, Menger sponge, Mandelbulb, hairball and others](docs/shapes.png)
+
+Gyroid wall, Menger sponges, truss, corals and urchins are cells of the voxel grid; Mandelbulb,
+Suzanne, the metal knot and the hairball are free meshes. 46.8 million visible triangles, 6.3
+million stored, 137 MB of ray tracing structures.
+
+| Picture | Time per frame | Mean error | SSIM | Brightness |
+|---|---|---|---|---|
+| **Pyrit**, still | 3.3 ms | 3.0 | 0.965 | +0.2 % |
+| **Pyrit**, moving sideways | 3.2 ms | 4.5 | 0.926 | +0.6 % |
+| Cycles, 64 samples | about 1.6 s | 2.4 | 0.950 | |
+
+Where Pyrit is off: indirect light in the hairball is 17 % too bright, in the truss 6 % too
+dark, and single thin-walled pockets differ more. 19,051 such cells side by side, 1.8 billion
+visible triangles, take 5.4 ms moving and 6.0 ms still.
+
+Reproduce both with [`bench/look`](bench/look).
 
 ### Against three.js, growing world
 
@@ -90,11 +119,11 @@ Chromium on the same GPU. Mean ms per frame / peak GPU memory in use:
 
 | World, units | Triangles in three.js | WebGL, shadow map, MSAA | WebGPU, + GTAO, TRAA | Pyrit, path traced |
 |---|---|---|---|---|
-| 64² | 5.9 M | **1.4** / 1.5 GB | 4.0 / 0.8 GB | 1.9 / 0.9 GB |
-| 128² | 20 M | 4.1 / 2.0 GB | 6.7 / 1.2 GB | **3.1** / 1.1 GB |
-| 256² | 144 M | 15.4 / 5.8 GB | 21.8 / 5.1 GB | **5.2** / 1.3 GB |
-| 512² | 555 M | does not fit in 8 GB (est. 17 GB) | same | **5.7** / 2.1 GB |
-| 1024² | not tried | not tried | not tried | **5.7** / 3.9 GB |
+| 64² | 5.9 M | **1.4** / 1.5 GB | 4.0 / 0.8 GB | 1.8 / 0.9 GB |
+| 128² | 20 M | 4.1 / 2.0 GB | 6.7 / 1.2 GB | **2.8** / 1.1 GB |
+| 256² | 144 M | 15.4 / 5.8 GB | 21.8 / 5.1 GB | **4.4** / 1.3 GB |
+| 512² | 555 M | does not fit in 8 GB (est. 17 GB) | same | **4.9** / 2.1 GB |
+| 1024² | not tried | not tried | not tried | **5.0** / 3.9 GB |
 
 What to keep in mind: three.js gets merged geometry in 32 x 32 fields with frustum
 culling and a shadow map drawn only once, but no level of detail; with hand-made LOD
@@ -109,14 +138,17 @@ approximated. For small scenes plain rasterising is faster. Reproduce with
    along the path to the root, so only the new tail is uploaded. When the pool has
    doubled, unreachable nodes are dropped.
 2. **Sections** (`src/world.zig`): the world is split into 16³ cells. Full cells merge
-   into large rectangles; every other cell content has one mesh and is instanced. An edit
+   into large rectangles; every other cell content has one mesh and is instanced, and so is
+   a shape cell, whose mesh comes from the caller. An edit
    meshes only new contents and refits the scene structure. It is rebuilt when a section
    outgrows its spare slots, since refitting over long distances ruins it.
 3. **Shading** (`src/pyrit.ptx.S`): a hit on a voxel surface reads its material from
    the DAG, starting at the node of the cell it hit; a hit on a free mesh from the triangle.
 4. **Frame** (`src/renderer.zig`): one path vertex per pixel, the rest of the light comes
-   from the cache; reprojection, a-trous filter on indirect light only, temporal
-   antialiasing that drops history where something was uncovered, tone curve.
+   from the cache; reprojection, a-trous filter on indirect light, a narrow one on sun
+   shadows, temporal antialiasing that drops history where something was uncovered, tone
+   curve. Only the rays run in OptiX. The image passes are plain CUDA kernels, which walk
+   the image in 8 x 8 blocks and take 0.5 ms less that way.
 
 ## Memory limits
 
@@ -133,8 +165,10 @@ Running out of memory must not take the desktop down with it:
 - World up to 1024³ units (16384³ voxels). All of it is resident, there is no streaming
   or level of detail.
 - Moving meshes have no motion vectors, so their light lags for a few frames.
-- The real-time image is an approximation: about 1 % darker than the path traced reference
-  on average, indirect light differs by 10 % RMSE per pixel in the test scene.
+- The real-time image is an approximation: about 1.5 % darker than the path traced reference
+  on average, indirect light differs by 12 % RMSE per pixel in the test scene.
+- The light cache has cells of 1/8 unit and more. Detail finer than that gets its indirect
+  light from the cell average.
 - Moving images keep about 94 % of the edge contrast of a still one.
 - At most 31 point lights per 16³-unit region; light reaches 14 units.
 - Transparency is limited to water. NVIDIA only. The window demo is Wayland only.

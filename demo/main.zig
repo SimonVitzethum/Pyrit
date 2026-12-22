@@ -5,6 +5,7 @@
 //!   zig build demo -- --out bild.ppm    Bild ohne Fenster; Ansicht mit --at 0..1 (Rundflug)
 //!                                       oder --view x,h,z,Richtung,Neigung (h über Grund)
 //!                                       --move s fährt s Einheiten je Bild seitwärts
+//!   zig build demo -- --shapes datei     Szene aus bench/look/shapes.py statt der Landschaft
 //!   Weitere Optionen: --size 1920x1080, --frames 480
 //!
 //! Steuerung: W/A/S/D fliegen, Leertaste hoch, Umschalt runter, Strg schneller,
@@ -24,7 +25,7 @@ fn now() f64 {
     return @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).toNanoseconds())) / 1e6;
 }
 
-const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null, at: f32 = 0.75, view: ?[5]f32 = null, move: f32 = 0, region: i32 = 0, spin: bool = false, dump: ?[]const u8 = null };
+const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null, at: f32 = 0.75, view: ?[5]f32 = null, move: f32 = 0, region: i32 = 0, spin: bool = false, dump: ?[]const u8 = null, shapes: ?[]const u8 = null };
 
 fn parse(args: []const [:0]const u8) !Options {
     var o = Options{};
@@ -58,6 +59,9 @@ fn parse(args: []const [:0]const u8) !Options {
         } else if (std.mem.eql(u8, a, "--middle")) {
             const k = std.mem.indexOfScalar(u8, args[i], ',') orelse return error.Usage;
             worldm.middle = .{ try std.fmt.parseInt(i32, args[i][0..k], 10), try std.fmt.parseInt(i32, args[i][k + 1 ..], 10) };
+        } else if (std.mem.eql(u8, a, "--shapes")) {
+            o.shapes = args[i];
+            worldm.plain = true;
         } else if (std.mem.eql(u8, a, "--export")) {
             o.dump = args[i];
         } else if (std.mem.eql(u8, a, "--move")) {
@@ -89,7 +93,7 @@ pub fn main(init: std.process.Init) !void {
     const ctx = c.?;
     defer p.pyr_destroy(ctx);
     const t0 = now();
-    var world = try worldm.World.build(init.gpa, ctx, o.region, o.dump);
+    var world = if (o.shapes) |path| try worldm.World.shapes(init.gpa, ctx, path) else try worldm.World.build(init.gpa, ctx, o.region, o.dump);
     defer world.deinit();
     const t1 = now();
     var st: p.CommitStats = undefined;

@@ -449,6 +449,53 @@ pub const World = struct {
         return w;
     }
 
+    /// Szene aus bench/look/shapes.py (Aufbau der Datei: siehe dort) auf einem Boden aus Voxeln
+    pub fn shapes(gpa: Allocator, ctx: *p.Context, path: []const u8) !World {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const data = try std.Io.Dir.cwd().readFileAllocOptions(io, path, gpa, .limited(2 << 30), .@"4", null);
+        defer gpa.free(data);
+        const f: []const [4]u8 = @ptrCast(data);
+        const words: []const u32 = @ptrCast(@alignCast(f));
+        const floats: []const f32 = @ptrCast(@alignCast(f));
+        var w = World{ .gpa = gpa, .ctx = ctx, .corner = try gpa.alloc(i16, (nx + 1) * (nz + 1)) };
+        errdefer w.deinit();
+        @memset(w.corner, 50 * 16);
+        try materials(gpa, ctx);
+        const count = words[0..4];
+        var i: usize = 4;
+        for (0..count[0]) |k| {
+            try check(p.pyr_set_material(ctx, @intCast(k + 1), &.{ .color = floats[i..][0..3].*, .kind = words[i + 3] }));
+            i += 4;
+        }
+        const ids = try gpa.alloc(u32, count[1]);
+        defer gpa.free(ids);
+        for (ids) |*id| {
+            const n = words[i + 1];
+            const mats = try gpa.alloc(u8, n);
+            defer gpa.free(mats);
+            @memset(mats, @intCast(words[i + 2 + n * 18]));
+            const create = if (words[i] != 0) &p.pyr_create_shape else &p.pyr_create_mesh;
+            try check(create(ctx, @ptrCast(floats[i + 2 ..].ptr), n * 3, null, @ptrCast(floats[i + 2 + n * 9 ..].ptr), n, mats.ptr, id));
+            i += 3 + n * 18;
+        }
+        for (0..count[2]) |_| {
+            var id: u32 = 0;
+            try check(p.pyr_add_instance(ctx, ids[words[i]], floats[i + 1 ..][0..12], &id));
+            i += 13;
+        }
+        var solid: u32 = 0;
+        const v: Voxels = @splat(1);
+        try check(p.pyr_create_cell(ctx, &v, &solid));
+        const floor: [64 * 64]u32 = @splat(solid);
+        try check(p.pyr_set_cells(ctx, &.{ 224, 49, 224 }, &.{ 64, 1, 64 }, &floor));
+        for (0..count[3]) |_| {
+            const c: [4]i32 = @bitCast(words[i..][0..4].*);
+            try check(p.pyr_set_cells(ctx, c[0..3], &.{ 1, 1, 1 }, ids[@intCast(c[3])..][0..1]));
+            i += 4;
+        }
+        return w;
+    }
+
     pub fn deinit(w: *World) void {
         w.gpa.free(w.corner);
         w.lights.deinit(w.gpa);
