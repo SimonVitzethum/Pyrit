@@ -252,6 +252,11 @@ pub const Material = extern struct {
     /// Wärme aus der groben Schwankung (trockenes Gras): w = max(grob − 0,2, 0)
     /// · variation_warm; Rot +0,3 w, Grün +0,1 w, Blau −0,2 w
     variation_warm: f32 = 0,
+    /// nur transparente Ebene: Licht, das im Medium zum Auge gestreut wird
+    /// (Strahldichte). Mit der Tiefe blendet der Blick durch das Medium von
+    /// der Farbe dahinter zu dieser Farbe über, wie Tageslicht im Wasser:
+    /// flaches Wasser zeigt den Grund, tiefes wird blaugrün. 0 = nur Absorption.
+    scatter: [3]f32 = .{ 0, 0, 0 },
 };
 
 /// Eine Textur: dicht gepackte RGBA8-Zeilen. Gefiltert wird von Hand
@@ -306,6 +311,11 @@ pub const lighting_reflections: u32 = 0x10;
 /// hochskalieren (ein Viertel der Strahlen). Braucht color, normal, albedo
 /// und hits als Ziele.
 pub const lighting_gi_half: u32 = 0x20;
+/// Diagnose: transparente Schicht zeigt die Strecke im Medium (rot, /32)
+/// und ob ein Austritt gefunden wurde (grün)
+pub const lighting_debug_medium: u32 = 0x8000_0000;
+/// Diagnose: blau = Primärstrahl traf Durchsichtiges (water_front), gelb = nicht
+pub const lighting_debug_front: u32 = 0x4000_0000;
 
 pub const Lighting = extern struct {
     /// Richtung zur Sonne (wird normiert)
@@ -474,6 +484,16 @@ pub const RenderParams = extern struct {
     /// berühren, brauchen keinen Strahl für Wasser und Glas.
     trans_lo: [3]f32 = .{ 1, 1, 1 },
     trans_hi: [3]f32 = .{ 0, 0, 0 },
+    /// Eigener Verlauf der indirekten Beleuchtung in halber Auflösung
+    /// (render.giTemporal): [4]f16 Strahldichte + Frames, dazu die Geometrie
+    /// des Abtastpunkts ([4]f16 Normale + Tiefe) zum Prüfen. 0 = aus.
+    gi_hist_prev: u64 = 0,
+    gi_hist_out: u64 = 0,
+    gi_geo_prev: u64 = 0,
+    gi_geo_out: u64 = 0,
+    /// längster Verlauf in Frames
+    gi_frames: f32 = 0,
+    gi_reserved: u32 = 0,
 };
 
 pub const TraceParams = extern struct {
@@ -548,7 +568,21 @@ pub const RtHitRecord = extern struct {
 /// Wiederholungs-Wavefront (src/device/replay.zig): Schattierung in CUDA,
 /// Strahlen gesammelt über OptiX. Alles bezieht sich auf einen Streifen des
 /// Bildes (Zeilen y0 .. y0+rows) mit `replay_slots` Strahlplätzen je Pixel.
-pub const replay_slots: u32 = 16;
+pub const replay_slots: u32 = 24;
+/// Feste Abschnitte der Plätze eines Pixels (Wiederholungs-Wavefront):
+/// Primärstrahl und Untergrund, Schattierung, transparente Schicht, Dunst.
+/// Jeder Abschnitt beginnt an seinem Platz; ändert sich die Zahl der Strahlen
+/// davor (z. B. eine Schleife durch Wasser, sobald ein Treffer bekannt ist),
+/// verschieben sich die späteren nicht. Vorher rutschte die ganze Kette
+/// jedes Mal weiter, und Wasserpixel brauchten 14 Durchgänge statt 2 – bei 5
+/// fehlte das Wasser im RT-Pfad einfach.
+pub const replay_slot_shade: u32 = 2;
+pub const replay_slot_layers: u32 = 10;
+pub const replay_slot_fog: u32 = 22;
+/// Plätze je Durchlauf durch durchsichtige Körper (traceThrough, transmission),
+/// egal wie viele Schritte er braucht: sonst verschöbe jeder zusätzliche
+/// Schritt alle späteren Strahlen des Pixels
+pub const replay_through_budget: u32 = 3;
 
 pub const ReplayRay = extern struct {
     o: [3]f32,

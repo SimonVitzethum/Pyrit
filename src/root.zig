@@ -272,6 +272,10 @@ pub export fn pyr_geometry_build(ctx: ?*PyrContext, log2_size: u32, voxels: ?*co
     return callHandle(ctx, out, Context.geometryBuild, .{ log2_size, voxels, count, flags });
 }
 
+pub export fn pyr_geometry_build_chunks(ctx: ?*PyrContext, log2_size: u32, count: u32, voxels: ?*const anyopaque, counts: ?[*]const u32, flags: u32, out: ?[*]usize) Result {
+    return call(ctx, Context.geometryBuildChunks, .{ log2_size, count, voxels, counts, flags, out });
+}
+
 pub export fn pyr_geometry_edit(ctx: ?*PyrContext, g: Handle, voxels: ?*const anyopaque, count: u32, flags: u32) Result {
     return call(ctx, Context.geometryEdit, .{ handle(g), voxels, count, flags });
 }

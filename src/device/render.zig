@@ -126,6 +126,11 @@ fn segmentTouches(o: Vec3, d: Vec3, t0: f32, t1: f32, lo: [3]f32, hi: [3]f32) bo
     return true;
 }
 
+/// Abschnittsgrenze für Tracer, die ihre Aufrufe nummerieren (replay.zig)
+inline fn section(tracer: anytype, slot: u32) void {
+    if (comptime @hasDecl(@TypeOf(tracer), "mark")) tracer.mark(slot);
+}
+
 /// Primärstrahl eines Pixels: Maske und Flags, wie renderPixelWith ihn
 /// verfolgt (die Wiederholungs-Wavefront trägt ihn damit vorab bitgleich ein)
 pub const Primary = struct { ray: CameraRay, mask: u32, flags: u32 };
@@ -137,7 +142,9 @@ pub inline fn primaryRay(p: *const types.RenderParams, x: u32, y: u32) Primary {
     // Ohne Überspringen durchsichtiger Voxel: trifft er etwas Undurchsichtiges
     // (oder nichts), liegt davor sicher kein Wasser – dann entfallen beide
     // Strahlen der transparenten Schicht (siehe renderPixelWith)
-    return .{ .ray = cameraRay(cam, px, py), .mask = p.ray_mask & ~p.transparent_mask, .flags = p.flags };
+    // Diagnose (Bit 31 in p.flags): wie früher mit Überspringen
+    const old = p.flags & 0x8000_0000 != 0;
+    return .{ .ray = cameraRay(cam, px, py), .mask = p.ray_mask & ~p.transparent_mask, .flags = p.flags | (if (old) types.trace_skip_transparent else 0) };
 }
 
 pub fn renderPixelWith(tracer: anytype, p: *const types.RenderParams, s: *const types.Scene, x: u32, y: u32) PixelResult {
@@ -206,7 +213,18 @@ pub fn renderPixelWith(tracer: anytype, p: *const types.RenderParams, s: *const 
             // in *Ausgabe*pixeln: beim Hochskalieren sind sie um detail_scale kleiner
             const px_per_unit = 2 * cm.scale[1] / (@as(f32, @floatFromInt(@max(cm.height, 1))) * @max(p.detail_scale, 1));
             const footprint = if (cm.projection == types.projection_orthographic) px_per_unit else h.t * px_per_unit;
-            const sh = shade.shadeHit(tracer, s, ray.o, ray.d, h, &rng, secondary_mask, trans_mask, footprint, water_front);
+            section(tracer, types.replay_slot_shade);
+            // Hinter brechendem Wasser zeigt die Schicht den Grund entlang des
+            // gebrochenen Strahls; die Farbe des geraden Treffers wäre dort
+            // verworfen. Dann nur Albedo und Normale (für die Nachbearbeitung),
+            // keine Beleuchtung – das sparte je Wasserpixel vier Schatten-
+            // strahlen durch das Wasser und eine Schattierung.
+            const refracting = if (first) |f| water_front and
+                @as([*]const types.Material, @ptrFromInt(s.materials))[f.attribute & 0xFF].flags & types.material_refract != 0 else false;
+            const sh = if (refracting)
+                shade.shadeGeometry(s, ray.o, ray.d, h, footprint)
+            else
+                shade.shadeHit(tracer, s, ray.o, ray.d, h, &rng, secondary_mask, trans_mask, footprint, water_front);
             var col = vec.Vec3{ sh.color[0], sh.color[1], sh.color[2] };
             // Albedo wird genauso gemittelt wie die Farbe. Die Nachbearbeitung
             // filtert Farbe / Albedo; stammte die Farbe aus mehreren Flächen
@@ -320,10 +338,19 @@ pub fn renderPixelWith(tracer: anytype, p: *const types.RenderParams, s: *const 
             // transparenten Ebene, die er wegen der Maske nicht sieht und deren
             // Hülle der Sichtstrahl berührt. Sonst käme `behind` ohnehin
             // bitgleich zurück; gespart: zwei Strahlen je Land- und Himmelspixel.
-            const need_layers = water_front or
+            const need_layers = water_front or p.flags & 0x8000_0000 != 0 or
                 (trans_mask != 0 and segmentTouches(ray.o, ray.d, ray.tmin, t_behind, p.trans_lo, p.trans_hi));
+            if (@as(*const types.Lighting, @ptrFromInt(s.lighting)).flags & types.lighting_debug_front != 0) {
+                const col: [3]f32 = if (water_front) .{ 0, 0, 1 } else .{ 1, 1, 0 };
+                r.color = .{ col[0], col[1], col[2], r.color[3] };
+                return r;
+            }
+            section(tracer, types.replay_slot_layers);
             var c = if (need_layers)
-                shade.transparentLayers(tracer, s, ray.o, ray.d, ray.tmin, t_behind, behind, p.ray_mask, trans_mask, opaque_mask, secondary_mask, &rng, fp_scale)
+                shade.transparentLayers(tracer, s, ray.o, ray.d, ray.tmin, t_behind, behind, p.ray_mask, trans_mask, opaque_mask, secondary_mask, &rng, fp_scale,
+                    // der Primärstrahl sah dieselben Instanzen (keine eigene
+                    // transparente Ebene): sein Treffer ist der erste der Schicht
+                    if (water_front and p.transparent_mask == 0) first else null)
             else
                 behind;
             // Ohne durchsichtige Schicht kommt `behind` bitgleich zurück.
@@ -333,6 +360,7 @@ pub fn renderPixelWith(tracer: anytype, p: *const types.RenderParams, s: *const 
             // Nebel ganz zum Schluss: er dämpft alles dahinter, auch die
             // transparenten Schichten, und steuert die Lichtschächte bei.
             const lg: *const types.Lighting = @ptrFromInt(s.lighting);
+            section(tracer, types.replay_slot_fog);
             if (lg.camera_medium_density > 0) {
                 // Kamera im Medium (unter Wasser): bis zum Treffer oder bis
                 // zur Oberfläche darüber
@@ -446,6 +474,75 @@ pub fn giPixel(tracer: anytype, p: *const types.RenderParams, s: *const types.Sc
     if (l.flags & types.lighting_gi != 0 and hit.meta & types.hit_through_transparent == 0)
         li += shade.envNee(tracer, s, l, ps, n, &rng, mask, p.ray_mask & p.transparent_mask);
     giStore(p.gi, gi_index, .{ li[0], li[1], li[2], 1 });
+}
+
+/// Zeitlicher Verlauf der indirekten Beleuchtung, je Halbpixel.
+///
+/// Ein Strahl je 2x2-Block ist ein Viertel Abtastung je Pixel. In den
+/// Kernschatten (Baumkronen, unter Überhängen) ist das die einzige
+/// Lichtquelle, und der gemeinsame Verlauf der Nachbearbeitung wird bei
+/// Bewegung bewusst kurz (8 Frames, an Kanten 4): lang verwischt er
+/// Texturen und Schattenkanten. Mit FG 4x rendert die Demo nur ~40 Hz,
+/// jeder Frame bewegt das Bild um Pixel – im Flug blieben in den Schatten
+/// wabernde Flecken. Das indirekte Licht ist niederfrequent; ein langer
+/// Verlauf nur für es verwischt nichts Sichtbares.
+pub fn giTemporal(p: *const types.RenderParams, hx: u32, hy: u32) void {
+    const gi_index = @as(u64, hy) * p.gi_width + hx;
+    const cur = giLoad(p.gi, gi_index);
+    const c = giSample(p, hx, hy);
+    const w = p.cur.camera.width;
+    const i = @as(u64, c[1]) * w + c[0];
+    const nw = @as([*]const [4]f32, @ptrFromInt(p.normal))[i];
+    giStore(p.gi_geo_out, gi_index, nw);
+    if (cur[3] <= 0 or !(nw[3] < types.flt_max)) {
+        giStore(p.gi_hist_out, gi_index, cur);
+        return;
+    }
+    const meta = @as([*]const types.Hit, @ptrFromInt(p.hits))[i].meta;
+    var hist: [4]f32 = .{ 0, 0, 0, 0 };
+    var wsum: f32 = 0;
+    if (p.history_valid != 0 and meta & (types.hit_no_history | types.hit_new) == 0) {
+        // Vorherige Lage in Halbpixeln: Abtastpixel eines Blocks ist 2h
+        const mv = @as([*]const [2]f32, @ptrFromInt(p.motion))[i];
+        const px = (@as(f32, @floatFromInt(c[0])) + mv[0]) * 0.5;
+        const py = (@as(f32, @floatFromInt(c[1])) + mv[1]) * 0.5;
+        const fx0 = @floor(px);
+        const fy0 = @floor(py);
+        const fx = px - fx0;
+        const fy = py - fy0;
+        inline for (0..4) |k| {
+            const tx = fx0 + @as(f32, @floatFromInt(k & 1));
+            const ty = fy0 + @as(f32, @floatFromInt(k >> 1));
+            const bw = (if (k & 1 != 0) fx else 1 - fx) * (if (k >> 1 != 0) fy else 1 - fy);
+            if (bw > 0 and tx >= 0 and ty >= 0 and tx < @as(f32, @floatFromInt(p.gi_width)) and ty < @as(f32, @floatFromInt(p.gi_height))) {
+                const j = @as(u64, @intFromFloat(ty)) * p.gi_width + @as(u64, @intFromFloat(tx));
+                const g = giLoad(p.gi_geo_prev, j);
+                const nd = nw[0] * g[0] + nw[1] * g[1] + nw[2] * g[2];
+                // dieselbe Fläche: Normale fast gleich, Tiefe auf 5 % (f16)
+                if (nd > 0.9 and @abs(g[3] - nw[3]) < 0.05 * nw[3] + 0.02) {
+                    const h = giLoad(p.gi_hist_prev, j);
+                    if (h[3] > 0) {
+                        inline for (0..4) |q| hist[q] += h[q] * bw;
+                        wsum += bw;
+                    }
+                }
+            }
+        }
+    }
+    if (wsum < 0.05) {
+        giStore(p.gi_hist_out, gi_index, .{ cur[0], cur[1], cur[2], 1 });
+        return;
+    }
+    inline for (0..4) |q| hist[q] /= wsum;
+    // Teilweise gültiger Verlauf zählt entsprechend weniger Frames
+    const count = @min(hist[3] * @min(wsum, 1) + 1, p.gi_frames);
+    const a = 1.0 / count;
+    giStore(p.gi_hist_out, gi_index, .{
+        hist[0] + (cur[0] - hist[0]) * a,
+        hist[1] + (cur[1] - hist[1]) * a,
+        hist[2] + (cur[2] - hist[2]) * a,
+        count,
+    });
 }
 
 /// Hochskalieren und dazurechnen: Gewichte aus Normale und Tiefe, damit die

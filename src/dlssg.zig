@@ -122,7 +122,18 @@ const instance_fns = [_][]const u8{
 
 const ring_size = 8;
 
-pub const DlssG = struct {
+/// Ohne SDK nur die Schnittstelle: die Felder unten nennen Vulkan-Typen,
+/// die es dann nicht gibt (der Build ohne -Ddlss-sdk brach daran ab)
+pub const DlssG = if (available) DlssGVk else struct {
+    multi_max: u32 = 1,
+    pub fn create(_: *Context) Error!*@This() {
+        return fail(error.NotFound, "DLSS Frame Generation braucht einen Build mit -Ddlss-sdk", .{});
+    }
+    pub fn evaluate(_: *@This(), _: *Context, _: *const Inputs) Error!void {}
+    pub fn destroy(_: *@This(), _: *Context) void {}
+};
+
+const DlssGVk = struct {
     lib: std.DynLib,
     gipa: c.PFN_vkGetInstanceProcAddr,
     vk: Vk = .{},
@@ -154,13 +165,13 @@ pub const DlssG = struct {
     /// größte Zahl an Zwischenbildern je Frame (Multi Frame Generation)
     multi_max: u32 = 1,
 
-    fn gi(self: *DlssG, instance: c.VkInstance, name: [*:0]const u8) c.PFN_vkVoidFunction {
+    fn gi(self: *DlssGVk, instance: c.VkInstance, name: [*:0]const u8) c.PFN_vkVoidFunction {
         return self.gipa.?(instance, name);
     }
 
-    pub fn create(ctx: *Context) Error!*DlssG {
+    pub fn create(ctx: *Context) Error!*DlssGVk {
         if (!available) return fail(error.NotFound, "DLSS Frame Generation braucht einen Build mit -Ddlss-sdk", .{});
-        const self = ctx.gpa.create(DlssG) catch return fail(error.OutOfMemory, "Host-Speicher", .{});
+        const self = ctx.gpa.create(DlssGVk) catch return fail(error.OutOfMemory, "Host-Speicher", .{});
         errdefer ctx.gpa.destroy(self);
         var lib = std.DynLib.open("libvulkan.so.1") catch return fail(error.NotFound, "DLSS Frame Generation: libvulkan.so.1 nicht gefunden", .{});
         const gipa = lib.lookup(c.PFN_vkGetInstanceProcAddr, "vkGetInstanceProcAddr") orelse return fail(error.NotFound, "vkGetInstanceProcAddr fehlt", .{});
@@ -175,7 +186,7 @@ pub const DlssG = struct {
         if (r != c.VK_SUCCESS) return fail(error.NotFound, "DLSS-FG (Vulkan): {s} = {d}", .{ what, r });
     }
 
-    fn initVulkan(self: *DlssG, ctx: *Context) Error!void {
+    fn initVulkan(self: *DlssGVk, ctx: *Context) Error!void {
         _ = ctx;
         const create_instance: c.PFN_vkCreateInstance = @ptrCast(self.gi(null, "vkCreateInstance"));
         const iexts = [_][*:0]const u8{ "VK_KHR_get_physical_device_properties2", "VK_KHR_external_memory_capabilities", "VK_KHR_external_semaphore_capabilities" };
@@ -318,7 +329,7 @@ pub const DlssG = struct {
         std.debug.print("[ngx] {s}", .{std.mem.span(msg)});
     }
 
-    fn initNgx(self: *DlssG, ctx: *Context) Error!void {
+    fn initNgx(self: *DlssGVk, ctx: *Context) Error!void {
         const data = [_:0]c.wchar_t{ '/', 't', 'm', 'p' };
         var fi = featureInfo();
         fi.info.PathListInfo.Path = @ptrCast(&fi.paths);
@@ -339,7 +350,7 @@ pub const DlssG = struct {
     }
 
     /// Bilder und Feature für die Ausgabegröße anlegen (einmal, bei Größenwechsel neu)
-    fn ensure(self: *DlssG, ctx: *Context, w: u32, h: u32, bgra: bool) Error!void {
+    fn ensure(self: *DlssGVk, ctx: *Context, w: u32, h: u32, bgra: bool) Error!void {
         if (self.feature != null and self.width == w and self.height == h and self.bgra == bgra) return;
         try vkCheck(self.vk.vkDeviceWaitIdle.?(self.device), "vkDeviceWaitIdle");
         try ctx.check(ctx.drv.cuCtxSynchronize(), "cuCtxSynchronize");
@@ -381,7 +392,7 @@ pub const DlssG = struct {
         if (!ngxOk(r)) return fail(error.NotFound, "DLSS-FG: CreateFeature 0x{x}", .{r});
     }
 
-    fn memoryType(self: *DlssG, bits: u32) u32 {
+    fn memoryType(self: *DlssGVk, bits: u32) u32 {
         var mp: c.VkPhysicalDeviceMemoryProperties = undefined;
         self.vk.vkGetPhysicalDeviceMemoryProperties.?(self.pd, &mp);
         for (0..mp.memoryTypeCount) |i| {
@@ -391,7 +402,7 @@ pub const DlssG = struct {
     }
 
     /// Bild in Vulkan anlegen, Speicher als fd ausführen und in CUDA einbinden
-    fn makeImage(self: *DlssG, ctx: *Context, img: *Img, format: c.VkFormat, bytes_px: u32, cu_fmt: c_int, channels: u32) Error!void {
+    fn makeImage(self: *DlssGVk, ctx: *Context, img: *Img, format: c.VkFormat, bytes_px: u32, cu_fmt: c_int, channels: u32) Error!void {
         img.* = .{ .format = format, .bytes_px = bytes_px };
         const ext_img = c.VkExternalMemoryImageCreateInfo{ .sType = c.VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = c.VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT };
         const ici = c.VkImageCreateInfo{
@@ -440,7 +451,7 @@ pub const DlssG = struct {
         try ctx.check(ctx.drv.cuMipmappedArrayGetLevel(&img.arr, img.mip, 0), "cuMipmappedArrayGetLevel");
     }
 
-    fn makeSemaphore(self: *DlssG, ctx: *Context) Error!void {
+    fn makeSemaphore(self: *DlssGVk, ctx: *Context) Error!void {
         const exp = c.VkExportSemaphoreCreateInfo{ .sType = c.VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO, .handleTypes = c.VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT };
         const tci = c.VkSemaphoreTypeCreateInfo{ .sType = c.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .pNext = &exp, .semaphoreType = c.VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0 };
         const sci = c.VkSemaphoreCreateInfo{ .sType = c.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &tci };
@@ -454,7 +465,7 @@ pub const DlssG = struct {
 
     /// Barrieren für alle vier Bilder: `from` -> GENERAL, dazu Übergabe
     /// zwischen externer Queue-Familie (CUDA) und unserer
-    fn barriers(self: *DlssG, cmd: c.VkCommandBuffer, from: c.VkImageLayout, src_q: u32, dst_q: u32) void {
+    fn barriers(self: *DlssGVk, cmd: c.VkCommandBuffer, from: c.VkImageLayout, src_q: u32, dst_q: u32) void {
         var b: [4]c.VkImageMemoryBarrier = undefined;
         for (&b, self.imgs) |*x, img| {
             x.* = .{
@@ -511,7 +522,7 @@ pub const DlssG = struct {
     }
 
     /// Ein Zwischenbild erzeugen (zwischen dem vorigen und diesem Frame)
-    pub fn evaluate(self: *DlssG, ctx: *Context, in: *const Inputs) Error!void {
+    pub fn evaluate(self: *DlssGVk, ctx: *Context, in: *const Inputs) Error!void {
         try self.ensure(ctx, in.width, in.height, in.bgra);
         const w = in.width;
         const h = in.height;
@@ -692,7 +703,7 @@ pub const DlssG = struct {
         try copy2d(ctx, 0, self.imgs[img_out].arr, in.out, null, @as(u64, w) * 4, h);
     }
 
-    fn freeImages(self: *DlssG, ctx: *Context) void {
+    fn freeImages(self: *DlssGVk, ctx: *Context) void {
         for (&self.imgs) |*img| {
             if (img.mip != null) _ = ctx.drv.cuMipmappedArrayDestroy(img.mip);
             if (img.ext != null) _ = ctx.drv.cuDestroyExternalMemory(img.ext);
@@ -707,7 +718,7 @@ pub const DlssG = struct {
         }
     }
 
-    fn destroyVulkan(self: *DlssG) void {
+    fn destroyVulkan(self: *DlssGVk) void {
         if (self.device != null) {
             _ = self.vk.vkDeviceWaitIdle.?(self.device);
             for (self.fences) |f| if (f != null) self.vk.vkDestroyFence.?(self.device, f, null);
@@ -719,7 +730,7 @@ pub const DlssG = struct {
         self.lib.close();
     }
 
-    pub fn destroy(self: *DlssG, ctx: *Context) void {
+    pub fn destroy(self: *DlssGVk, ctx: *Context) void {
         if (self.device != null) _ = self.vk.vkDeviceWaitIdle.?(self.device);
         _ = ctx.drv.cuCtxSynchronize();
         if (self.feature) |f| _ = c.NVSDK_NGX_VULKAN_ReleaseFeature(f);

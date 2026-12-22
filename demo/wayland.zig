@@ -199,6 +199,8 @@ pub const xdg_surface_get_toplevel = 1;
 pub const xdg_surface_ack_configure = 4;
 pub const toplevel_set_title = 2;
 pub const toplevel_set_app_id = 3;
+pub const toplevel_set_fullscreen = 11;
+pub const toplevel_unset_fullscreen = 12;
 
 /// wl_shm-Format XRGB8888 (Bytes B, G, R, ungenutzt) – passt zu PYR_POST_BGRA
 pub const shm_format_xrgb8888: u32 = 1;
@@ -213,6 +215,7 @@ pub const key_d = 32;
 pub const key_q = 16;
 pub const key_f = 33;
 pub const key_f3 = 61;
+pub const key_f11 = 87;
 pub const key_b = 48;
 pub const key_t = 20;
 pub const key_n = 49;

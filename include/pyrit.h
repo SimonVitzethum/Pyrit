@@ -225,6 +225,7 @@ typedef struct PyrMaterial {
     float    variation[3];
     float    variation_scale[2];           /* Wellenlängen grob, mittel (Welteinheiten) */
     float    variation_warm;               /* Wärme aus grob (trockenes Gras) */
+    float    scatter[3];                   /* transparent: ins Auge gestreutes Licht im Medium (Strahldichte) */
 } PyrMaterial;
 
 
@@ -463,6 +464,16 @@ PYR_API PyrResult pyr_geometry_create(PyrContext* ctx, const PyrDag* dag, PyrGeo
 #define PYR_BUILD_EDITABLE   0x2u  /* Voxelliste auf der GPU behalten: pyr_geometry_edit möglich */
 PYR_API PyrResult pyr_geometry_build(PyrContext* ctx, uint32_t log2_size, const void* voxels, uint32_t count, uint32_t flags,
                                      PyrGeometry* out);
+
+/* Baut bis zu `count` Chunk-Geometrien in EINEM GPU-Durchlauf (Teilbäume
+ * batchweit dedupliziert, gemeinsame Pools, eine Synchronisation).
+ * counts[c] Voxel je Chunk (0 = leer -> out[c] = NULL), voxels = verkettete
+ * Host-Listen [x, y, z, attribut] in Chunk-lokalen Koordinaten [0, 2^log2),
+ * Attribut 0 wird ignoriert. Ergebnis-Geometrien sind nicht änderbar.
+ * Nur Host-Eingabe (flags: PYR_BUILD_HOST_INPUT oder 0). */
+PYR_API PyrResult pyr_geometry_build_chunks(PyrContext* ctx, uint32_t log2_size, uint32_t count,
+                                            const void* voxels, const uint32_t* counts, uint32_t flags,
+                                            PyrGeometry* out);
 
 /* Setzt oder entfernt Voxel (Attribut 0 = entfernen) einer änderbaren Geometrie.
  * Neubau auf der GPU; wirkt sofort in Stream-Reihenfolge, Instanzen bleiben. */

@@ -2,7 +2,8 @@
 # Startet die Pyrit-Demo: Minecraft-artige Welt, auf der GPU erzeugt,
 # Zuschauermodus (W/A/S/D, Leertaste, Umschalt, Strg, Maus ziehen).
 #
-#   ./demo.sh                      DLSS 2x + DLSS Frame Generation 4x (mit SDK)
+#   ./demo.sh                      DLSS Ray Reconstruction 2x + Frame Generation 4x (mit SDK)
+#   ./demo.sh --fullscreen         im Vollbild starten (F11 schaltet um)
 #   ./demo.sh --fg dlss6           andere Einstellungen werden durchgereicht
 #
 # Mit dem DLSS-SDK in ./DLSS wird mit DLSS gebaut, sonst mit Pyrits TAAU und
@@ -11,7 +12,7 @@
 set -e
 cd "$(dirname "$0")"
 if [ -d DLSS/include ]; then
-    exec zig build demo --release=fast -Ddlss-sdk="$PWD/DLSS" -- --mode dlss --fg dlss4 --size 1920x1080 "$@"
+    exec zig build demo --release=fast -Ddlss-sdk="$PWD/DLSS" -- --mode rr --fg dlss4 --size 1920x1080 "$@"
 else
     exec zig build demo --release=fast -- --mode taau --fg --size 1920x1080 "$@"
 fi

@@ -520,35 +520,69 @@ pub const Waves = struct {
     roughness: f32,
 };
 
+const wave_slope_exp: f32 = 0.35;
+
 pub noinline fn waveNormal(s: *const types.Scene, m: *const types.Material, p: Vec3, n: Vec3, footprint: f32) Waves {
-    // Sechs gerichtete Wellen statt zwei: Längen fallen geometrisch ab, die
-    // Richtungen streuen um eine Windrichtung. Mit nur zwei Kosinuswellen
-    // entstand ein regelmäßiges Muster aus Ringen, das man auf offenem Meer
-    // sofort als künstlich erkennt. Die Neigung jeder Welle ist gleich
-    // (Höhe proportional zur Länge), so trägt jede Größe gleich zum Glanz bei.
+    // 32 gerichtete Wellen, Längen fallen geometrisch ab (Faktor 0,84 bis
+    // 0,0045 der Grundlänge), Richtungen um eine Windrichtung gestreut.
+    // Verlauf der Messungen in der Demo (Meer, Blick über das Wasser):
+    // - zwei Kosinuswellen: regelmäßiges Muster aus Ringen
+    // - sechs bis 0,087 (4 m): kein feines Gekräusel, nahe der Kamera ein
+    //   Spiegel mit Dünungszellen, Wolken als harte Flecken mit Löchern
+    // - zwölf (Faktor 0,61): in jeder Entfernung nur zwei, drei Wellen
+    //   ähnlicher Größe sichtbar; ihre Summe ist ein Rautengitter, das in der
+    //   Perspektive wie das Voxelraster aussah. Echte See hat viele Wellen je
+    //   Größe mit verschiedenen Richtungen – daher 32 dicht gestaffelte.
+    // Windrichtung 0,6 rad, Streuung ±0,8 (etwa ±45°) nach dem Goldenen
+    // Schnitt, damit benachbarte Größen nie parallel laufen.
     // Tiefwasser: Phasengeschwindigkeit wächst mit der Wurzel der Länge.
     const wl0 = @max(m.wave_length, 1e-3);
     const t: f32 = @floatCast(s.time);
-    const lens = [6]f32{ 1.0, 0.61, 0.37, 0.23, 0.14, 0.087 };
-    const angles = [6]f32{ 0.0, 0.55, -0.4, 1.1, -0.95, 0.25 };
-    const offs = [6]f32{ 0.0, 1.7, 4.1, 2.3, 5.9, 3.3 };
+    const nw = 32;
+    const table = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var l: [nw]f32 = undefined;
+        var a: [nw]f32 = undefined;
+        var o: [nw]f32 = undefined;
+        var wt: [nw]f32 = undefined;
+        var len: f32 = 1;
+        for (0..nw) |i| {
+            const fi: f32 = @floatFromInt(i);
+            l[i] = len;
+            len *= 0.84;
+            const g = fi * 0.618034 - @floor(fi * 0.618034);
+            a[i] = 0.6 + (g * 2 - 1) * 0.8;
+            const h = fi * 0.7548777 - @floor(fi * 0.7548777);
+            o[i] = h * 6.2831853;
+        }
+        // Lange Dünung flach, die Neigung sitzt im feinen Gekräusel; Summe der
+        // Quadrate wie vorher mit zwölf Wellen (Faktor 0,61)
+        for (0..nw) |i| wt[i] = std.math.pow(f32, l[i] / l[nw - 1], -wave_slope_exp) * @sqrt(12.0 / @as(f32, nw));
+        break :blk .{ l, a, o, wt };
+    };
+    const lens = table[0];
+    const angles = table[1];
+    const offs = table[2];
     const steep = m.wave_height * 6.2831853 / wl0 * 0.5;
     var dhdx: f32 = 0;
     var dhdz: f32 = 0;
     var lost2: f32 = 0;
-    inline for (0..6) |w| {
+    inline for (0..nw) |w| {
         const wl = wl0 * lens[w];
         const k = 6.2831853 / wl;
         // Ausblenden, sobald eine Welle nur noch wenige Pixel breit ist –
         // die verlorene Neigung wird unten zu Rauheit.
-        const fade = if (footprint > 0) @min(@max(wl / (16 * footprint), 0), 1) else 1;
-        lost2 += steep * steep * (1 - fade * fade);
+        // Unter 4 Pixeln Wellenlänge ganz aus: linear bis 0 lief ein Rest
+        // (bei 3 Pixeln noch 19 %) als Moiré-Rautenmuster über die Fläche.
+        const fade = if (footprint > 0) @min(@max((wl / footprint - 4) / 12, 0), 1) else 1;
+        const sw = steep * table[3][w];
+        lost2 += sw * sw * (1 - fade * fade);
         if (fade > 0.01) {
             const dx = fm.cos(angles[w]);
             const dz = fm.sin(angles[w]);
             const c = m.wave_speed * wl0 * @sqrt(lens[w]);
             const arg = k * (dx * p[0] + dz * p[2] - c * t) + offs[w];
-            const g = steep * fade * fm.cos(arg);
+            const g = sw * fade * fm.cos(arg);
             dhdx += g * dx;
             dhdz += g * dz;
         }
@@ -657,7 +691,20 @@ pub const ThroughHit = struct {
 /// Ein Durchlauf statt zwei: läuft bis zum ersten undurchsichtigen Treffer und
 /// sammelt dabei die Abschwächung der durchsichtigen Körper ein. Ohne
 /// Transparenz in der Szene ist das ein gewöhnlicher Strahl.
+inline fn slotPos(tracer: anytype) u32 {
+    if (comptime @hasDecl(@TypeOf(tracer), "pos")) return tracer.pos();
+    return 0;
+}
+
 pub fn traceThrough(tracer: anytype, s: *const types.Scene, o: Vec3, d: Vec3, tmin: f32, tmax: f32, ray_mask: u32, trans_mask: u32) ThroughHit {
+    // fester Platzbedarf (siehe types.replay_through_budget)
+    const base = slotPos(tracer);
+    const r = traceThroughSteps(tracer, s, o, d, tmin, tmax, ray_mask, trans_mask);
+    sectionAt(tracer, base + types.replay_through_budget);
+    return r;
+}
+
+fn traceThroughSteps(tracer: anytype, s: *const types.Scene, o: Vec3, d: Vec3, tmin: f32, tmax: f32, ray_mask: u32, trans_mask: u32) ThroughHit {
     if (!anyTransparent(s, trans_mask)) {
         return .{ .hit = tracer.trace(s, o, d, tmin, tmax, ray_mask, 0), .att = splat(1) };
     }
@@ -673,8 +720,14 @@ pub fn traceThrough(tracer: anytype, s: *const types.Scene, o: Vec3, d: Vec3, tm
     var medium_color = splat(@as(f32, 1));
     var medium_density: f32 = 0;
     var layer: u32 = 0;
+    // Nach einer nur über das Material durchsichtigen Fläche (Wasseroberfläche
+    // im Geländechunk) weiter mit Überspringen: sonst startete der nächste
+    // Strahl ein Tausendstel weiter *in* demselben Wasservoxel, träfe ihn
+    // sofort wieder, und so fort bis zur Schichtgrenze – fünf abhängige
+    // Strahlen, und der Schatten kam nie aus dem Wasser heraus.
+    var skip_next = false;
     while (layer < types.max_transparent_layers + 1) : (layer += 1) {
-        const found = tracer.trace(s, o, d, t0, tmax, ray_mask, 0);
+        const found = tracer.trace(s, o, d, t0, tmax, ray_mask, if (skip_next) types.trace_skip_transparent else 0);
         if (medium_from >= 0) {
             const t_end = if (found) |f| f.t else @min(tmax, medium_from + 256);
             att *= absorb(medium_color, medium_density * @min(t_end - medium_from, 1e4));
@@ -712,6 +765,7 @@ pub fn traceThrough(tracer: anytype, s: *const types.Scene, o: Vec3, d: Vec3, tm
             }
         }
         if (@reduce(.Max, att) < 1e-3) return .{ .hit = h, .att = splat(0) };
+        skip_next = !own;
         t0 = h.t + (if (own) len else 0) + eps;
         if (!(t0 < tmax)) return .{ .hit = null, .att = att };
     }
@@ -719,6 +773,13 @@ pub fn traceThrough(tracer: anytype, s: *const types.Scene, o: Vec3, d: Vec3, tm
 }
 
 fn transmission(tracer: anytype, s: *const types.Scene, o: Vec3, d: Vec3, tmax: f32, ray_mask: u32, trans_mask: u32) Vec3 {
+    const base = slotPos(tracer);
+    const r = transmissionSteps(tracer, s, o, d, tmax, ray_mask, trans_mask);
+    sectionAt(tracer, base + types.replay_through_budget);
+    return r;
+}
+
+fn transmissionSteps(tracer: anytype, s: *const types.Scene, o: Vec3, d: Vec3, tmax: f32, ray_mask: u32, trans_mask: u32) Vec3 {
     const mats: [*]const types.Material = @ptrFromInt(s.materials);
     var att = splat(@as(f32, 1));
     var t0: f32 = 0;
@@ -926,6 +987,16 @@ pub const Shaded = struct {
     roughness: f32 = 1,
 };
 
+/// Nur Oberfläche (Albedo, Normale, Rauheit) ohne Licht: für Treffer, deren
+/// Farbe ohnehin ersetzt wird (Grund hinter brechendem Wasser)
+pub fn shadeGeometry(s: *const types.Scene, o: Vec3, d: Vec3, h: tr.TraceHit, footprint: f32) Shaded {
+    const inst = &tr.instances(s)[h.instance];
+    const n = worldNormal(inst, h.face);
+    const p = o + d * splat(h.t) + n * splat(1e-3 * voxelSize(inst));
+    const sf = surfaceAt(s, h.attribute, p, n, footprint);
+    return .{ .color = splat(0), .albedo = sf.albedo, .normal = n, .diffuse = 1 - sf.metallic, .roughness = sf.roughness };
+}
+
 /// Farbe des Treffers h des Strahls o + t d.
 /// `mask`: Instanzen, die Sekundärstrahlen (Schatten, GI, Reflexion) sehen –
 /// ohne transparente Ebene.
@@ -976,7 +1047,9 @@ pub fn shadeSimple(tracer: anytype, s: *const types.Scene, o: Vec3, d: Vec3, h: 
     const n = worldNormal(inst, h.face);
     const sf = surface(s, h.attribute);
     const p = o + d * splat(h.t) + n * splat(1e-3 * voxelSize(inst));
-    return sf.emission + direct(tracer, s, l, p, n, -d, &sf, rng, mask, trans_mask) +
+    // ohne Himmel-Abtastung (env_nee): den Himmel trägt der Umgebungsterm
+    // unten, sonst zählte er doppelt – und spart einen Strahl je Pixel
+    return sf.emission + directAt(tracer, s, l, p, n, -d, &sf, rng, mask, trans_mask, true, false) +
         sf.albedo * splat(1 - sf.metallic) * sky(l, n, false) * splat(0.5 + 0.5 * n[1]);
 }
 
@@ -1076,7 +1149,9 @@ fn reflection(tracer: anytype, s: *const types.Scene, l: *const types.Lighting, 
         const hn = worldNormal(inst, h.face);
         const hsf = surface(s, h.attribute);
         const hp = p + rd * splat(h.t) + hn * splat(1e-3 * voxelSize(inst));
-        return hsf.emission + direct(tracer, s, l, hp, hn, -rd, &hsf, rng, mask, trans_mask) + hsf.albedo * sky(l, hn, false) * splat(0.5 + 0.5 * hn[1]);
+        // ohne Himmel-Abtastung: den Himmel trägt der Umgebungsterm (spart
+        // einen Durchlauf durch Wasser je Spiegelung)
+        return hsf.emission + directAt(tracer, s, l, hp, hn, -rd, &hsf, rng, mask, trans_mask, true, false) + hsf.albedo * sky(l, hn, false) * splat(0.5 + 0.5 * hn[1]);
     }
     return sky(l, rd, false);
 }
@@ -1101,7 +1176,32 @@ fn refract(d: Vec3, n: Vec3, eta: f32) ?Vec3 {
 /// Untergrund (Wasser auf Boden), endet es dort.
 /// `behind`: fertige Farbe des Untergrunds entlang des ungebrochenen Strahls
 /// (bis `t_opaque`), wiederverwendet, solange nichts gebrochen hat.
-pub noinline fn transparentLayers(tracer: anytype, s: *const types.Scene, o0: Vec3, d0: Vec3, tmin: f32, t_opaque: f32, behind: Vec3, ray_mask: u32, trans_mask: u32, opaque_mask: u32, secondary_mask: u32, rng: *Rng, footprint: f32) Vec3 {
+/// Abschnittsgrenze für Tracer, die ihre Aufrufe nummerieren (replay.zig)
+inline fn section(tracer: anytype, slot: u32) void {
+    if (comptime @hasDecl(@TypeOf(tracer), "mark")) tracer.mark(slot);
+}
+
+inline fn sectionAt(tracer: anytype, slot: u32) void {
+    section(tracer, slot);
+}
+
+/// Eigener Zufallsstrom je Teil der Schicht: so hängen die Strahlen eines
+/// Teils nicht davon ab, wie viele Zufallszahlen ein anderer verbraucht hat
+/// (die Wiederholungs-Wavefront kam sonst erst nach vielen Durchgängen zur Ruhe)
+inline fn fork(base: u32, part: u32) Rng {
+    return .{ .state = Rng.hash(base ^ (part *% 0x9E37_79B9)) };
+}
+
+/// `known_first`: der erste Treffer entlang o0 + t d0 ist schon bekannt (der
+/// Primärstrahl ohne Überspringen, t ab o0) – dann entfallen die ersten
+/// beiden Strahlen, und alles Weitere hängt nur noch am Primärstrahl.
+pub noinline fn transparentLayers(tracer: anytype, s: *const types.Scene, o0: Vec3, d0: Vec3, tmin: f32, t_opaque: f32, behind: Vec3, ray_mask: u32, trans_mask: u32, opaque_mask: u32, secondary_mask: u32, rng: *Rng, footprint: f32, known_first: ?tr.TraceHit) Vec3 {
+    const rng_base = rng.state;
+    var known: ?tr.TraceHit = if (known_first) |k| blk: {
+        var h = k;
+        h.t -= tmin; // hier gemessen ab o0 + d0 · tmin
+        break :blk h;
+    } else null;
     const l: *const types.Lighting = @ptrFromInt(s.lighting);
     const mats: [*]const types.Material = @ptrFromInt(s.materials);
     // aktueller Strahl o + t d mit t in [0, t_end); t_end = Untergrund (flt_max: Himmel)
@@ -1115,7 +1215,7 @@ pub noinline fn transparentLayers(tracer: anytype, s: *const types.Scene, o0: Ve
     // Startet die Kamera schon in einem Medium (Blick von unter Wasser), gilt
     // dessen Absorption ab dem ersten Schritt; die Grenzfläche kommt beim
     // Austritt.
-    if (tracer.trace(s, o, d, 0, t_end, ray_mask, 0)) |first| {
+    if (known orelse tracer.trace(s, o, d, 0, t_end, ray_mask, 0)) |first| {
         if (first.face & types.hit_inside != 0 and hitTransparent(s, first, trans_mask)) {
             const m0 = &mats[first.attribute & 0xFF];
             const sf0 = surface(s, first.attribute);
@@ -1128,7 +1228,11 @@ pub noinline fn transparentLayers(tracer: anytype, s: *const types.Scene, o0: Ve
                 const od0 = vec.xformVector(&inst0.world_to_object, d);
                 if (dag.traceExit(&g0, oo0, od0, 0, @min(t_end, 1e6))) |e0| len = e0.t;
             }
-            if (m0.density > 0) throughput *= absorb(sf0.albedo, m0.density * @min(len, 1e4));
+            if (m0.density > 0) {
+                const tm = absorb(sf0.albedo, m0.density * @min(len, 1e4));
+                result += throughput * @as(Vec3, m0.scatter) * (splat(1) - tm);
+                throughput *= tm;
+            }
             if (len < t_end) {
                 // Austritt: Fresnel und Rückbrechung an der Grenzfläche
                 const r0 = (m0.ior - 1) / (m0.ior + 1);
@@ -1151,7 +1255,8 @@ pub noinline fn transparentLayers(tracer: anytype, s: *const types.Scene, o0: Ve
 
     var layer: u32 = 0;
     while (layer < types.max_transparent_layers) : (layer += 1) {
-        const th = tracer.trace(s, o, d, 0, t_end, ray_mask, 0) orelse break;
+        const th = (if (layer == 0 and known != null) known else tracer.trace(s, o, d, 0, t_end, ray_mask, 0)) orelse break;
+        known = null;
         if (!hitTransparent(s, th, trans_mask)) break;
         if (th.face & types.hit_inside != 0) break; // schon im Medium: oben behandelt
         const inst = &tr.instances(s)[th.instance];
@@ -1178,11 +1283,22 @@ pub noinline fn transparentLayers(tracer: anytype, s: *const types.Scene, o0: Ve
         const f0 = splat(r0 * r0);
         const f = fresnel(f0, @max(vec.dot(n, -d), 0));
 
-        // Eintrittsfläche: Spiegelung und (nach Deckkraft) diffuse Oberfläche
+        // Eintrittsfläche: Spiegelung und (nach Deckkraft) diffuse Oberfläche.
+        // Feste Plätze und eigene Zufallsströme je Teil (siehe fork).
         const pv = p + n * splat(eps);
+        const lb = layer * 16;
         var refl = sky(l, reflect(d, n), true);
-        if (l.flags & types.lighting_reflections != 0) refl = reflection(tracer, s, l, pv, n, d, sf.roughness, rng, secondary_mask, trans_mask);
-        const surface_col = sf.emission + direct(tracer, s, l, pv, n, -d, &sf, rng, secondary_mask, trans_mask) + sf.albedo * sky(l, n, false) * splat(0.5 + 0.5 * n[1]);
+        if (layer == 0) section(tracer, types.replay_slot_layers + 2);
+        var r_refl = fork(rng_base, lb + 1);
+        if (l.flags & types.lighting_reflections != 0) refl = reflection(tracer, s, l, pv, n, d, sf.roughness, &r_refl, secondary_mask, trans_mask);
+        // Die diffuse Oberfläche trägt nur mit ihrer Deckkraft bei (Wasser 3 %):
+        // dafür lohnen keine Schattenstrahlen
+        var r_surf = fork(rng_base, lb + 2);
+        const surf_direct = if (m.opacity < 0.1)
+            directAt(tracer, s, l, pv, n, -d, &sf, &r_surf, secondary_mask, trans_mask, false, false)
+        else
+            direct(tracer, s, l, pv, n, -d, &sf, &r_surf, secondary_mask, trans_mask);
+        const surface_col = sf.emission + surf_direct + sf.albedo * sky(l, n, false) * splat(0.5 + 0.5 * n[1]);
         result += throughput * (refl * f + surface_col * splat(m.opacity) * (splat(1) - f));
         throughput *= (splat(1) - f) * splat(1 - m.opacity);
         if (@reduce(.Max, throughput) < 1e-3) return result;
@@ -1195,6 +1311,7 @@ pub noinline fn transparentLayers(tracer: anytype, s: *const types.Scene, o0: Ve
         var remaining = t_end - th.t; // bis zum Untergrund (nur gültig ohne Knick)
         if (turned) {
             bent = true;
+            if (layer == 0) section(tracer, types.replay_slot_layers + 6);
             remaining = if (tracer.trace(s, pin, din, 0, types.flt_max, opaque_mask, types.trace_skip_transparent)) |oh| oh.t else types.flt_max;
         }
 
@@ -1206,7 +1323,15 @@ pub noinline fn transparentLayers(tracer: anytype, s: *const types.Scene, o0: Ve
         const ex_raw = if (own_instance) dag.traceExit(&g, oo, od, 0, @min(remaining, 1e6)) else null;
         const ex = if (ex_raw) |x| (if (x.t < remaining - 2 * eps) x else null) else null;
         const inside_len = if (ex) |e| e.t else remaining;
-        if (m.density > 0) throughput *= absorb(sf.albedo, m.density * @min(inside_len, 1e4));
+        if (l.flags & types.lighting_debug_medium != 0)
+            return .{ @min(inside_len / 32, 1), if (ex != null) 1 else 0, if (turned) 1 else 0 };
+        if (m.density > 0) {
+            // Absorption und Streulicht auf der Strecke im Medium: je tiefer,
+            // desto mehr Wasserfarbe statt Grund
+            const tm = absorb(sf.albedo, m.density * @min(inside_len, 1e4));
+            result += throughput * @as(Vec3, m.scatter) * (splat(1) - tm);
+            throughput *= tm;
+        }
         const e = ex orelse {
             // Medium reicht bis an den Untergrund
             o = pin;
@@ -1235,8 +1360,10 @@ pub noinline fn transparentLayers(tracer: anytype, s: *const types.Scene, o0: Ve
     // Untergrund
     var bg = behind;
     if (bent) {
+        section(tracer, types.replay_slot_layers + 7);
+        var r_bg = fork(rng_base, 15);
         if (tracer.trace(s, o, d, 0, types.flt_max, opaque_mask, types.trace_skip_transparent)) |h| {
-            bg = shadeSimple(tracer, s, o, d, h, rng, secondary_mask, trans_mask);
+            bg = shadeSimple(tracer, s, o, d, h, &r_bg, secondary_mask, trans_mask);
         } else bg = sky(l, d, true);
     }
     return result + throughput * bg;

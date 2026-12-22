@@ -143,6 +143,12 @@ const ViewSlot = struct {
     gi_buf: cuda.CUdeviceptr = 0,
     gi_w: u32 = 0,
     gi_h: u32 = 0,
+    /// Verlauf der indirekten Beleuchtung (render.giTemporal): je zwei
+    /// Puffer für Strahldichte und Geometrie, abwechselnd
+    gi_hist: [2]cuda.CUdeviceptr = .{ 0, 0 },
+    gi_geo: [2]cuda.CUdeviceptr = .{ 0, 0 },
+    gi_parity: u1 = 0,
+    gi_hist_ok: bool = false,
 };
 
 /// Verzögerte Freigabe einer Geometrie. Bis zum nächsten Commit kann die GPU
@@ -226,6 +232,7 @@ pub const Context = struct {
     fn_dlss_prepare: cuda.CUfunction = null,
     fn_dlssg_prepare: cuda.CUfunction = null,
     fn_gi_combine: cuda.CUfunction = null,
+    fn_gi_temporal: cuda.CUfunction = null,
     /// Skelettanimation (auf der GPU abgespielt)
     anim: anim.Animation = .{},
     /// NVIDIA NGX (DLSS), beim ersten Gebrauch geladen
@@ -524,6 +531,7 @@ pub const Context = struct {
         try self.check(self.drv.cuModuleGetFunction(&self.fn_palette_scan, self.module, "pyr_k_palette_scan"), "cuModuleGetFunction");
         try self.check(self.drv.cuModuleGetFunction(&self.fn_palette_pack, self.module, "pyr_k_palette_pack"), "cuModuleGetFunction");
         try self.check(self.drv.cuModuleGetFunction(&self.fn_gi_combine, self.module, "pyr_k_gi_combine"), "cuModuleGetFunction");
+        try self.check(self.drv.cuModuleGetFunction(&self.fn_gi_temporal, self.module, "pyr_k_gi_temporal"), "cuModuleGetFunction");
         try self.check(self.drv.cuModuleGetFunction(&self.fn_dlss_prepare, self.module, "pyr_k_dlss_prepare"), "cuModuleGetFunction");
         try self.check(self.drv.cuModuleGetFunction(&self.fn_dlssg_prepare, self.module, "pyr_k_dlssg_prepare"), "cuModuleGetFunction");
         try self.check(self.drv.cuModuleGetFunction(&self.fn_framegen, self.module, "pyr_k_framegen"), "cuModuleGetFunction");
@@ -1045,6 +1053,68 @@ pub const Context = struct {
         try self.installBuilt(idx, &b, flags & api.build_editable != 0);
         self.geometries[idx].refs = 0;
         return encodeHandle(idx, self.geometries[idx].generation);
+    }
+
+    /// Baut bis zu `count` Chunk-Geometrien in EINEM GPU-Durchlauf
+    /// (Teilbäume batchweit dedupliziert, gemeinsame Pools, EINE
+    /// Synchronisation statt einer je Chunk). counts[c] Voxel je Chunk
+    /// (0 = leer -> out[c] = 0), voxels = verkettete Host-Listen
+    /// [x, y, z, attribut] in Chunk-lokalen Koordinaten [0, 2^log2).
+    /// Ergebnis-Geometrien sind nicht änderbar. Nur Host-Eingabe.
+    pub fn geometryBuildChunks(self: *Context, log2_size: u32, count: u32, voxels: ?*const anyopaque, counts: ?[*]const u32, flags: u32, out: ?[*]usize) Error!void {
+        const o = out orelse return fail(error.InvalidArgument, "Ausgabezeiger ist NULL", .{});
+        @memset(o[0..count], 0);
+        if (count == 0) return;
+        if (flags & api.build_host_input == 0) return fail(error.InvalidArgument, "nur Host-Eingabe (PYR_BUILD_HOST_INPUT)", .{});
+        const cs = counts orelse return fail(error.InvalidArgument, "counts ist NULL", .{});
+        var total: u64 = 0;
+        var cap: u32 = 0;
+        for (cs[0..count]) |c| {
+            total += c;
+            cap = @max(cap, c);
+        }
+        if (total == 0) return;
+        const v = voxels orelse return fail(error.InvalidArgument, "voxels ist NULL", .{});
+        const vsize: u64 = @sizeOf(api.Voxel);
+        // gestuft (K*cap) auf dem Host, dann EIN Upload
+        const stage = try oom(self.gpa.alloc(api.Voxel, @as(usize, count) * cap));
+        defer self.gpa.free(stage);
+        const src = @as([*]const api.Voxel, @ptrCast(@alignCast(v)));
+        var off: usize = 0;
+        for (0..count) |c| {
+            const n = cs[c];
+            @memcpy(stage[c * cap ..][0..n], src[off..][0..n]);
+            off += n;
+        }
+        const dev_vox = try self.devAlloc(@as(u64, count) * cap * vsize, "Chunk-Batch-Voxel");
+        defer _ = self.drv.cuMemFree_v2(dev_vox);
+        try self.upload(dev_vox, std.mem.sliceAsBytes(stage));
+        const offs = try oom(self.gpa.alloc(u32, count + 1));
+        defer self.gpa.free(offs);
+        offs[0] = 0;
+        for (0..count) |c| offs[c + 1] = offs[c] + cs[c];
+        const dev_off = try self.devAlloc((@as(u64, count) + 1) * 4, "Chunk-Batch-Offsets");
+        defer _ = self.drv.cuMemFree_v2(dev_off);
+        try self.upload(dev_off, std.mem.sliceAsBytes(offs));
+        const roots = try oom(self.gpa.alloc(u32, count));
+        defer self.gpa.free(roots);
+        const first_voxel = try oom(self.gpa.alloc(u32, count));
+        defer self.gpa.free(first_voxel);
+        const first_prim = try oom(self.gpa.alloc(u32, count));
+        defer self.gpa.free(first_prim);
+        const e = self.gpuExec();
+        var b = try gpu_build.buildChunks(e, log2_size, self.rtLog2(), .{
+            .count = count,
+            .capacity = cap,
+            .voxels = dev_vox,
+            .offsets = dev_off,
+            .total = @intCast(total),
+        }, .{ .roots = roots, .first_voxel = first_voxel, .first_prim = first_prim });
+        defer b.free(e);
+        const handles = try oom(self.gpa.alloc(usize, count));
+        defer self.gpa.free(handles);
+        try self.installChunkBatch(&b, .{ .roots = roots, .first_voxel = first_voxel, .first_prim = first_prim }, count, handles);
+        for (0..count) |c| o[c] = handles[c];
     }
 
     /// Übernimmt einen Chunk-Batch (gpu_build.buildChunks): je nicht leerem
@@ -1789,7 +1859,7 @@ pub const Context = struct {
             .prev = if (prev_ok) v.before else cur,
             .history_valid = @intFromBool(prev_ok),
             .ray_mask = if (targets.ray_mask == 0) 0xFFFFFFFF else targets.ray_mask,
-            .flags = targets.flags,
+            .flags = targets.flags | (if (std.c.getenv("PYRIT_DEBUG_OLD_PRIMARY") != null) @as(u32, 0x8000_0000) else 0),
             .detail_scale = if (targets.detail_scale >= 1) targets.detail_scale else 1,
             .hits = targets.hits,
             .depth = targets.depth,
@@ -1832,10 +1902,15 @@ pub const Context = struct {
             const gh = (camera.height + 1) / 2;
             if (v.gi_w != gw or v.gi_h != gh) {
                 try self.check(self.drv.cuStreamSynchronize(self.stream), "cuStreamSynchronize");
-                if (v.gi_buf != 0) _ = self.drv.cuMemFree_v2(v.gi_buf);
+                freeGi(&self.drv, v);
                 v.gi_buf = try self.devAlloc(@as(u64, gw) * gh * 8, "indirekte Beleuchtung");
+                for (0..2) |k| {
+                    v.gi_hist[k] = try self.devAlloc(@as(u64, gw) * gh * 8, "Verlauf indirekte Beleuchtung");
+                    v.gi_geo[k] = try self.devAlloc(@as(u64, gw) * gh * 8, "Verlauf indirekte Beleuchtung");
+                }
                 v.gi_w = gw;
                 v.gi_h = gh;
+                v.gi_hist_ok = false;
             }
             params.gi = v.gi_buf;
             params.gi_width = gw;
@@ -1860,6 +1935,23 @@ pub const Context = struct {
         }
         if (!self.on_post and self.useRt(true) == null) self.mark("Rendern (CUDA)");
         if (half_gi) {
+            // Eigener Verlauf der indirekten Beleuchtung (render.giTemporal);
+            // PYRIT_GI_FRAMES=1 schaltet ihn zum Vergleich ab
+            const gi_frames: f32 = if (std.c.getenv("PYRIT_GI_FRAMES")) |e| (std.fmt.parseFloat(f32, std.mem.span(e)) catch 32) else 32;
+            if (gi_frames > 1) {
+                const gp = v.gi_parity;
+                params.gi_hist_prev = v.gi_hist[gp ^ 1];
+                params.gi_geo_prev = v.gi_geo[gp ^ 1];
+                params.gi_hist_out = v.gi_hist[gp];
+                params.gi_geo_out = v.gi_geo[gp];
+                params.gi_frames = gi_frames;
+                if (!v.gi_hist_ok) params.history_valid = 0;
+                const gg = [3]u32{ (params.gi_width + bx - 1) / bx, (params.gi_height + by - 1) / by, 1 };
+                try self.launch(self.fn_gi_temporal, gg, block, &params_ptr);
+                params.gi = v.gi_hist[gp];
+                v.gi_parity ^= 1;
+                v.gi_hist_ok = true;
+            } else v.gi_hist_ok = false;
             const grid = [3]u32{ (camera.width + bx - 1) / bx, (camera.height + by - 1) / by, 1 };
             try self.launch(self.fn_gi_combine, grid, block, &params_ptr);
             self.mark("GI kombinieren");
@@ -2204,8 +2296,7 @@ pub const Context = struct {
         v.post_valid = false;
         if (v.lr_buf != 0) _ = drv.cuMemFree_v2(v.lr_buf);
         v.lr_buf = 0;
-        if (v.gi_buf != 0) _ = drv.cuMemFree_v2(v.gi_buf);
-        v.gi_buf = 0;
+        freeGi(drv, v);
         for ([_]*cuda.CUdeviceptr{ &v.fg_depth, &v.fg_mv }) |b| {
             if (b.* != 0) _ = drv.cuMemFree_v2(b.*);
             b.* = 0;
@@ -2441,6 +2532,16 @@ pub const Context = struct {
         const out_pixels = if (ss > 1) @as(u64, p.out_width) * p.out_height else n;
         try self.fxLaunch(self.fn_fx_resolve, &p, out_pixels);
         self.mark("Endbild");
+    }
+
+    fn freeGi(drv: anytype, v: *ViewSlot) void {
+        for ([_]*cuda.CUdeviceptr{ &v.gi_buf, &v.gi_hist[0], &v.gi_hist[1], &v.gi_geo[0], &v.gi_geo[1] }) |b| {
+            if (b.* != 0) _ = drv.cuMemFree_v2(b.*);
+            b.* = 0;
+        }
+        v.gi_w = 0;
+        v.gi_h = 0;
+        v.gi_hist_ok = false;
     }
 
     fn freeDlss(self: *Context, v: *ViewSlot) void {

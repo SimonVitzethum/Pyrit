@@ -42,11 +42,24 @@ pub const Tracer = struct {
     next: *u32,
     pending: *bool,
 
+    /// Platz des nächsten Aufrufs
+    pub fn pos(self: Tracer) u32 {
+        return self.next.*;
+    }
+
+    /// Nächster Aufruf frühestens an Platz `slot` (Abschnittsgrenze)
+    pub fn mark(self: Tracer, slot: u32) void {
+        if (self.next.* < slot) self.next.* = slot;
+    }
+
     pub fn trace(self: Tracer, s: *const types.Scene, o: Vec3, d: Vec3, tmin: f32, tmax: f32, ray_mask: u32, flags: u32) ?tr.TraceHit {
         const i = self.next.*;
         self.next.* += 1;
         // mehr Aufrufe als Plätze: dieser Strahl bleibt ohne Treffer (selten)
-        if (i >= types.replay_slots) return null;
+        if (i >= types.replay_slots) {
+            _ = @atomicRmw(u32, @as(*u32, @ptrFromInt(self.rp.count + 8)), .Add, 1, .monotonic);
+            return null;
+        }
         // Nach einer offenen Anfrage rechnet die Schattierung mit einem
         // vorläufigen "kein Treffer" weiter. Die Strahlen, die sie dann
         // schießt, gehören meist zu einem Weg, den es gar nicht gibt (am
@@ -78,6 +91,10 @@ pub const Tracer = struct {
             };
         }
         // neu oder anders als beim letzten Mal: anfragen
+        if (state[k] == 2) {
+            _ = @atomicRmw(u32, @as(*u32, @ptrFromInt(self.rp.count + 4)), .Add, 1, .monotonic);
+            _ = @atomicRmw(u32, @as(*u32, @ptrFromInt(self.rp.count + 16 + 4 * @as(u64, i))), .Add, 1, .monotonic);
+        }
         request(self.rp, k, want);
         self.pending.* = true;
         return null;

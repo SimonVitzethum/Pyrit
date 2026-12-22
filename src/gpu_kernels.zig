@@ -285,6 +285,14 @@ export fn pyr_k_gi(p: types.RenderParams) callconv(kernel) void {
     pyr.render.giPixel(pyr.render.SoftwareTracer{}, &p, s, x, y);
 }
 
+/// Zeitlicher Verlauf der indirekten Beleuchtung (halbe Auflösung)
+export fn pyr_k_gi_temporal(p: types.RenderParams) callconv(kernel) void {
+    const x = @workGroupId(0) * types.render_block_x + @workItemId(0);
+    const y = @workGroupId(1) * types.render_block_y + @workItemId(1);
+    if (x >= p.gi_width or y >= p.gi_height) return;
+    pyr.render.giTemporal(&p, x, y);
+}
+
 /// Hochskalieren der indirekten Beleuchtung und dazurechnen (beide Pfade)
 export fn pyr_k_gi_combine(p: types.RenderParams) callconv(kernel) void {
     const x = @workGroupId(0) * types.render_block_x + @workItemId(0);

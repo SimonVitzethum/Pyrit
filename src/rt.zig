@@ -520,13 +520,13 @@ pub const Rt = struct {
     /// fertig sind, überspringt der Schattierungskern.
     /// Gemessen: das Bild braucht 4 Durchgänge (fast alle Strahlen im
     /// ersten), die indirekte Beleuchtung 6.
-    pub const replay_passes: u32 = 5;
+    pub const replay_passes: u32 = 8;
     pub const replay_passes_gi: u32 = 7;
     /// Einträge der Strahlliste je Pixel. Gemessen fragt der erste Durchgang
     /// 5 je Pixel an; was nicht passt, kommt im nächsten Durchgang dran.
     // Durchgang 1 fragt im Mittel 6,3 Strahlen je Pixel an (gemessen); was
     // nicht in die Liste passt, rutscht in den nächsten Durchgang
-    const replay_list_per_pixel: u32 = 8;
+    pub const replay_list_per_pixel: u32 = 8;
     /// Pixel je Streifen: begrenzt den Speicher der Strahlplätze (etwa 60 MB)
     // gemessen (1080p, DLSS 2x): 65536 -> 262144 spart 3 ms, weil die fast leeren
     // letzten Durchgänge nicht mehr achtmal hintereinander laufen
@@ -546,6 +546,9 @@ pub const Rt = struct {
         const fn_pass = if (gi) c.fn_replay_gi else c.fn_replay_render;
         const stats = std.c.getenv("PYRIT_REPLAY_STATS") != null;
         var per_pass = [_]u64{0} ** 16;
+        var re_req = [_]u64{0} ** 16;
+        var over = [_]u64{0} ** 16;
+        var by_slot = [_]u64{0} ** types.replay_slots;
         const primary_pre = std.c.getenv("PYRIT_REPLAY_NOPRIMARY") == null;
         const per_pass_timing = std.c.getenv("PYRIT_GPU_TIMING_PASSES") != null;
         const pass_names = [_][]const u8{ "Bild D0", "Bild D1", "Bild D2", "Bild D3", "Bild D4" };
@@ -576,7 +579,7 @@ pub const Rt = struct {
             const passes = if (gi) replay_passes_gi else replay_passes;
             var pass: u32 = 0;
             while (pass < passes) : (pass += 1) {
-                try c.check(c.drv.cuMemsetD8Async(rb.count, 0, 4, c.stream), "cuMemsetD8Async");
+                try c.check(c.drv.cuMemsetD8Async(rb.count, 0, 12, c.stream), "cuMemsetD8Async");
                 // GI hängt an keinem Primärstrahl: seine Strahlen sind von Anfang an
                 // unabhängig und dürfen gemeinsam in einen Durchgang
                 rp.speculate = @intFromBool(gi or pass >= no_spec);
@@ -594,16 +597,33 @@ pub const Rt = struct {
                 c.mark(if (gi) "GI RT" else if (per_pass_timing) rt_names[@min(pass, 4)] else "Bild RT");
                 // Diagnose: Anfragen je Durchgang über alle Streifen (synchronisiert)
                 if (stats) {
-                    var n: u32 = 0;
+                    var n: [3]u32 = undefined;
                     try c.check(c.drv.cuStreamSynchronize(c.stream), "cuStreamSynchronize");
-                    try c.check(c.drv.cuMemcpyDtoH_v2(&n, rb.count, 4), "cuMemcpyDtoH");
-                    per_pass[pass] += n;
+                    try c.check(c.drv.cuMemcpyDtoH_v2(&n, rb.count, 12), "cuMemcpyDtoH");
+                    per_pass[pass] += n[0];
+                    re_req[pass] += n[1];
+                    over[pass] += n[2];
+                    var bs: [types.replay_slots]u32 = undefined;
+                    try c.check(c.drv.cuMemcpyDtoH_v2(&bs, rb.count + 16, 4 * types.replay_slots), "cuMemcpyDtoH");
+                    for (&by_slot, bs) |*t, v| t.* += v;
+                    if (!gi and y0 == 0) {
+                        std.debug.print("   D{d} je Platz:", .{pass});
+                        for (bs) |v| std.debug.print(" {d}", .{v * 100 / @max(n_px, 1)});
+                        std.debug.print(" (%)\n", .{});
+                    }
+                    try c.check(c.drv.cuMemsetD8Async(rb.count + 16, 0, 4 * types.replay_slots, c.stream), "cuMemsetD8Async");
                 }
             }
         }
         if (stats) {
             std.debug.print("{s}: {d} Pixel, Strahlen je Pixel und Durchgang:", .{ if (gi) "GI" else "Bild", w * h });
             for (per_pass[0..if (gi) replay_passes_gi else replay_passes]) |n| std.debug.print(" {d:.2}", .{@as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(w * h))});
+            std.debug.print("\n   davon neu angefragt (Platz hatte Antwort):", .{});
+            for (re_req[0..if (gi) replay_passes_gi else replay_passes]) |n| std.debug.print(" {d:.2}", .{@as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(w * h))});
+            std.debug.print("\n   neu angefragt je Platz (Summe):", .{});
+            for (by_slot) |n| std.debug.print(" {d:.2}", .{@as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(w * h))});
+            std.debug.print("\n   über replay_slots:", .{});
+            for (over[0..if (gi) replay_passes_gi else replay_passes]) |n| std.debug.print(" {d:.2}", .{@as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(w * h))});
             std.debug.print("\n", .{});
         }
     }
@@ -647,8 +667,11 @@ const ReplayBuffers = struct {
         self.hits = try c.devAlloc(places * @sizeOf(types.ReplayHit), "Wavefront-Treffer");
         self.state = try c.devAlloc(places * 4, "Wavefront-Zustand");
         self.done = try c.devAlloc(@as(u64, pixels) * 4, "Wavefront-Pixel");
-        self.list = try c.devAlloc(places * 4, "Wavefront-Liste");
-        self.count = try c.devAlloc(4, "Wavefront-Zähler");
+        // Liste: je Pixel höchstens replay_list_per_pixel Anfragen je Durchgang
+        self.list = try c.devAlloc(@as(u64, pixels) * Rt.replay_list_per_pixel * 4, "Wavefront-Liste");
+        // Zähler der Liste, dazu zwei Diagnosezähler (Neu-Anfragen beantworteter
+        // Plätze, Aufrufe über replay_slots hinaus)
+        self.count = try c.devAlloc(16 + 4 * types.replay_slots, "Wavefront-Zähler");
         self.pixels = pixels;
         self.capacity = @intCast(places);
     }

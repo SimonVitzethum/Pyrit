@@ -3,7 +3,7 @@
 //!
 //!   zig build demo -Ddlss-sdk=$PWD/DLSS -- [--mode native|taau|dlaa|dlss|rr]
 //!                     [--size 1280x720] [--scale 2] [--seed 1] [--fg [dlss|dlss3|dlss4|dlss6]]
-//!                     [--super 2] [--voxel-px 4] [--no-rt] [--no-vsync]
+//!                     [--super 2] [--voxel-px 4] [--no-rt] [--no-vsync] [--fullscreen]
 //!   zig build demo -- --record bilder [--still 10] [--move 10] [--warm 40]
 //!
 //! Steuerung (Zuschauermodus): W/S fliegen in Blickrichtung, A/D seitlich,
@@ -12,7 +12,8 @@
 //! 1–5 Bildaufbau: nativ, TAAU, DLAA, DLSS, DLSS Ray Reconstruction,
 //! F Zwischenbilder: aus, eigene CUDA-Frame-Generation, DLSS Frame Generation
 //! (nur mit TAAU/DLAA/DLSS/RR), B/T/U Bloom/Tiefenschärfe/Bewegungsunschärfe,
-//! N Nebel, G Bounces, K Mittelung, J Filter, M/L/V Diagnose, Esc beendet.
+//! N Nebel, G Bounces, K Mittelung, J Filter, M/L/V Diagnose, F3 Debug,
+//! F11 Vollbild, Esc beendet.
 //!
 //! --record rendert ohne Fenster: erst Einschwingen, dann stehende und
 //! danach fliegende Frames, alle hintereinander als PPM.
@@ -97,6 +98,12 @@ const Win = struct {
     toggle_fg: bool = false,
     /// F3: Debugbildschirm
     debug: bool = false,
+    /// F11: Vollbild; `windowed` ist die Fenstergröße davor. Nach dem
+    /// Verlassen schickt der Compositor 0x0 (Größe wählt der Client) – dann
+    /// kehrt die alte Größe zurück statt der Vollbildgröße.
+    fullscreen: bool = false,
+    toggle_full: bool = false,
+    windowed: [2]u32 = .{ 0, 0 },
     /// Tasten 1–5: Bildaufbau (Mode) wählen
     mode_key: ?u8 = null,
     /// Umschalter für die Bildeffekte (Tasten B, T, U, N, G)
@@ -175,7 +182,23 @@ fn onToplevelConfigure(_: ?*anyopaque, _: *wl.Proxy, w: i32, h: i32, _: *anyopaq
     if (w > 0 and h > 0) {
         W.width = @intCast(w);
         W.height = @intCast(h);
+    } else if (!W.fullscreen and W.windowed[0] > 0) {
+        W.width = W.windowed[0];
+        W.height = W.windowed[1];
     }
+}
+
+/// Vollbild an/aus (xdg_toplevel; der Compositor wählt den Bildschirm)
+fn setFullscreen(on: bool) void {
+    if (on == W.fullscreen) return;
+    if (on) {
+        W.windowed = .{ W.width, W.height };
+        _ = W.marshal(W.toplevel.?, wl.toplevel_set_fullscreen, null, .{@as(?*anyopaque, null)});
+    } else {
+        _ = W.marshal(W.toplevel.?, wl.toplevel_unset_fullscreen, null, .{});
+    }
+    W.fullscreen = on;
+    _ = W.marshal(W.surface.?, wl.surface_commit, null, .{});
 }
 
 fn onToplevelClose(_: ?*anyopaque, _: *wl.Proxy) callconv(.c) void {
@@ -257,6 +280,7 @@ fn onKey(_: ?*anyopaque, _: *wl.Proxy, _: u32, _: u32, key: u32, state: u32) cal
         wl.key_minus => W.zoom_out = true,
         wl.key_f => W.toggle_fg = true,
         wl.key_f3 => W.debug = !W.debug,
+        wl.key_f11 => W.toggle_full = true,
         wl.key_b => W.toggle[0] = true,
         wl.key_t => W.toggle[1] = true,
         wl.key_u => W.toggle[2] = true,
@@ -640,11 +664,15 @@ const Mode = enum {
         };
     }
 
-    /// Teiler der Renderauflösung
+    /// Teiler der Renderauflösung. RR skaliert wie DLSS 2x hoch: gemessen
+    /// bei 1080p mit FG 4x gleich teuer (12,5 gegen 12,2 ms), aber im Flug
+    /// deutlich ruhigere Schatten (Fehler gegen die saubere Referenz 3,0
+    /// gegen 6,3, kein Aufhellen der Kernschatten) und stehend weniger
+    /// Flimmern (0,14 gegen 0,36 %). In voller Auflösung: --scale 1.
     fn scale(m: Mode) u32 {
         return switch (m) {
-            .native, .dlaa, .rr => 1,
-            .taau, .dlss => 2,
+            .native, .dlaa => 1,
+            .taau, .dlss, .rr => 2,
         };
     }
 
@@ -658,7 +686,7 @@ const Mode = enum {
             .taau => "TAAU 2x",
             .dlaa => "DLAA",
             .dlss => "DLSS 2x",
-            .rr => "DLSS Ray Reconstruction",
+            .rr => "DLSS RR 2x",
         };
     }
 };
@@ -681,6 +709,7 @@ const Options = struct {
     fg: Fg = .off,
     half_gi: bool = true,
     vsync: bool = true,
+    fullscreen: bool = false,
     super: u32 = 1,
     check: bool = false,
     max_frames: u32 = 0,
@@ -818,6 +847,8 @@ fn parseArgs(args: []const [:0]const u8) !Options {
             o.super = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, a, "--no-vsync")) {
             o.vsync = false;
+        } else if (std.mem.eql(u8, a, "--fullscreen")) {
+            o.fullscreen = true;
         } else if (std.mem.eql(u8, a, "--no-half-gi")) {
             o.half_gi = false;
         } else if (std.mem.eql(u8, a, "--mv-test")) {
@@ -1171,6 +1202,48 @@ fn record(init: std.process.Init, o: Options, dir: []const u8) !void {
         ms_still / @as(f64, @floatFromInt(@max(o.still, 1))), ms_move / @as(f64, @floatFromInt(@max(o.move, 1))), nowSeconds(init) - t0,
         st.resident_chunks,                                      @as(f64, @floatFromInt(st.bytes)) / (1 << 20),
     });
+    if (std.c.getenv("PYRIT_HEIGHT_PROBE") != null) {
+        const d = sp.dir();
+        std.debug.print("Höhenprofil (Meer {d}):", .{app.gen.params.sea_level});
+        var k: u32 = 0;
+        while (k <= 200) : (k += 20) {
+            const x = sp.pos[0] + d[0] * @as(f64, @floatFromInt(k));
+            const z = sp.pos[2] + d[2] * @as(f64, @floatFromInt(k));
+            std.debug.print(" {d}:{d:.1}", .{ k, app.gen.height(x, z) });
+        }
+        std.debug.print("\n", .{});
+        // senkrechte Strahlen: erster Treffer ohne und mit Überspringen des Durchsichtigen
+        const org = sp.origin();
+        var rays: [22]types.Ray = undefined;
+        for (0..11) |i| {
+            const x = sp.pos[0] + d[0] * @as(f64, @floatFromInt(i * 20));
+            const z = sp.pos[2] + d[2] * @as(f64, @floatFromInt(i * 20));
+            // gerade Strahlen: senkrecht; ungerade: flach von der Kamera zum selben Punkt
+            rays[i * 2] = .{ .origin = .{ @floatCast(@floor(x) + 0.5 - org[0]), 400, @floatCast(@floor(z) + 0.5 - org[2]) }, .tmin = 0, .direction = .{ 0, -1, 0 }, .tmax = 1000 };
+            const tx = @floor(x) + 0.5 - sp.pos[0];
+            const ty = 63.9 - sp.pos[1];
+            const tz = @floor(z) + 0.5 - sp.pos[2];
+            rays[i * 2 + 1] = .{ .origin = .{ @floatCast(sp.pos[0] - org[0]), @floatCast(sp.pos[1] - org[1]), @floatCast(sp.pos[2] - org[2]) }, .tmin = 0, .direction = .{ @floatCast(tx), @floatCast(ty), @floatCast(tz) }, .tmax = 1000 };
+        }
+        for (0..2) |j| {
+            const rd = devAlloc(@sizeOf(@TypeOf(rays)));
+            const hd = devAlloc(22 * @sizeOf(types.Hit));
+            cu(drv.cuMemcpyHtoD_v2(rd, &rays, @sizeOf(@TypeOf(rays))));
+            req(pyrit.pyr_trace(@ptrCast(app.ctx), rd, hd, 22, 0xFFFF_FFFF, if (j == 1) types.trace_skip_transparent else 0));
+            req(pyrit.pyr_synchronize(@ptrCast(app.ctx)));
+            var hits: [22]types.Hit = undefined;
+            cu(drv.cuMemcpyDtoH_v2(&hits, hd, @sizeOf(@TypeOf(hits))));
+            _ = drv.cuMemFree_v2(rd);
+            _ = drv.cuMemFree_v2(hd);
+            std.debug.print("{s}:", .{if (j == 1) "überspringend" else "erster Treffer"});
+            var i: usize = 0;
+            while (i < 22) : (i += 2) std.debug.print(" {d:.0}/m{d}", .{ 400 - hits[i].t, hits[i].attribute & 0xFF });
+            std.debug.print("\n   flach:", .{});
+            i = 1;
+            while (i < 22) : (i += 2) std.debug.print(" t{d:.2}/m{d}", .{ hits[i].t, hits[i].attribute & 0xFF });
+            std.debug.print("\n", .{});
+        }
+    }
     if (o.mv_test) mvTest(init, &app, &sp, &cam, &tgs, &post, dir);
     if (o.edit_bench > 0) {
         editBench(init, &app, &sp, &cam, &tgs, &post, o.edit_bench, false);
@@ -1453,6 +1526,7 @@ pub fn main(init: std.process.Init) !void {
     if (o.record) |dir| return record(init, o, dir);
 
     try openWindow("Pyrit", o.out_w, o.out_h);
+    if (o.fullscreen) setFullscreen(true);
     defer W.c.display_disconnect(W.display);
 
     if (o.check) {
@@ -1545,6 +1619,10 @@ pub fn main(init: std.process.Init) !void {
         if (W.toggle_fg) {
             fg = fg.next();
             W.toggle_fg = false;
+        }
+        if (W.toggle_full) {
+            setFullscreen(!W.fullscreen);
+            W.toggle_full = false;
         }
         if (W.toggle[0]) {
             fxi.flags ^= api.postfx_bloom;

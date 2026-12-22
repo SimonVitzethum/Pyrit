@@ -153,6 +153,14 @@ pub const Feature = struct {
     view_to_clip: [16]f32 = undefined,
     /// Farbeingang halbgenau (Super Resolution hinter dem eigenen Denoiser)
     color_half: bool = false,
+    /// NGX-CUDA nimmt keinen Stream an und rechnet auf dem Standard-Stream.
+    /// Unsere Streams sind NON_BLOCKING, warten also nicht von selbst auf ihn:
+    /// DLSS las die Eingänge des vorigen Frames und wir seine Ausgabe, bevor
+    /// sie fertig war. Gemessen: im Flug lag das Bild genau einen Frame
+    /// hinter der Kamera (Fehler gegen die Referenz der eigenen Pose 11,2
+    /// Stufen, gegen die der vorigen 4,6). Zwei Ereignisse verbinden die Streams.
+    ev_in: cuda.CUevent = null,
+    ev_out: cuda.CUevent = null,
 
     fn format(self: *const Feature, slot: Slot) struct { fmt: c_int, ch: c_uint, bytes: u32 } {
         return switch (slot) {
@@ -246,6 +254,8 @@ pub const Feature = struct {
             if (a != null) _ = ctx.drv.cuArrayDestroy(a);
         }
         if (self.output != 0) _ = ctx.drv.cuMemFree_v2(self.output);
+        if (self.ev_in != null) _ = ctx.drv.cuEventDestroy_v2(self.ev_in);
+        if (self.ev_out != null) _ = ctx.drv.cuEventDestroy_v2(self.ev_out);
         ctx.gpa.destroy(self);
     }
 
@@ -330,7 +340,17 @@ pub const Feature = struct {
                 c.NVSDK_NGX_Parameter_SetVoidPointer(p, c.NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX, @ptrCast(&self.view_to_clip));
             }
         }
+        // Standard-Stream wartet auf die Eingänge, danach unser Stream auf NGX
+        const legacy: cuda.CUstream = null;
+        if (self.ev_in == null) {
+            try ctx.check(ctx.drv.cuEventCreate(&self.ev_in, cuda.CU_EVENT_DISABLE_TIMING), "cuEventCreate");
+            try ctx.check(ctx.drv.cuEventCreate(&self.ev_out, cuda.CU_EVENT_DISABLE_TIMING), "cuEventCreate");
+        }
+        try ctx.check(ctx.drv.cuEventRecord(self.ev_in, ctx.postStream()), "cuEventRecord");
+        try ctx.check(ctx.drv.cuStreamWaitEvent(legacy, self.ev_in, 0), "cuStreamWaitEvent");
         try check(c.NVSDK_NGX_CUDA_EvaluateFeature_C(self.handle, p, null), "EvaluateFeature");
+        try ctx.check(ctx.drv.cuEventRecord(self.ev_out, legacy), "cuEventRecord");
+        try ctx.check(ctx.drv.cuStreamWaitEvent(ctx.postStream(), self.ev_out, 0), "cuStreamWaitEvent");
 
         const cp = cuda.CUDA_MEMCPY2D{
             .srcMemoryType = cuda.CU_MEMORYTYPE_ARRAY,

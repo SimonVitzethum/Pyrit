@@ -153,18 +153,22 @@ pub fn water() types.Material {
     pyrit.pyr_material_default(&m);
     m.flags = types.material_voxel_color | types.material_transparent | types.material_refract | types.material_waves;
     m.roughness = 0.04;
-    m.ior = 1.33;
+    m.ior = if (std.c.getenv("PYRIT_WATER_IOR")) |e| (std.fmt.parseFloat(f32, std.mem.span(e)) catch 1.33) else 1.33;
     // Absorption: flaches Wasser zeigt den Grund, tieferes wird schnell
     // blaugrün undurchsichtig (bei 0,05 lag die Treppe des Meeresgrunds bis
     // in große Tiefe kontrastreich sichtbar)
     m.density = 0.08;
-    m.opacity = 0.03;
-    // Große, ruhige Wellen: feine sprenkeln in der Ferne, weil viele davon
-    // auf ein Pixel fallen und die Normale von Pixel zu Pixel springt.
-    m.wave_height = 0.5;
+    m.opacity = if (std.c.getenv("PYRIT_WATER_OPACITY")) |e| (std.fmt.parseFloat(f32, std.mem.span(e)) catch 0.03) else 0.03;
+    // Grundlänge der Dünung; der Shader legt 32 Wellen bis 0,2 m darunter
+    // (shade.waveNormal) und macht aus zu feinen in der Ferne Rauheit.
+    // PYRIT_WAVE_HEIGHT=0: spiegelglattes Wasser zum Vergleich.
+    m.wave_height = if (std.c.getenv("PYRIT_WAVE_HEIGHT")) |e| (std.fmt.parseFloat(f32, std.mem.span(e)) catch 0.5) else 0.5;
     m.wave_length = 48;
     m.wave_speed = 0.18;
     m.clearcoat = 1; // nasse, lackartige Oberfläche
+    // Streulicht im Wasser: dasselbe wie unter Wasser (underwater), damit
+    // der Blick von oben und von unten zusammenpasst
+    m.scatter = .{ 0.004, 0.035, 0.05 };
     m.clearcoat_roughness = 0.03;
     return m;
 }
@@ -240,6 +244,8 @@ pub fn lighting(ctx: ?*anyopaque, gpa: std.mem.Allocator, sun: Sun) !types.Light
     l.sun_shadow_height = 1500;
     l.sun_shadow_scale = cloud_shadow_scale;
     l.sun_shadow_strength = 0.8;
+    if (std.c.getenv("PYRIT_DEBUG_MEDIUM") != null) l.flags |= types.lighting_debug_medium;
+    if (std.c.getenv("PYRIT_DEBUG_FRONT") != null) l.flags |= types.lighting_debug_front;
     return l;
 }
 
