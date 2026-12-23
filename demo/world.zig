@@ -3,7 +3,7 @@
 //! teilt Pyrit selbst. Dazu freie Dreiecksnetze. Für den Renderer ist alles nur
 //! Voxel, Netz oder Licht.
 
-const minecraft = @import("minecraft.zig");
+const landm = @import("land.zig");
 const std = @import("std");
 const p = @import("pyrit");
 const sky = @import("sky.zig");
@@ -423,7 +423,7 @@ pub const World = struct {
     width: usize = nx, // Grundfläche in Zellen
     depth: usize = nz,
     tall: usize = ny,
-    stream: ?*minecraft.Stream = null, // statt der eigenen Landschaft
+    land: ?*landm.Land = null, // statt der eigenen Landschaft
     lights: std.ArrayList(p.Light) = .empty,
     block: u32 = 0,
 
@@ -518,7 +518,7 @@ pub const World = struct {
 
     /// Höhe von Gelände oder Wasser in Einheiten
     pub fn height(w: *const World, x: f32, z: f32) f32 {
-        if (w.stream) |q| return q.height(x, z);
+        if (w.land) |q| return q.height(x, z);
         const a = std.math.clamp(x, 0, float(w.width - 1));
         const b = std.math.clamp(z, 0, float(w.depth - 1));
         const i: usize = @intFromFloat(a);
@@ -595,8 +595,9 @@ pub const World = struct {
     /// Setzt oder entfernt eine ganze Zelle; Lichter ohne Flamme erlöschen.
     /// Gibt es diese Zelle? In einer Minecraft-Welt nur im wandernden Ausschnitt
     pub fn has(w: *const World, at: [3]i32) bool {
-        const lo: [3]i32 = if (w.stream) |s| s.corner else .{ 0, 0, 0 };
-        const n: [3]usize = if (w.stream != null) .{ minecraft.window[0], minecraft.window[1], minecraft.window[2] } else .{ w.width, w.tall, w.depth };
+        if (w.land != null) return at[1] >= 0 and at[1] < 384;
+        const lo = [3]i32{ 0, 0, 0 };
+        const n = [3]usize{ w.width, w.tall, w.depth };
         for (at, lo, n) |a, l, m| if (a < l or a >= l + @as(i32, @intCast(m))) return false;
         return true;
     }
@@ -604,6 +605,10 @@ pub const World = struct {
     /// Außerhalb der Welt geschieht nichts.
     pub fn setBlock(w: *World, at: [3]i32, solid: bool) !void {
         if (!w.has(at)) return;
+        if (w.land) |l| {
+            try l.set(at, @intFromBool(solid));
+            return l.show();
+        }
         const id: u32 = if (solid) w.block else 0;
         try check(p.pyr_set_cells(w.ctx, &at, &.{ 1, 1, 1 }, @ptrCast(&id)));
         try w.updateLights();
@@ -611,6 +616,16 @@ pub const World = struct {
 
     /// Schneidet eine Kugel aus einzelnen Voxeln heraus.
     pub fn blast(w: *World, at: [3]i32, r: i32) !void {
+        if (w.land) |l| {
+            // hier in ganzen Blöcken
+            const e = @divFloor(r, 16);
+            const m: usize = @intCast(2 * e + 1);
+            for (0..m) |k| for (0..m) |j| for (0..m) |i| {
+                const d = [3]i32{ @as(i32, @intCast(i)) - e, @as(i32, @intCast(j)) - e, @as(i32, @intCast(k)) - e };
+                if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= e * e + 1) try l.set(.{ (at[0] >> 4) + d[0], (at[1] >> 4) + d[1], (at[2] >> 4) + d[2] }, 0);
+            };
+            return l.show();
+        }
         var list: std.ArrayList(p.Voxel) = .empty;
         defer list.deinit(w.gpa);
         const n: usize = @intCast(2 * r + 1);
@@ -626,7 +641,7 @@ pub const World = struct {
 
     /// Ein Licht gilt, solange in seiner Nähe ein Leuchtvoxel steht.
     fn updateLights(w: *World) !void {
-        if (w.stream != null) return;
+        if (w.land != null) return;
         const before = w.lights.items.len;
         var i: usize = 0;
         while (i < w.lights.items.len) {

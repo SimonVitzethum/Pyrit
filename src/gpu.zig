@@ -86,6 +86,12 @@ pub const Params = extern struct {
     nodes: Ptr = 0,
     shade: Ptr = 0, // Sonne: Sichtbarkeit, n.s, Halbschattenbreite, Bilder
     shade_other: Ptr = 0, // Vorgänger beim Rendern, Ziel beim Filtern
+    field_records: Ptr = 0, // das Feld, siehe field.zig
+    field_masks: Ptr = 0,
+    field_refs: Ptr = 0,
+    field_lists: Ptr = 0,
+    field_kinds: Ptr = 0,
+    field_shapes: Ptr = 0,
 };
 comptime {
     const at = struct {
@@ -93,10 +99,10 @@ comptime {
             return @offsetOf(Params, name);
         }
     }.f;
-    std.debug.assert(@sizeOf(Params) == 512);
+    std.debug.assert(@sizeOf(Params) == 560);
     std.debug.assert(at("width") == 120 and at("eye") == 160 and at("sun") == 288 and at("jitter") == 320);
     std.debug.assert(at("accumulation") == 328 and at("light_count") == 356 and at("sky") == 360 and at("noise") == 384);
-    std.debug.assert(at("smooth") == 408 and at("time") == 416 and at("fog") == 432 and at("hdr") == 448 and at("glow_height") == 468 and at("meter") == 472 and at("shade") == 496);
+    std.debug.assert(at("smooth") == 408 and at("time") == 416 and at("fog") == 432 and at("hdr") == 448 and at("glow_height") == 468 and at("meter") == 472 and at("shade") == 496 and at("field_records") == 512);
 }
 pub const flag_restir = 1;
 pub const flag_accumulate = 2;
@@ -124,6 +130,7 @@ const gpa = std.heap.c_allocator;
 /// Nummer des Trefferprogramms; Dreiecke haben 0
 pub const hit_sphere = 1;
 pub const hit_segment = 2;
+pub const hit_field = 3;
 const mesh_flags = optix.build_flag_prefer_fast_trace | optix.build_flag_allow_compaction;
 
 pub const Gpu = struct {
@@ -135,7 +142,8 @@ pub const Gpu = struct {
     optix_context: optix.DeviceContext = null,
     module: optix.Module = null,
     round_modules: [2]optix.Module = @splat(null), // Schnitt mit Kugeln und runden Strecken
-    groups: [5]optix.ProgramGroup = @splat(null), // Strahlenkernel, Fehlschuss, Treffer je Art
+    field_module: optix.Module = null,
+    groups: [6]optix.ProgramGroup = @splat(null), // Strahlenkernel, Fehlschuss, Treffer je Art
     pipeline: optix.Pipeline = null,
     sbt: optix.ShaderBindingTable = undefined,
     sbt_memory: Ptr = 0,
@@ -209,7 +217,9 @@ pub const Gpu = struct {
         for (g.round_modules) |m| if (m != null) {
             _ = g.ox.ft.optixModuleDestroy(m);
         };
-        if (g.module != null) _ = g.ox.ft.optixModuleDestroy(g.module);
+        for ([_]optix.Module{ g.field_module, g.module }) |m| if (m != null) {
+            _ = g.ox.ft.optixModuleDestroy(m);
+        };
         if (g.optix_context != null) _ = g.ox.ft.optixDeviceContextDestroy(g.optix_context);
         for ([_]*Ptr{ &g.sbt_memory, &g.params, &g.compacted }) |p| g.free(p);
         for (g.slabs.items) |*x| {
@@ -337,27 +347,34 @@ pub const Gpu = struct {
             .numAttributeValues = 2,
             .pipelineLaunchParamsVariableName = "params",
             .pipelineLaunchParamsSizeInBytes = @sizeOf(Params),
-            .usesPrimitiveTypeFlags = optix.primitive_type_flags_triangle | optix.primitive_type_flags_sphere | optix.primitive_type_flags_round_linear,
+            .usesPrimitiveTypeFlags = optix.primitive_type_flags_custom | optix.primitive_type_flags_triangle | optix.primitive_type_flags_sphere | optix.primitive_type_flags_round_linear,
         };
         try g.checkOx(ft.optixModuleCreate(g.optix_context, &.{}, &po, ptx.ptr, ptx.len, &log, &n, &g.module), &log);
+        if (g.field_module == null) {
+            const field = @embedFile("field_ptx");
+            n = log.len;
+            try g.checkOx(ft.optixModuleCreate(g.optix_context, &.{}, &po, field.ptr, field.len, &log, &n, &g.field_module), &log);
+        }
         for (&g.round_modules, [2]c_uint{ optix.primitive_type_sphere, optix.primitive_type_round_linear }) |*m, t| if (m.* == null)
             try g.checkOx(ft.optixBuiltinISModuleGet(g.optix_context, &.{}, &po, &.{ .builtinISModuleType = t, .buildFlags = mesh_flags }, m), "");
-        var desc = [5]optix.ProgramGroupDesc{
+        var desc = [6]optix.ProgramGroupDesc{
             .{ .kind = optix.program_group_kind_raygen, .u = .{ .raygen = .{ .module = g.module, .entryFunctionName = "__raygen__render" } } },
             .{ .kind = optix.program_group_kind_miss, .u = .{ .miss = .{ .module = g.module, .entryFunctionName = "__miss__ms" } } },
             undefined,
             undefined,
             undefined,
+            undefined,
         };
-        for (desc[2..], [3]optix.Module{ null, g.round_modules[0], g.round_modules[1] }) |*d, m|
+        for (desc[2..], [4]optix.Module{ null, g.round_modules[0], g.round_modules[1], g.field_module }) |*d, m|
             d.* = .{ .kind = optix.program_group_kind_hitgroup, .u = .{ .hitgroup = .{ .moduleCH = g.module, .entryFunctionNameCH = "__closesthit__ch", .moduleIS = m } } };
+        desc[5].u.hitgroup.entryFunctionNameIS = "__intersection__field";
         n = log.len;
         try g.checkOx(ft.optixProgramGroupCreate(g.optix_context, &desc, desc.len, &.{}, &log, &n, &g.groups), &log);
         n = log.len;
         try g.checkOx(ft.optixPipelineCreate(g.optix_context, &po, &.{ .maxTraceDepth = 1, .maxTraversableGraphDepth = 2 }, &g.groups, g.groups.len, &log, &n, &g.pipeline), &log);
         var css: c_uint = 0;
         var sub: c_uint = 0;
-        var records: [5][32]u8 align(16) = undefined;
+        var records: [6][32]u8 align(16) = undefined;
         for (g.groups, &records) |p, *r| {
             var s = optix.StackSizes{};
             try g.checkOx(ft.optixProgramGroupGetStackSize(p, &s, g.pipeline), "");
@@ -375,7 +392,7 @@ pub const Gpu = struct {
             .missRecordCount = 1,
             .hitgroupRecordBase = g.sbt_memory + 64,
             .hitgroupRecordStrideInBytes = 32,
-            .hitgroupRecordCount = 3,
+            .hitgroupRecordCount = 4,
         };
     }
 
@@ -419,6 +436,16 @@ pub const Gpu = struct {
     /// jedes verdichtet an seinen Platz. `counts`: Dreiecke je Netz, sie liegen ab
     /// `vertices` hintereinander. Bei Fehlern steht in `out`, was schon fertig ist.
     pub fn buildMeshes(g: *Gpu, vertices: Ptr, counts: []const u32, out: []Accel) Error!void {
+        return g.buildMany(false, vertices, counts, out);
+    }
+    /// Dasselbe für Quader (kleinste, größte Ecke) des Felds
+    pub fn buildBoxes(g: *Gpu, boxes: Ptr, counts: []const u32, out: []Accel) Error!void {
+        return g.buildMany(true, boxes, counts, out);
+    }
+    fn input(comptime boxes: bool, at: *const [1]Ptr, count: u32, flags: *const [1]c_uint) optix.BuildInput {
+        return if (boxes) .boxes(.{ .aabbBuffers = at, .numPrimitives = count, .flags = flags }) else .triangles(.{ .vertexBuffers = at, .numVertices = count * 3, .flags = flags });
+    }
+    fn buildMany(g: *Gpu, comptime boxes: bool, vertices: Ptr, counts: []const u32, out: []Accel) Error!void {
         const ft = &g.ox.ft;
         const opt = optix.AccelBuildOptions{ .buildFlags = mesh_flags };
         const flags = [1]c_uint{optix.geometry_flag_disable_anyhit};
@@ -434,7 +461,7 @@ pub const Gpu = struct {
                 size[n] = .{};
                 if (counts[first + n] == 0) continue; // leeres Netz bleibt leer
                 const v = [1]Ptr{at};
-                const in = [1]optix.BuildInput{optix.BuildInput.triangles(.{ .vertexBuffers = &v, .numVertices = counts[first + n] * 3, .flags = &flags })};
+                const in = [1]optix.BuildInput{input(boxes, &v, counts[first + n], &flags)};
                 try g.checkOx(ft.optixAccelComputeMemoryUsage(g.optix_context, &opt, &in, 1, &size[n]), "");
                 const more_temp = std.mem.alignForward(usize, size[n].tempSizeInBytes, 128);
                 const more_big = std.mem.alignForward(usize, size[n].outputSizeInBytes, 128);
@@ -448,13 +475,13 @@ pub const Gpu = struct {
             var b = g.scratch.ptr + temp;
             for (size[0..n], handles[0..n], counts[first..][0..n], 0..) |s, *h, c, k| {
                 const v = [1]Ptr{at};
-                const in = [1]optix.BuildInput{optix.BuildInput.triangles(.{ .vertexBuffers = &v, .numVertices = c * 3, .flags = &flags })};
+                const in = [1]optix.BuildInput{input(boxes, &v, c, &flags)};
                 const emit = [1]optix.AccelEmitDesc{.{ .result = g.compacted + 8 * k, .type = optix.property_type_compacted_size }};
                 if (c == 0) continue;
                 try g.checkOx(ft.optixAccelBuild(g.optix_context, g.stream, &opt, &in, 1, t, s.tempSizeInBytes, b, s.outputSizeInBytes, h, &emit, 1), "");
                 t += std.mem.alignForward(usize, s.tempSizeInBytes, 128);
                 b += std.mem.alignForward(usize, s.outputSizeInBytes, 128);
-                at += @as(u64, c) * @sizeOf(mesher.Triangle);
+                at += @as(u64, c) * @as(u64, if (boxes) 24 else @sizeOf(mesher.Triangle));
             }
             try g.sync();
             var small: [batch]u64 = undefined;

@@ -23,6 +23,9 @@ No graphics API: Pyrit talks to CUDA and OptiX in the driver and hands back an i
   (`pyr_make_distant`, `pyr_make_distant_smooth`, `pyr_set_distant`). `pyr_detail_distance`,
   `pyr_reduce_cubes` and `pyr_reduce_cell` tell from the picture size what may be coarser and make it so. `pyr_commit_within` takes over changes in slices of a
   few milliseconds between frames.
+- **Fields.** Worlds of any size can lie on the GPU as a whole (`pyr_open_field`): RT cores find boxes of
+  8³ cells, a handwritten intersection program walks bit masks down to the voxel. `pyr_follow` adds
+  triangles around the camera, which are faster and show the same.
 - **HashDAG storage.** Equal parts of the world are stored once. The demo world,
   8192 x 2048 x 8192 voxels, takes 54 MB.
 - **Edits at run time**, from single voxels to large boxes, plus moving meshes.
@@ -87,35 +90,34 @@ The image passes, a quarter of the frame, trace no rays. While tracing, the shad
 ### Minecraft worlds
 
 The demo flies through a saved world (overworld, 384 blocks high) with a view distance of 512
-chunks, 8192 blocks in every direction. 384 x 384 x 384 blocks around the camera are block models
-as voxels, with holes in leaves, torches and lava as lights. Beyond them follow rings of cubes with
-edges of 1, 2, 4, 8 and 16 blocks; plants, fences and the like are reduced to a few triangles that
-cover the same area. How far a ring reaches follows from the picture: a cube should not be larger
-than `--pixels` (1.4) in it. If the triangles for that do not fit into GPU memory, cubes grow.
+chunks, 8192 blocks in every direction, as block models in voxels, with holes in leaves, torches and
+lava as lights. All of it lies on the GPU as a field: 2.5 million sections, 2.0 GB. There is no
+loading while flying and there are no levels of detail. Blocks nobody can see are left out; caves near the
+camera are filled in before anyone digs. 768 blocks around the camera also exist as triangles.
+
+What is smaller than a pixel is hit as often as it covers something, decided by its place in the
+world, so nothing flickers. Against walking to the last voxel, brightness differs by 0.2 of 255 and
+1 to 2 % of the pixels by more than 16, all of them far away.
 
 ```sh
 pyrit-demo --scan data world/region x z           # 32 x 32 regions from region (x, z)
 python bench/minecraft/world.py data client.jar pack.zip     # models and LabPBR textures
-pyrit-demo --bake data                            # coarse levels, 80 s and 2.7 GB
-pyrit-demo --minecraft data --texture 512         # --sight 8192 --pixels 1.4 --window 384
+pyrit-demo --bake data                            # the field, 2.5 minutes and 3.2 GB
+pyrit-demo --minecraft data --texture 512         # --near 768 --speed 40
 ```
 
-Seam between voxels and cubes, 192 blocks away: against a window of 768 blocks two views differ by
-0.3 and 0.9 of 255 on average. Seam between cubes and smooth surface: 0.13 against cubes all the way.
+Measured in a played world, 1920 x 1080, textures of 512², GPU limited to 80 W (the other tables: 115 W),
+at a pace of 160 frames per second. Loading takes 4 s, the triangles around the camera 2 to 4 s more.
 
-Measured in a played world, 1920 x 1080, GPU limited to 80 W (the other tables: 115 W), 40 blocks
-per second at a pace of 160 frames per second. 65 % of the chunks existed; the rest is mirrored from
-neighbours.
+| flight | picture, mean | p99 | max | with CPU work, mean | p99 |
+|---|---|---|---|---|---|
+| 40 blocks/s | 5.42 ms (185 FPS) | 6.13 ms | 6.21 ms | 6.83 ms | 11.97 ms |
+| the same with 80 edits | 6.15 ms (163 FPS) | 7.15 ms | 8.36 ms | 8.80 ms | 18.93 ms |
+| 1000 blocks/s, `--near 512` | 8.32 ms (120 FPS) | 13.82 ms | 14.82 ms | 10.38 ms | 17.71 ms |
 
-| textures | largest far cube | triangles | picture, mean | p99 | with loading, mean | p99 | frames above 6.25 ms |
-|---|---|---|---|---|---|---|---|
-| none | 1.8 pixels | 97 M | 3.24 ms (309 FPS) | 3.80 ms | 5.64 ms | 7.20 ms | 68 of 1600 |
-| 512², 100 s | 1.8 pixels | 97 M | 3.09 ms (323 FPS) | 3.83 ms | 5.34 ms | 7.87 ms | 828 of 16000 |
-| 1024² | 3.2 pixels | 43 M | 3.44 ms (291 FPS) | 3.94 ms | 5.23 ms | 6.96 ms | 31 of 1600 |
-
-Loading does not keep up with 40 blocks per second for long: after 100 s most of the changes made
-40 blocks ahead of the camera fell outside the window and were ignored. Single frames took up to
-365 ms. Up to 6.9 of 8 GB are in use.
+At 1000 blocks per second the triangles cannot keep up and most rays walk the field. A block edit takes
+3.2 ms (5.3 max) standing still and 10 ms in flight, a ball of 5 blocks 3.9 ms (13.8 max).
+Every pixel traces one bounce; further ones come from the light cache.
 
 ### Against other renderers, look
 
@@ -207,7 +209,10 @@ approximated. For small scenes plain rasterising is faster. Reproduce with
    outgrows its spare slots, since refitting over long distances ruins it.
 3. **Shading** (`src/pyrit.ptx.S`): a hit on a voxel surface reads its material from
    the DAG, starting at the node of the cell it hit; a hit on a free mesh from the triangle.
-4. **Frame** (`src/renderer.zig`): one path vertex per pixel, the rest of the light comes
+4. **Field** (`src/field.zig`, `src/field.ptx.S`): an edit shows in the field at once; meshes that
+   are out of date are hidden until their successors are ready. Scattered light that starts well
+   inside the triangles does not ask the field; what it misses counts as sky or common ground.
+5. **Frame** (`src/renderer.zig`): one path vertex per pixel, the rest of the light comes
    from the cache; reprojection, a-trous filter on indirect light, a narrow one on sun
    shadows, temporal antialiasing that drops history where something was uncovered, tone
    curve. Only the rays run in OptiX. The image passes are plain CUDA kernels, which walk

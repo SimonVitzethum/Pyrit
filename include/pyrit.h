@@ -151,6 +151,26 @@ void pyr_free_distant(const PyrContext *ctx, PyrDistant *block); /* only if neve
  * Where it overlaps the window, both are visible. */
 int pyr_set_distant(PyrContext *ctx, uint32_t level, const int32_t at[3], PyrDistant *block);
 
+/* Field: a grid of cells of any size that lies on the GPU as a whole, down to single voxels.
+ * Nothing is loaded when the camera moves. Origin and size in units, multiples of 16; cells: the
+ * handles that sections name by their place in it, counted from 1 (0: empty). One per context. */
+int pyr_open_field(PyrContext *ctx, const int32_t origin[3], const uint32_t size[3], const uint32_t *cells, uint32_t count);
+#define PYR_UNSEEN 0xffffu       /* a cell nobody can see, whatever it is */
+#define PYR_INNER 0x8000u        /* added to a number: not to be seen, but its content counts, as inside water */
+#define PYR_SECTION_BYTES 27632ull  /* what pyr_pack_section needs at most */
+/* Packs 16^3 cells, x + 16*(y + 16*z). parts[k]: cell k has opaque (1) and transparent (2) voxels,
+ * for k from 0 (empty) to count. Needs no context, runs in any thread. out is aligned to 8 bytes.
+ * Returns the length, 0 if there is nothing to see. */
+size_t pyr_pack_section(const uint8_t *parts, uint32_t count, const uint16_t cells[4096], void *out);
+/* Sets sections, at in units of 16 from the origin of the field; NULL empties one. The packed data
+ * stays yours and must stay readable until it is replaced. hidden: only what nobody can see changes,
+ * so nothing is in a hurry. Visible after a commit. */
+int pyr_set_sections(PyrContext *ctx, const uint32_t (*at)[3], const void *const *packs, uint32_t count, int hidden);
+/* Keeps the window around eye, for about ms milliseconds per call: there the field exists as
+ * triangles, too, which RT cores hit without a program. It changes the time a picture takes, not what
+ * it shows. The window then belongs to this function. done (may be NULL): 1 when nothing is left. */
+int pyr_follow(PyrContext *ctx, const float eye[3], float ms, int *done);
+
 /* Choosing detail by what the image can show. These need no context and run in any thread.
  * pyr_detail_distance: how far away something of the given size covers so many pixels of an
  * image that is height pixels high. Cubes of size s look the same as finer ones from

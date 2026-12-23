@@ -83,19 +83,20 @@
 #define P_NODES 488
 #define P_SH 496
 #define P_SHQ 504
+// 512..559: the field, see field.ptx.S
 
 // This file is built twice. The path tracer runs in OptiX; the image passes (IMAGE) trace no
 // rays and run as plain CUDA kernels, which start faster and get registers of their own.
 #ifdef IMAGE
-#define ENTRY(name) .visible .entry name(.param .align 16 .b8 params[528])
+#define ENTRY(name) .visible .entry name(.param .align 16 .b8 params[576])
 #define FROM ld.param
 #define INDEX(px, py) { .reg .u32 a_, b_;  .reg .pred q_; \
     mov.u32 a_, %ctaid.x;  mov.u32 b_, %ntid.x;  mul.lo.u32 px, a_, b_;  mov.u32 a_, %tid.x;  add.u32 px, px, a_; \
     mov.u32 a_, %ctaid.y;  mov.u32 b_, %ntid.y;  mul.lo.u32 py, a_, b_;  mov.u32 a_, %tid.y;  add.u32 py, py, a_; \
-    ld.param.u32 a_, [params+512];  ld.param.u32 b_, [params+516]; \
+    ld.param.u32 a_, [params+560];  ld.param.u32 b_, [params+564]; \
     setp.ge.u32 q_, px, a_;  setp.ge.or.u32 q_, py, b_, q_;  @q_ ret; }
 #else
-.const .align 16 .b8 params[512];
+.const .align 16 .b8 params[560];
 #define ENTRY(name) .visible .entry __raygen__##name()
 #define FROM ld.const
 #define INDEX(px, py) call (px), _optix_get_launch_index_x, ();  call (py), _optix_get_launch_index_y, ();
@@ -176,6 +177,14 @@
     TRAVERSE(ox, oy, oz, dx, dy, dz, 1e5, 1, MASK) \
     call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 hit, h_, 0;  @!hit bra CLEND; \
     call (th), _optix_hitobject_get_ray_tmax, (); \
+    call (ii), _optix_hitobject_get_hitkind, ();  setp.gt.u32 q_, ii, 127;  @q_ bra MESH; \
+    /* the field: its own program found face and material already */ \
+    { .reg .u32 zero_, one_;  mov.u32 zero_, 0;  mov.u32 one_, 1; \
+      call (b0_), _optix_hitobject_get_attribute, (zero_);  call (b1_), _optix_hitobject_get_attribute, (one_); \
+      and.b32 trimat, b1_, 0xfff;  shr.u32 num, b1_, 12; \
+      setp.eq.u32 q_, b0_, 0;  selp.f32 nx, 1.0, 0.0, q_;  setp.eq.u32 q_, b0_, 1;  selp.f32 ny, 1.0, 0.0, q_;  setp.eq.u32 q_, b0_, 2;  selp.f32 nz, 1.0, 0.0, q_; \
+      mov.f32 snx, nx;  mov.f32 sny, ny;  mov.f32 snz, nz;  bra NOROT; } \
+  MESH: \
     call (pr), _optix_hitobject_get_primitive_idx, (); \
     call (ii), _optix_hitobject_get_instance_id, (); \
     add.u32 pr, pr, ii;  CP(a_, P_ATTR)  mad.wide.u32 a_, pr, 8, a_;  ld.global.v2.u32 {on, sm}, [a_]; \
@@ -297,6 +306,17 @@
     UNHALF2(c0, c1, q0)  UNHALF2(c2, c3, q1) \
     fma.rn.f32 r, c0, k, r;  fma.rn.f32 g, c1, k, g;  fma.rn.f32 b, c2, k, b;  fma.rn.f32 w, c3, k, w;
 #define SKYMAP(r, g, b, w, X, Y, Z) ENV(r, g, b, w, X, Y, Z, P_SKY, P_SKYN)
+// Which geometry scattered light asks. Well inside the part of the field that is there as triangles
+// (4) the rest is so far away that BEYOND will do; towards its border more and more rays ask it, too.
+#define NEARBY(m) { .reg .f32 a_, b_, c_, d_;  .reg .pred q_; \
+    FROM.f32 a_, [params+P_U+12];  FROM.f32 b_, [params+P_V+12];  sub.f32 d_, b_, a_;  sub.f32 a_, ox, a_;  sub.f32 b_, b_, ox;  min.f32 c_, a_, b_; \
+    FROM.f32 a_, [params+P_W+12];  FROM.f32 b_, [params+P_SUN+12];  sub.f32 a_, oz, a_;  sub.f32 b_, b_, oz;  min.f32 c_, c_, a_;  min.f32 c_, c_, b_; \
+    RND(a_)  fma.rn.f32 a_, a_, 0.125, 0.125;  mul.f32 d_, d_, a_;  setp.gt.f32 q_, c_, d_;  setp.gt.and.f32 q_, d_, 0.0, q_;  selp.b32 m, 4, 1, q_; }
+// what such a ray finds: above the horizon the sky, below it ground of common brightness, a good half of it in the sun
+#define BEYOND(r, g, b, m) { .reg .f32 down_, lit_;  .reg .pred under_;  setp.eq.u32 under_, m, 4;  setp.lt.and.f32 under_, dy, 0.0, under_;  mov.f32 down_, dy;  @under_ mov.f32 down_, 0.0; \
+    SKYLOW(r, g, b, dx, down_, dz)  @!under_ bra KNOWN_;  SKYLOW(r, g, b, 0.0, 1.0, 0.0)  max.f32 lit_, sy, 0.0;  mul.f32 lit_, lit_, 0.6; \
+    fma.rn.f32 r, lit_, scr, r;  fma.rn.f32 g, lit_, scg, g;  fma.rn.f32 b, lit_, scb, b;  mul.f32 r, r, 0.15;  mul.f32 g, g, 0.16;  mul.f32 b, b, 0.10; \
+  KNOWN_: }
 #define SKYLOW(r, g, b, X, Y, Z) { .reg .f32 w_;  ENV(r, g, b, w_, X, Y, Z, P_SKYLO, P_SKYLON) }
 
 // transmittance of height fog over distance t from the eye along (X, Y, Z). Air scatters blue
@@ -439,6 +459,7 @@ ENTRY(render)
     .reg .f32 ox, oy, oz, dx, dy, dz, nx, ny, nz, snx, sny, snz, th, u, v, tsum, mr, mg, mb, zv;
     .reg .f32 ar, ag, ab, aw, er, eg, eb, ir, ig, ib, tr, tg, tb, r0, r1, r2, r3, r4, F;
     .reg .f32 sx, sy, sz, scr, scg, scb, qx, qy, qz, wsum, selp_, W, sv0;
+    .reg .u32 reach;
     .reg .f32 mz, d0x, d0y, d0z, ppx, ppy, pz, hr, hg, hb, hl, hw, ex, ey, ez;
     .reg .f32 c0r, c0g, c0b, c0v, c1r, c1g, c1b, c1v, c2r, c2g, c2b, c2v, gr, gg, gb, a1r, a1g, a1b, ns1, sr, sg, sb, sv;
     .reg .pred hit, p, vis, rest, haspp, f0, f1, f2;
@@ -914,9 +935,10 @@ NOTORCH:
     BLUE(r0, r1, 0)
     COSDIR(r0, r1)
     mov.f32 gr, 0.0;  mov.f32 gg, 0.0;  mov.f32 gb, 0.0;
-    CLOSEST(1)
+    NEARBY(reach)
+    CLOSEST(reach)
     @hit bra GHIT;
-    SKYLOW(gr, gg, gb, dx, dy, dz)
+    BEYOND(gr, gg, gb, reach)
     bra GIDONE;
 GHIT:
     MATERIAL
@@ -953,9 +975,10 @@ GNOSUN:
 GNOTORCH:
     RND(r0)  RND(r1)
     COSDIR(r0, r1)
-    CLOSEST(1)
+    NEARBY(reach)
+    CLOSEST(reach)
     @hit bra GHIT2;
-    SKYLOW(r0, r1, r2, dx, dy, dz)
+    BEYOND(r0, r1, r2, reach)
     bra GADD2;
 GHIT2:
     MATERIAL

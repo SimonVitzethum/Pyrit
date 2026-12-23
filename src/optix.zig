@@ -116,6 +116,21 @@ pub const BuiltinISOptions = extern struct {
     curveEndcapFlags: c_uint = 0,
 };
 
+/// Quader, die ein eigenes Programm schneidet
+pub const BuildInputCustomPrimitiveArray = extern struct {
+    aabbBuffers: ?[*]const cuda.CUdeviceptr = null,
+    numPrimitives: c_uint = 0,
+    strideInBytes: c_uint = 0,
+    flags: ?[*]const c_uint = null,
+    numSbtRecords: c_uint = 1,
+    sbtIndexOffsetBuffer: cuda.CUdeviceptr = 0,
+    sbtIndexOffsetSizeInBytes: c_uint = 0,
+    sbtIndexOffsetStrideInBytes: c_uint = 0,
+    primitiveIndexOffset: c_uint = 0,
+};
+pub const build_input_type_custom_primitives: c_uint = 0x2142;
+pub const primitive_type_flags_custom: c_uint = 1;
+
 pub const build_input_type_instances: c_uint = 0x2143;
 
 pub const BuildInput = extern struct {
@@ -126,6 +141,7 @@ pub const BuildInput = extern struct {
         instanceArray: BuildInputInstanceArray,
         sphereArray: BuildInputSphereArray,
         curveArray: BuildInputCurveArray,
+        customPrimitiveArray: BuildInputCustomPrimitiveArray,
     },
 
     pub fn triangles(a: BuildInputTriangleArray) BuildInput {
@@ -146,6 +162,13 @@ pub const BuildInput = extern struct {
         var b = std.mem.zeroes(BuildInput);
         b.type = build_input_type_curves;
         b.data.curveArray = a;
+        return b;
+    }
+
+    pub fn boxes(a: BuildInputCustomPrimitiveArray) BuildInput {
+        var b = std.mem.zeroes(BuildInput);
+        b.type = build_input_type_custom_primitives;
+        b.data.customPrimitiveArray = a;
         return b;
     }
 

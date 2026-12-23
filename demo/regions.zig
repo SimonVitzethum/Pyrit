@@ -636,15 +636,6 @@ const Bake = struct {
         }
         try write(b.file, out.items, base);
     }
-    fn write(file: c_int, data: []const u8, at: u64) !void {
-        var done: usize = 0;
-        while (done < data.len) {
-            const n = c.pwrite(file, data[done..].ptr, data.len - done, @intCast(at + done));
-            if (n <= 0) return error.WriteFailed;
-            done += @intCast(n);
-        }
-    }
-
     fn pack(gpa: Allocator, out: *std.ArrayList(u8), v: *const [4096]u16) !u64 {
         var palette: [256]u16 = @splat(0);
         var count: usize = 0;
@@ -697,10 +688,19 @@ pub fn bake(gpa: Allocator, dir: []const u8, states: []const State, water: []con
     var at = b.end.load(.monotonic);
     const h = Header{ .index = at, .x = b.area.x, .z = b.area.z, .first = b.pairs.first, .pairs = b.pairs.count };
     for (b.index) |x| {
-        try Bake.write(b.file, std.mem.sliceAsBytes(x), at);
+        try write(b.file, std.mem.sliceAsBytes(x), at);
         at += x.len * 8;
     }
-    try Bake.write(b.file, std.mem.sliceAsBytes(b.pairs.list[0..b.pairs.count]), at);
-    try Bake.write(b.file, std.mem.asBytes(&h), 0);
+    try write(b.file, std.mem.sliceAsBytes(b.pairs.list[0..b.pairs.count]), at);
+    try write(b.file, std.mem.asBytes(&h), 0);
     print("Stufen: {d:.0} MB, {d} Paare aus Würfel und Belag\n", .{ @as(f64, @floatFromInt(at)) / 1e6, b.pairs.count });
+}
+
+pub fn write(file: c_int, data: []const u8, at: u64) !void {
+    var done: usize = 0;
+    while (done < data.len) {
+        const n = c.pwrite(file, data[done..].ptr, data.len - done, @intCast(at + done));
+        if (n <= 0) return error.WriteFailed;
+        done += @intCast(n);
+    }
 }

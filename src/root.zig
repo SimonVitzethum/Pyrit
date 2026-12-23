@@ -4,6 +4,14 @@ const std = @import("std");
 const gpu = @import("gpu.zig");
 const worldm = @import("world.zig");
 const detail = @import("detail.zig");
+const field = @import("field.zig");
+pub const Section = field.Section;
+pub const unseen = field.unseen;
+pub const inner = field.inner;
+pub const section_bytes = field.most_bytes;
+comptime {
+    std.debug.assert(section_bytes == 27632); // PYR_SECTION_BYTES
+}
 pub const Look = detail.Look;
 pub const Facet = detail.Facet;
 pub const layer = @import("mesher.zig").layer;
@@ -248,6 +256,27 @@ pub export fn pyr_set_distant(c: *Context, level: u32, at: *const [3]i32, block:
     defer c.g.pop();
     return result(c.world.setDistant(level, at.*, block));
 }
+pub export fn pyr_open_field(c: *Context, origin: *const [3]i32, size: *const [3]u32, cells: [*]const u32, count: u32) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    return result(c.world.openField(origin.*, size.*, cells[0..count]));
+}
+pub export fn pyr_pack_section(parts: [*]const u8, count: u32, cells: *const field.Section, out: [*]align(8) u8) usize {
+    return field.pack(parts[0 .. count + 1], cells, out[0..field.most_bytes]);
+}
+pub export fn pyr_set_sections(c: *Context, at: [*]const [3]u32, packs: [*]const ?[*]const u8, count: u32, hidden: c_int) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    return result(c.world.setField(at[0..count], packs[0..count], hidden != 0));
+}
+pub export fn pyr_follow(c: *Context, eye: *const [3]f32, ms: f32, done: ?*c_int) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    var x = worldm.World.Changed{};
+    const r = c.world.follow(eye.*, ms, &x) catch |e| return code(e);
+    if (done) |d| d.* = @intFromBool(r);
+    return 0;
+}
 pub export fn pyr_set_voxels(c: *Context, voxels: [*]const Voxel, count: usize) c_int {
     return result(c.world.setVoxels(voxels[0..count]));
 }
@@ -416,6 +445,7 @@ test {
     _ = @import("mesher.zig");
     _ = @import("texture.zig");
     _ = worldm;
+    _ = field;
     _ = @import("ranges.zig");
     _ = @import("noise.zig");
     _ = @import("memory.zig");

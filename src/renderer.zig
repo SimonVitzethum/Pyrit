@@ -213,6 +213,20 @@ pub const Renderer = struct {
         p.dag = world.dag_gpu.ptr;
         p.root = world.root;
         p.nodes = world.nodes_gpu.ptr;
+        if (world.field) |*f| {
+            p.field_records = f.records_gpu.ptr;
+            p.field_masks = f.masks_gpu.ptr;
+            p.field_refs = f.refs_gpu.ptr;
+            p.field_lists = f.lists_gpu.ptr;
+            p.field_kinds = f.kinds_gpu;
+            p.field_shapes = f.shapes_gpu;
+        }
+        // Größe eines Pixels je Abstand
+        p.eye[3] = 2 * @tan(c.fov_y / 2) / @as(f32, @floatFromInt(p.height));
+        p.u[3] = world.near_box[0][0];
+        p.v[3] = world.near_box[0][1];
+        p.w[3] = world.near_box[1][0];
+        p.sun[3] = world.near_box[1][1];
         p.instances = world.instances_gpu.ptr;
         p.lights = world.lights_gpu.ptr;
         p.light_count = world.light_count;
@@ -328,6 +342,7 @@ pub const Renderer = struct {
             var p = try r.prepare(world, c, s);
             p.flags = gpu.flag_accumulate | gpu.flag_reset | gpu.flag_no_seed;
             p.max_history = 1;
+            p.eye[3] = 0; // alles bis zum Voxel
             _ = try r.g.launch(&.{.{ .program = .render, .width = p.width, .height = p.height, .params = p }});
         }
     }

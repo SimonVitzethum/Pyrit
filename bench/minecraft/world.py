@@ -2,7 +2,7 @@
 
 pyrit-demo --scan ORDNER REGION-ORDNER x z   Regionen (x, z) bis (x + 31, z + 31) durchsehen
 python world.py ORDNER CLIENT.jar PACK.zip   daraus stoffe.bin
-pyrit-demo --bake ORDNER                     grobe Stufen für die Ferne
+pyrit-demo --bake ORDNER                     das Feld: die ganze Welt für die GPU
 pyrit-demo --minecraft ORDNER --texture 512
 
 Blockmodelle werden auf 16^3 Voxel gerastert, Löcher in Blättern und Pflanzen kommen aus dem
