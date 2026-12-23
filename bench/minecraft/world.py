@@ -9,7 +9,7 @@ Blockmodelle werden auf 16^3 Voxel gerastert, Löcher in Blättern und Pflanzen 
 Alphakanal. Alles vom Spiel bleibt lokal: die Ausgabe enthält Texturen Dritter.
 
 Aufbau von stoffe.bin (4 Byte breit, wenn nicht anders gesagt): Zahl der Texturen, Stoffe, Zellen,
-Blockzustände, Nummer des Stoffs der Tiefe; Texturen: 64x64 RGBA8 Farbe, 64x64 RGBA8 Oberfläche
+Blockzustände, Nummer des Stoffs der Tiefe; Texturen: 64x64 RGBA8 Farbe und Höhe, 64x64 RGBA8 Oberfläche
 (Normale x y, Rauheit, F0 oder ab 230 Metall); Stoffe: Texturen Seite oben unten, Art (0 matt 1
 Wasser), Leuchten f4; Zellen: 4096 Stoffe u2; je Zustand u2: Zelle + 1, dieselbe unter Wasser,
 Stoff als ganzer Würfel, Stoff als dünner Belag, flüssig, 0; dann f4: Lichtstärke r g b."""
@@ -57,7 +57,9 @@ class Pack:
         if m is not None: f[..., 2] = 1 - m[..., 0]; f[..., 3] = np.maximum(m[..., 1], .02)
         hole = c[..., 3] < .1
         if hole.any() and not hole.all(): c[hole, :3] = c[~hole, :3].mean(0)
-        return c, f
+        # Höhe: die des Packs ist sehr flach, hier dreimal so tief
+        h = 1 - (1 - n[..., 3]) * 3 if n is not None else np.ones((T, T))
+        return c, f, h.clip(0, 1)
 
     def model(s, name):
         name = name.split(":")[-1]
@@ -204,7 +206,9 @@ if __name__ == "__main__":
     with open(Path(folder, "stoffe.bin"), "wb") as f:
         w = lambda x, t: np.asarray(x, t).tofile(f)
         w([len(s.images), len(s.materials), len(s.cells), len(states), rock], "<u4")
-        for c, m in s.images: w((c * 255 + .5).clip(0, 255), "u1"); w((m * 255 + .5).clip(0, 255), "u1")
+        for c, m, h in s.images:
+            c = np.concatenate([c[..., :3], h[..., None]], 2)
+            w((c * 255 + .5).clip(0, 255), "u1"); w((m * 255 + .5).clip(0, 255), "u1")
         for a, b, c, kind, glow in s.materials: w([a, b, c, kind], "<u4"); w([glow], "<f4")
         for v in s.cells: f.write(v)
         for *a, light, col in states: w(a, "<u2"); w([light, *col], "<f4")

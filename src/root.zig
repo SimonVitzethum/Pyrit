@@ -25,6 +25,7 @@ pub const Context = struct {
     world: worldm.World,
     r: renderer.Renderer,
     textures: std.ArrayList([2]texture.Image) = .empty,
+    sets: [dag.max_material + 1]texture.Set = @splat(@splat(@splat(0))), // Texturen je Material und Seite
     tints: [dag.max_material + 1][3][3]f32 = @splat(@splat(@splat(0))), // mittlere Farbe je Material und Seite
 };
 
@@ -74,6 +75,7 @@ fn create(info: *const Info, out: *?*Context) !void {
     errdefer c.world.deinit();
     c.textures = .empty;
     c.tints = @splat(@splat(@splat(0)));
+    c.sets = @splat(@splat(@splat(0)));
     c.r = try renderer.Renderer.init(&c.g, info.width, info.height);
     out.* = c;
 }
@@ -127,41 +129,63 @@ fn setMaterial(c: *Context, index: u32, v: [4]f32) !void {
 
 /// Texturen eines Materials; seine Farbe wird deren Mittel
 pub export fn pyr_set_texture(c: *Context, index: u32, faces: u32, size: u32, color: [*]const [4]u8, surface: ?[*]const [4]u8) c_int {
+    if (!texture.validSize(size)) return bad(wrong_size);
+    const data = gpa.alloc(u8, texture.length(size, surface != null)) catch |e| return code(e);
+    defer gpa.free(data);
+    const e = pyr_compress_texture(size, color, surface, data.ptr);
+    return if (e != 0) e else pyr_set_compressed_texture(c, index, faces, data.ptr, data.len);
+}
+const wrong_size = "Kantenlänge muss eine Zweierpotenz von 4 bis 4096 sein";
+pub export fn pyr_texture_bytes(size: u32, has_surface: c_int) usize {
+    return if (texture.validSize(size)) texture.length(size, has_surface != 0) else 0;
+}
+pub export fn pyr_compress_texture(size: u32, color: [*]const [4]u8, surface: ?[*]const [4]u8, out: [*]u8) c_int {
+    if (!texture.validSize(size)) return bad(wrong_size);
+    const n = @as(usize, size) * size;
+    texture.compress(gpa, size, color[0..n], if (surface) |s| s[0..n] else null, out[0..texture.length(size, surface != null)]) catch |e| return code(e);
+    return 0;
+}
+pub export fn pyr_set_compressed_texture(c: *Context, index: u32, faces: u32, data: [*]const u8, bytes: usize) c_int {
     if (index < 1 or index > dag.max_material) return bad("Material liegt nicht in 1..4095");
     if (faces == 0 or faces > 7) return bad("unbekannte Seiten");
-    if (size < 4 or size > 4096 or !std.math.isPowerOfTwo(size)) return bad("Kantenlänge muss eine Zweierpotenz von 4 bis 4096 sein");
-    return result(setTexture(c, index, faces, size, color[0 .. @as(usize, size) * size], if (surface) |s| s[0 .. @as(usize, size) * size] else null));
+    if (!texture.check(data[0..bytes])) return bad("keine komprimierte Textur");
+    return result(setTexture(c, index, faces, data[0..bytes]));
 }
-fn setTexture(c: *Context, index: u32, faces: u32, size: u32, color: []const [4]u8, surface: ?[]const [4]u8) !void {
+fn setTexture(c: *Context, index: u32, faces: u32, data: []const u8) !void {
     try c.g.push();
     defer c.g.pop();
     try c.g.useTextures();
-    var new: [2]texture.Image = .{ .{}, .{} };
-    errdefer for (&new) |*i| texture.destroy(&c.g, i);
     try c.textures.ensureUnusedCapacity(gpa, 1);
-    new[0] = try texture.create(gpa, &c.g, size, color, true);
-    if (surface) |s| new[1] = try texture.create(gpa, &c.g, size, s, false);
-    var sum: @Vector(3, f64) = @splat(0);
-    for (color) |p| {
-        const x = @Vector(3, f64){ @floatFromInt(p[0]), @floatFromInt(p[1]), @floatFromInt(p[2]) } / @as(@Vector(3, f64), @splat(255));
-        sum += x * x;
-    }
-    const mean: [3]f64 = sum / @as(@Vector(3, f64), @splat(@floatFromInt(color.len)));
-    for (0..3) |f| {
-        if (faces >> @intCast(f) & 1 == 0) continue;
-        const pair = [2]u64{ new[0].object, new[1].object };
-        try c.g.write(c.r.palette + (dag.max_material + 1) * 16 + index * @sizeOf(texture.Set) + f * 16, std.mem.asBytes(&pair));
-    }
-    // Abpraller sehen nur diese Farbe
+    const x = try texture.load(&c.g, data);
+    var new = x.images;
+    errdefer for (&new) |*i| texture.destroy(&c.g, i);
+    try place(c, index, faces, .{ new[0].object, new[1].object }, x.mean);
+    c.textures.appendAssumeCapacity(new); // ersetzte Bilder bleiben bis zum Ende: ein Bild könnte noch laufen
+}
+pub export fn pyr_share_texture(c: *Context, index: u32, faces: u32, from: u32, from_face: u32) c_int {
+    if (index < 1 or index > dag.max_material or from < 1 or from > dag.max_material) return bad("Material liegt nicht in 1..4095");
+    if (faces == 0 or faces > 7 or @popCount(from_face) != 1 or from_face > 4) return bad("unbekannte Seiten");
+    const f = @ctz(from_face);
+    if (c.sets[from][f][0] == 0) return bad("dort ist keine Textur");
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    return result(place(c, index, faces, c.sets[from][f], c.tints[from][f]));
+}
+/// Trägt eine Textur für Seiten eines Materials ein.
+fn place(c: *Context, index: u32, faces: u32, pair: [2]u64, mean: [3]f32) !void {
+    for (0..3) |f| if (faces >> @intCast(f) & 1 != 0) {
+        c.sets[index][f] = pair;
+    };
+    try c.g.write(c.r.palette + (dag.max_material + 1) * 16 + index * @sizeOf(texture.Set), std.mem.asBytes(&c.sets[index]));
+    // Abpraller sehen nur diese Farbe; was von oben beschienen wird, zählt am meisten
     const old = &c.tints[index];
     for (0..3) |f| if (faces >> @intCast(f) & 1 != 0) {
-        old[f] = .{ @floatCast(mean[0]), @floatCast(mean[1]), @floatCast(mean[2]) };
+        old[f] = mean;
     };
     var all: [3]f32 = undefined;
-    for (&all, 0..) |*x, k| x.* = (old[0][k] * 4 + old[1][k] + old[2][k]) / 6;
+    for (&all, 0..) |*a, k| a.* = (old[0][k] * 2 + old[1][k] * 3 + old[2][k]) / 6;
     try c.g.write(c.r.palette + index * 16, std.mem.asBytes(&all));
     c.r.settle = renderer.settle_frames;
-    c.textures.appendAssumeCapacity(new); // ersetzte Bilder bleiben bis zum Ende: ein Bild könnte noch laufen
 }
 
 pub export fn pyr_create_cell(c: *Context, voxels: *const dag.Voxels, out: *u32) c_int {

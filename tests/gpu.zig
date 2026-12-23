@@ -366,7 +366,7 @@ fn textures() void {
     var pixels: [n * n][4]u8 = undefined;
     for (want, 0..) |fields, k| {
         for (&pixels, 0..) |*q, i| {
-            q.* = @splat(0);
+            q.* = .{ 0, 0, 0, 255 };
             q[fields[i % n / (n / 2) + 2 * (i / n / (n / 2))] - 1] = 255;
         }
         ok(p.pyr_set_texture(ctx, 1, @as(u32, 1) << @intCast(k), n, &pixels, null));

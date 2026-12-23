@@ -247,6 +247,33 @@ fn save(dir: []const u8, name: []const u8, data: []const u8) !void {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&path, "{s}/{s}", .{ dir, name }), .data = data });
 }
 
+/// Einmal Berechnetes in einer Datei: ganz in den Speicher gelegt, mit Kennung am Ende
+pub const Cached = struct {
+    all: []align(4096) u8,
+    data: []u8,
+    ready: bool, // lag schon fertig da
+    key: u64,
+
+    pub fn open(dir: []const u8, name: []const u8, bytes: usize, key: u64) !Cached {
+        var path: [4200]u8 = undefined;
+        const file = c.open(try std.fmt.bufPrintSentinel(&path, "{s}/{s}", .{ dir, name }, 0), .{ .ACCMODE = .RDWR, .CREAT = true }, @as(c.mode_t, 0o644));
+        if (file < 0) return error.FileNotFound;
+        defer _ = c.close(file);
+        const old = c.lseek(file, 0, c.SEEK.END);
+        if (old != bytes + 8 and c.ftruncate(file, @intCast(bytes + 8)) != 0) return error.NoSpaceLeft;
+        const all = try std.posix.mmap(null, bytes + 8, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, file, 0);
+        const there = std.mem.readInt(u64, all[bytes..][0..8], .little);
+        if (there != key) @memset(all[bytes..][0..8], 0);
+        return .{ .all = all, .data = all[0..bytes], .ready = old == bytes + 8 and there == key, .key = key };
+    }
+    pub fn finish(q: *const Cached) void {
+        std.mem.writeInt(u64, q.all[q.data.len..][0..8], q.key, .little);
+    }
+    pub fn close(q: *const Cached) void {
+        std.posix.munmap(q.all);
+    }
+};
+
 /// Ausschnitt einer Welt: ab Region (x, z)
 pub const Area = struct {
     folder: []const u8,

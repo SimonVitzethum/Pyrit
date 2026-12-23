@@ -147,7 +147,7 @@ pub const Stream = struct {
             // Wasser: die Farbe tiefen Wassers statt der des Blocks
             try check(p.pyr_set_material(ctx, @intCast(i), &.{ .color = if (m.kind == 1) .{ 0.012, 0.05, 0.07 } else average(&s.pack.images[m.faces[1]][0]), .emission = m.glow, .kind = m.kind }));
         }
-        if (texture != 0) try textures(gpa, ctx, s.pack.images, s.pack.materials, texture);
+        if (texture != 0) try textures(gpa, ctx, dir, s.pack.images, s.pack.materials, texture);
         s.ids = try gpa.alloc(u32, s.pack.cells.len + 1);
         s.ids[0] = 0;
         for (s.pack.cells, s.ids[1..]) |v, *id| try check(p.pyr_create_cell(ctx, &v, id));
@@ -465,16 +465,66 @@ fn average(v: *align(1) const Pixels) [3]f32 {
     return s / @as(@Vector(3, f32), @splat(v.len));
 }
 
-fn textures(gpa: Allocator, ctx: *p.Context, pixels: []align(1) const [2]Pixels, materials: []align(1) const Material, n: u32) !void {
-    const count = @as(usize, n) * n;
-    const grain = try gpa.alloc([3]f32, count); // Neigung in x und y, Helligkeit
-    defer gpa.free(grain);
-    noise(grain, n);
-    const color = try gpa.alloc([4]u8, count);
-    defer gpa.free(color);
-    const surface = try gpa.alloc([4]u8, count);
-    defer gpa.free(surface);
-    var images: u32 = 0;
+/// Vergrößert und komprimiert die Texturen einmal; danach liegen sie fertig in `texturen-N.bin`
+fn textures(gpa: Allocator, ctx: *p.Context, dir: []const u8, pixels: []align(1) const [2]Pixels, materials: []align(1) const Material, n: u32) !void {
+    const Work = struct {
+        gpa: Allocator,
+        pixels: []align(1) const [2]Pixels,
+        images: []const u32,
+        grain: [][3]f32,
+        out: []u8,
+        n: u32,
+        fn run(w: *const @This(), i: usize) void {
+            w.one(i) catch std.debug.panic("Arbeitsspeicher reicht nicht", .{});
+        }
+        fn one(w: *const @This(), i: usize) !void {
+            const count = @as(usize, w.n) * w.n;
+            const color = try w.gpa.alloc([4]u8, count);
+            defer w.gpa.free(color);
+            const surface = try w.gpa.alloc([4]u8, count);
+            defer w.gpa.free(surface);
+            const from = &w.pixels[w.images[i]];
+            scale(&from[0], color, w.n);
+            scale(&from[1], surface, w.n);
+            if (w.n > 64) for (color, surface, w.grain) |*c, *s, g| {
+                for (c[0..3]) |*x| x.* = byte(@as(f32, @floatFromInt(x.*)) * (1 + 0.10 * g[2]));
+                for (s[0..2], 0..) |*x, a| x.* = byte(@as(f32, @floatFromInt(x.*)) + 10 * g[a]);
+                s[2] = byte(@as(f32, @floatFromInt(s[2])) - 8 * g[2]);
+            };
+            const bytes = p.pyr_texture_bytes(w.n, 1);
+            try check(p.pyr_compress_texture(w.n, color.ptr, surface.ptr, w.out[i * bytes ..].ptr));
+        }
+    };
+    // Welche Bilder braucht es?
+    const place = try gpa.alloc(u32, pixels.len);
+    defer gpa.free(place);
+    @memset(place, std.math.maxInt(u32));
+    var images: std.ArrayList(u32) = .empty;
+    defer images.deinit(gpa);
+    for (materials) |m| if (m.kind != 1) for (m.faces) |f| if (place[f] == std.math.maxInt(u32)) {
+        place[f] = @intCast(images.items.len);
+        try images.append(gpa, f);
+    };
+    const bytes = p.pyr_texture_bytes(n, 1);
+    if (bytes == 0) return error.Usage;
+    var name: [40]u8 = undefined;
+    // Kennung: Inhalt und Verfahren
+    var key = std.hash.Wyhash.init(3);
+    key.update(std.mem.sliceAsBytes(pixels));
+    key.update(std.mem.sliceAsBytes(images.items));
+    const file = try regions.Cached.open(dir, try std.fmt.bufPrint(&name, "texturen-{d}.bin", .{n}), images.items.len * bytes, key.final());
+    defer file.close();
+    if (!file.ready) {
+        const grain = try gpa.alloc([3]f32, @as(usize, n) * n); // Neigung in x und y, Helligkeit
+        defer gpa.free(grain);
+        noise(grain, n);
+        regions.parallel(images.items.len, 20, &Work{ .gpa = gpa, .pixels = pixels, .images = images.items, .grain = grain, .out = file.data, .n = n }, Work.run);
+        file.finish();
+    }
+    var count: u32 = 0;
+    const first = try gpa.alloc([2]u32, images.items.len); // Stoff und Seite, die das Bild schon haben
+    defer gpa.free(first);
+    @memset(first, .{ 0, 0 });
     for (materials, 1..) |m, i| {
         if (m.kind == 1) continue;
         for (0..3) |k| {
@@ -483,18 +533,17 @@ fn textures(gpa: Allocator, ctx: *p.Context, pixels: []align(1) const [2]Pixels,
                 faces |= @as(u32, 1) << @intCast(j);
             };
             if (@ctz(faces) != k) continue; // schon mit einer früheren Seite
-            scale(&pixels[m.faces[k]][0], color, n);
-            scale(&pixels[m.faces[k]][1], surface, n);
-            if (n > 64) for (color, surface, grain) |*c, *s, g| {
-                for (c[0..3]) |*x| x.* = byte(@as(f32, @floatFromInt(x.*)) * (1 + 0.10 * g[2]));
-                for (s[0..2], 0..) |*x, a| x.* = byte(@as(f32, @floatFromInt(x.*)) + 10 * g[a]);
-                s[2] = byte(@as(f32, @floatFromInt(s[2])) - 8 * g[2]);
-            };
-            try check(p.pyr_set_texture(ctx, @intCast(i), faces, n, color.ptr, surface.ptr));
-            images += 2;
+            const j = place[m.faces[k]];
+            if (first[j][0] != 0) {
+                try check(p.pyr_share_texture(ctx, @intCast(i), faces, first[j][0], first[j][1]));
+                continue;
+            }
+            try check(p.pyr_set_compressed_texture(ctx, @intCast(i), faces, file.data[j * bytes ..].ptr, bytes));
+            first[j] = .{ @intCast(i), @as(u32, 1) << @intCast(k) };
+            count += 2;
         }
     }
-    std.debug.print("{d} Texturen zu {d}x{d}\n", .{ images, n, n });
+    std.debug.print("{d} Texturen zu {d}x{d}{s}\n", .{ count, n, n, if (file.ready) " aus dem Zwischenspeicher" else "" });
 }
 fn byte(x: f32) u8 {
     return @intFromFloat(std.math.clamp(x + 0.5, 0, 255));

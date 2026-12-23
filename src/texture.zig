@@ -13,49 +13,57 @@ pub const Set = [3][2]u64;
 
 const V4 = @Vector(4, f32);
 
-/// `size`: Zweierpotenz, 4 bis 4096. Legt alle Stufen bis 4x4 an.
-pub fn create(gpa: Allocator, g: *Gpu, size: u32, pixels: []const [4]u8, color: bool) !Image {
+/// Komprimierte Textur: Kopf, Stufen der Farbe, Stufen der Oberfläche, jede bis 4x4 hinunter
+pub const Head = extern struct { magic: u32 = 0x31547950, size: u32, surface: u32, mean: [3]f32, _: [2]u32 = @splat(0) };
+
+fn chain(size: u32) usize {
     var bytes: usize = 0;
-    var levels: c_uint = 0;
-    var s = size;
-    while (s >= 4) : (s /= 2) {
-        bytes += @as(usize, s) * s;
-        levels += 1;
+    var s: usize = size;
+    while (s >= 4) : (s /= 2) bytes += s * s;
+    return bytes;
+}
+pub fn length(size: u32, surface: bool) usize {
+    return @sizeOf(Head) + chain(size) * (1 + @as(usize, @intFromBool(surface)));
+}
+pub fn validSize(size: u32) bool {
+    return size >= 4 and size <= 4096 and std.math.isPowerOfTwo(size);
+}
+
+pub fn compress(gpa: Allocator, size: u32, color: []const [4]u8, surface: ?[]const [4]u8, out: []u8) !void {
+    var sum: @Vector(3, f64) = @splat(0);
+    for (color) |p| {
+        const x = @Vector(3, f64){ @floatFromInt(p[0]), @floatFromInt(p[1]), @floatFromInt(p[2]) } / @as(@Vector(3, f64), @splat(255));
+        sum += x * x;
     }
-    try g.room(bytes);
-    var out = Image{ .bytes = bytes };
-    errdefer destroy(g, &out);
-    const shape = cuda.ArrayDescriptor{ .width = size, .height = size, .format = if (color) cuda.format_bc7_srgb else cuda.format_bc7, .channels = 4 };
-    const r = g.cu.cuMipmappedArrayCreate(&out.array, &shape, levels);
-    if (r == cuda.error_out_of_memory) {
-        out.array = null;
-        return g.noMemory(bytes);
-    }
-    try g.check(r);
-    // Mittel in linearem Licht; bei Oberflächen je Kanal
-    var level = try gpa.alloc(V4, pixels.len);
+    const mean: @Vector(3, f32) = @floatCast(sum / @as(@Vector(3, f64), @splat(@floatFromInt(color.len))));
+    const level = try gpa.alloc(V4, color.len);
     defer gpa.free(level);
+    @memcpy(out[0..@sizeOf(Head)], std.mem.asBytes(&Head{ .size = size, .surface = @intFromBool(surface != null), .mean = mean }));
+    const n = chain(size);
+    squeeze(level, size, color, true, out[@sizeOf(Head)..][0..n]);
+    if (surface) |x| squeeze(level, size, x, false, out[@sizeOf(Head) + n ..][0..n]);
+}
+
+fn squeeze(level: []V4, size: u32, pixels: []const [4]u8, color: bool, out: []u8) void {
+    // Mittel in linearem Licht; bei Oberflächen und Höhen je Kanal
     for (level, pixels) |*a, b| {
         a.* = @floatFromInt(@as(@Vector(4, u8), b));
         a.* /= @splat(255);
-        if (color) a.* *= a.*;
+        if (color) a.* = light(a.*);
     }
-    const blocks = try gpa.alloc([16]u8, @as(usize, size / 4) * (size / 4));
-    defer gpa.free(blocks);
-    s = size;
-    for (0..levels) |k| {
+    var s: usize = size;
+    var to: usize = 0;
+    while (s >= 4) {
         const n = s / 4;
         for (0..n) |y| for (0..n) |x| {
             var b: [16]V4 = undefined;
             for (&b, 0..) |*q, i| {
                 q.* = level[(y * 4 + i / 4) * s + x * 4 + i % 4];
-                if (color) q.* = @sqrt(q.*);
+                if (color) q.* = .{ @sqrt(q[0]), @sqrt(q[1]), @sqrt(q[2]), q[3] };
             }
-            blocks[y * n + x] = encode(&b);
+            out[to..][0..16].* = encode(&b);
+            to += 16;
         };
-        var to: cuda.CUarray = null;
-        try g.check(g.cu.cuMipmappedArrayGetLevel(&to, out.array, @intCast(k)));
-        try g.check(g.cu.cuMemcpy2D_v2(&.{ .src_type = 1, .src_host = blocks.ptr, .src_pitch = n * 16, .dst_type = 3, .dst_array = to, .width_bytes = n * 16, .height = n }));
         s /= 2;
         for (0..s) |y| for (0..s) |x| {
             const a = level[2 * y * 2 * s + 2 * x ..];
@@ -65,10 +73,50 @@ pub fn create(gpa: Allocator, g: *Gpu, size: u32, pixels: []const [4]u8, color: 
             level[y * s + x] = q;
         };
     }
+}
+fn light(x: V4) V4 {
+    return .{ x[0] * x[0], x[1] * x[1], x[2] * x[2], x[3] };
+}
+
+/// Farbe und, wenn vorhanden, Oberfläche einer komprimierten Textur
+pub fn load(g: *Gpu, data: []const u8) !struct { images: [2]Image, mean: [3]f32 } {
+    var h: Head = undefined;
+    @memcpy(std.mem.asBytes(&h), data[0..@sizeOf(Head)]);
+    const n = chain(h.size);
+    var out: [2]Image = .{ .{}, .{} };
+    errdefer for (&out) |*i| destroy(g, i);
+    for (out[0 .. 1 + h.surface], 0..) |*i, k| try create(g, i, h.size, data[@sizeOf(Head) + k * n ..][0..n], k == 0);
+    return .{ .images = out, .mean = h.mean };
+}
+pub fn check(data: []const u8) bool {
+    if (data.len < @sizeOf(Head)) return false;
+    var h: Head = undefined;
+    @memcpy(std.mem.asBytes(&h), data[0..@sizeOf(Head)]);
+    return h.magic == (Head{ .size = 0, .surface = 0, .mean = undefined }).magic and validSize(h.size) and h.surface <= 1 and data.len == length(h.size, h.surface == 1);
+}
+
+fn create(g: *Gpu, out: *Image, size: u32, blocks: []const u8, color: bool) !void {
+    const levels: c_uint = @ctz(size) - 1;
+    try g.room(blocks.len);
+    out.bytes = blocks.len;
+    const shape = cuda.ArrayDescriptor{ .width = size, .height = size, .format = if (color) cuda.format_bc7_srgb else cuda.format_bc7, .channels = 4 };
+    const r = g.cu.cuMipmappedArrayCreate(&out.array, &shape, levels);
+    if (r == cuda.error_out_of_memory) {
+        out.array = null;
+        return g.noMemory(blocks.len);
+    }
+    try g.check(r);
+    var at: usize = 0;
+    for (0..levels) |k| {
+        const n = @as(usize, size) >> @intCast(k + 2);
+        var to: cuda.CUarray = null;
+        try g.check(g.cu.cuMipmappedArrayGetLevel(&to, out.array, @intCast(k)));
+        try g.check(g.cu.cuMemcpy2D_v2(&.{ .src_type = 1, .src_host = blocks[at..].ptr, .src_pitch = n * 16, .dst_type = 3, .dst_array = to, .width_bytes = n * 16, .height = n }));
+        at += n * n * 16;
+    }
     const from = cuda.ResourceDescriptor{ .array = out.array };
     const how = cuda.TextureDescriptor{ .flags = cuda.texture_normalized | if (color) cuda.texture_srgb else 0, .max_level = @floatFromInt(levels - 1) };
     try g.check(g.cu.cuTexObjectCreate(&out.object, &from, &how, null));
-    return out;
 }
 
 /// Was an Normalen beim Verkleinern verlorengeht, wird Rauheit: sonst flimmert es in der Ferne.

@@ -89,13 +89,21 @@ int pyr_resize(PyrContext *ctx, uint32_t width, uint32_t height);
 int pyr_set_material(PyrContext *ctx, uint32_t index, const PyrMaterial *material);
 
 /* Texture for a material, after pyr_set_material; one tile per world unit. faces: 1 sides,
- * 2 top, 4 bottom, added up. size: power of two, 4..4096. color: sRGB, alpha unused; its mean
- * becomes the colour of the material. surface may be NULL: normal x, normal y (128 = flat, y
+ * 2 top, 4 bottom, added up. size: power of two, 4..4096. color: sRGB; its mean
+ * becomes the colour of the material. Alpha is the height as in LabPBR: 255 on the surface, 0 a
+ * quarter unit below; seen from near, the relief shows depth and shades itself. surface may be NULL: normal x, normal y (128 = flat, y
  * pointing down the image), roughness, reflectance (below 230: at right angles, 255 = 1; from
- * 230: metal). Smooth surfaces and metals mirror their surroundings. Stored as BC7 with mipmaps:
+ * 230: metal). Smooth surfaces and metals mirror their surroundings, rough ones blurred. Stored as BC7 with mipmaps:
  * 1.33 bytes per pixel and image. */
 int pyr_set_texture(PyrContext *ctx, uint32_t material, uint32_t faces, uint32_t size,
                     const uint8_t *color, const uint8_t *surface);
+/* The same in two steps, to compress on many threads or keep the result on disk. The first needs
+ * no context and may run anywhere; `out` has room for pyr_texture_bytes(). */
+size_t pyr_texture_bytes(uint32_t size, int has_surface);
+int pyr_compress_texture(uint32_t size, const uint8_t *color, const uint8_t *surface, void *out);
+int pyr_set_compressed_texture(PyrContext *ctx, uint32_t material, uint32_t faces, const void *data, size_t bytes);
+/* Uses the texture that from_face (1, 2 or 4) of another material has, without storing it again. */
+int pyr_share_texture(PyrContext *ctx, uint32_t material, uint32_t faces, uint32_t from_material, uint32_t from_face);
 
 /* Registers 16^3 voxels (x + 16*(y + 16*z)); equal content yields equal storage. Handle 0 = empty cell. */
 int pyr_create_cell(PyrContext *ctx, const uint16_t voxels[4096], uint32_t *cell);
