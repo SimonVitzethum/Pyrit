@@ -126,6 +126,53 @@ pub fn surface(m: *Mesh, gpa: Allocator, solid: *const Grid, hides: *const Cover
     }
 }
 
+/// Flächen eines Rasters aus Materialien (0 = Luft), nach Material zusammengefasst: die des
+/// durchsichtigen oder die des übrigen. Durchsichtiges verdeckt nur Durchsichtiges.
+pub fn blocks(m: *Mesh, gpa: Allocator, grid: *const [(edge + 2) * (edge + 2) * (edge + 2)]u16, clear: []const bool, water: bool) !void {
+    for (0..3) |a| {
+        const b = (a + 1) % 3;
+        const c = (a + 2) % 3;
+        for (0..2) |dir| for (0..edge) |i| {
+            var mask: [edge][edge]u16 = @splat(@splat(0));
+            var any = false;
+            for (&mask, 0..) |*row, k| for (row, 0..) |*q, j| {
+                const at = (i + 1) * stride[a] + (j + 1) * stride[b] + (k + 1) * stride[c];
+                const x = grid[at];
+                if (x == 0 or clear[x] != water) continue;
+                const y = grid[if (dir == 1) at + stride[a] else at - stride[a]];
+                if (y != 0 and (water or !clear[y])) continue;
+                q.* = x;
+                any = true;
+            };
+            if (!any) continue;
+            for (0..edge) |k| {
+                var j: usize = 0;
+                while (j < edge) {
+                    const x = mask[k][j];
+                    if (x == 0) {
+                        j += 1;
+                        continue;
+                    }
+                    var w: usize = 1;
+                    while (j + w < edge and mask[k][j + w] == x) w += 1;
+                    var h: usize = 1;
+                    while (k + h < edge and std.mem.allEqual(u16, mask[k + h][j..][0..w], x)) h += 1;
+                    for (mask[k..][0..h]) |*r| @memset(r[j..][0..w], 0);
+                    var q: [4][3]f32 = undefined;
+                    for (&q, 0..) |*p, z| {
+                        p[a] = @floatFromInt(i + dir);
+                        p[b] = @floatFromInt(j + @as(usize, if (z == 1 or z == 2) w else 0));
+                        p[c] = @floatFromInt(k + if (z >= 2) h else 0);
+                    }
+                    try m.add(gpa, .{ q[0], q[1], q[2] }, x);
+                    try m.add(gpa, .{ q[0], q[2], q[3] }, x);
+                    j += w;
+                }
+            }
+        };
+    }
+}
+
 test "Oberfläche: Flächeninhalt stimmt mit gezählten Außenflächen überein" {
     const gpa = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(3);

@@ -170,6 +170,14 @@ pub export fn pyr_create_cell(c: *Context, voxels: *const dag.Voxels, out: *u32)
 pub export fn pyr_set_cells(c: *Context, origin: *const [3]i32, size: *const [3]i32, cells: [*]const u32) c_int {
     return result(c.world.setCells(origin.*, size.*, cells));
 }
+pub export fn pyr_set_window(c: *Context, origin: *const [3]i32) c_int {
+    return result(c.world.move(origin.*));
+}
+pub export fn pyr_set_distant(c: *Context, level: u32, at: *const [3]i32, grid: ?*const [18 * 18 * 18]u16) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    return result(c.world.setDistant(level, at.*, grid));
+}
 pub export fn pyr_set_voxels(c: *Context, voxels: [*]const Voxel, count: usize) c_int {
     return result(c.world.setVoxels(voxels[0..count]));
 }

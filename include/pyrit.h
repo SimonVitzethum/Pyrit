@@ -106,6 +106,15 @@ int pyr_create_shape(PyrContext *ctx, const float *positions, uint32_t vertex_co
                      const uint32_t *indices, const float *normals, uint32_t triangle_count, const uint16_t *materials, uint32_t *cell);
 /* Writes a box of cells, handles in x + size[0]*(y + size[1]*z) order. */
 int pyr_set_cells(PyrContext *ctx, const int32_t origin[3], const int32_t size[3], const uint32_t *cells);
+/* Endless worlds: the world of pyr_create is a window that can move. origin: its first cell,
+ * multiples of 16, may be negative; all coordinates stay absolute. What leaves the window is
+ * forgotten, what enters it is empty and wants to be filled. Give all lights again, too. */
+int pyr_set_window(PyrContext *ctx, const int32_t origin[3]);
+/* The land beyond the window, in steps of detail: 16^3 cubes with edges of 2^level units,
+ * the first at at[] * 16 * 2^level. grid: their materials with a rim of one cube,
+ * x + 18*(y + 18*z); the rim only hides faces, so make it 0 towards another level.
+ * NULL removes the section. level 0..10. Where it overlaps the window, both are visible. */
+int pyr_set_distant(PyrContext *ctx, uint32_t level, const int32_t at[3], const uint16_t *grid);
 /* Writes single voxels anywhere, independent of cells. */
 int pyr_set_voxels(PyrContext *ctx, const PyrVoxel *voxels, size_t count);
 int pyr_get_voxel(PyrContext *ctx, int32_t x, int32_t y, int32_t z, uint32_t *material);

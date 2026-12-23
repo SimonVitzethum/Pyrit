@@ -77,6 +77,11 @@ pub fn main() !void {
     textures();
     p.pyr_destroy(ctx);
 
+    ok(p.pyr_create(&.{ .cells = land, .width = w, .height = h }, &c));
+    ctx = c.?;
+    try window();
+    p.pyr_destroy(ctx);
+
     ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &c));
     ctx = c.?;
     try shapes();
@@ -85,6 +90,126 @@ pub fn main() !void {
     try reference();
     p.pyr_destroy(ctx);
     if (failed) std.process.exit(1);
+}
+
+const land = [3]u32{ 96, 48, 80 };
+/// Material eines Blocks der endlosen Testwelt, 0 = Luft
+fn block(x: i32, y: i32, z: i32) u16 {
+    const f = 0.13;
+    const top = 6 * @sin(@as(f32, @floatFromInt(x)) * f) + 6 * @cos(@as(f32, @floatFromInt(z)) * f * 1.3);
+    var k = @as(u32, @bitCast(x)) *% 0x9E3779B1 ^ @as(u32, @bitCast(y)) *% 0x85EBCA77 ^ @as(u32, @bitCast(z)) *% 0xC2B2AE3D;
+    k = (k ^ k >> 15) *% 0x2C1B3C6D;
+    k ^= k >> 12;
+    if (@as(f32, @floatFromInt(y)) > top + @as(f32, if (k & 31 == 0) 3 else 0)) return 0;
+    return @intCast(1 + (k >> 8) % 6);
+}
+/// Füllt einen Quader des Ausschnitts mit der Testwelt
+fn fill(kinds: *const [7]u32, from: [3]i32, until: [3]i32) !void {
+    var list: std.ArrayList(u32) = .empty;
+    defer list.deinit(std.heap.c_allocator);
+    var n: [3]i32 = undefined;
+    for (&n, from, until) |*a, b, c| {
+        a.* = c - b;
+        if (a.* <= 0) return;
+    }
+    var z = from[2];
+    while (z < until[2]) : (z += 1) {
+        var y = from[1];
+        while (y < until[1]) : (y += 1) {
+            var x = from[0];
+            while (x < until[0]) : (x += 1) try list.append(std.heap.c_allocator, kinds[block(x, y, z)]);
+        }
+    }
+    ok(p.pyr_set_cells(ctx, &from, &n, list.items.ptr));
+}
+fn classes(cam: p.Camera, out: *[w * h]u8) void {
+    ok(p.pyr_render(ctx, &cam, &.{ .flags = 6, .glow = 0 }, null));
+    ok(p.pyr_read_image(ctx, @ptrCast(&img), @sizeOf(@TypeOf(img))));
+    for (out, 0..) |*x, i| x.* = @intCast(classify(i));
+}
+
+/// Wandernder Ausschnitt und Fernabschnitte
+fn window() !void {
+    ok(p.pyr_set_sun(ctx, &.{ 0, 1, 0 }, &.{ 0, 0, 0 }));
+    const night: [64 * 64][4]f32 = @splat(@splat(0));
+    ok(p.pyr_set_environment(ctx, 64, &night));
+    for (1..7) |i| ok(p.pyr_set_material(ctx, @intCast(i), &.{ .color = .{ @floatFromInt(@intFromBool(i % 3 == 1)), @floatFromInt(@intFromBool(i % 3 == 2)), @floatFromInt(@intFromBool(i % 3 == 0)) }, .emission = 20 }));
+    var kinds: [7]u32 = @splat(0);
+    for (kinds[1..], 1..) |*k, i| {
+        const v: [4096]u16 = @splat(@intCast(i));
+        ok(p.pyr_create_cell(ctx, &v, k));
+    }
+    // erst ganz füllen, dann in Schritten wandern, auch über die Naht des Rings
+    var at = [3]i32{ 0, -16, 0 };
+    ok(p.pyr_set_window(ctx, &at));
+    try fill(&kinds, at, .{ at[0] + land[0], at[1] + land[1], at[2] + land[2] });
+    ok(p.pyr_commit(ctx, null));
+    var worst: f64 = 0;
+    for ([_][3]i32{ .{ -48, -16, 0 }, .{ -48, -32, 32 }, .{ -2064, -32, -1040 }, .{ -2032, -16, -1072 }, .{ -2032, -16, -1024 } }) |to| {
+        ok(p.pyr_set_window(ctx, &to));
+        var lo = to;
+        var hi: [3]i32 = undefined;
+        for (&hi, to, land) |*a, b, n| a.* = b + @as(i32, @intCast(n));
+        for (0..3) |a| { // je Achse die neue Scheibe
+            const n: i32 = @intCast(land[a]);
+            var from = lo;
+            var until = hi;
+            if (to[a] >= at[a] + n or to[a] + n <= at[a]) {} else if (to[a] > at[a]) {
+                from[a] = at[a] + n;
+                hi[a] = from[a];
+            } else {
+                until[a] = at[a];
+                lo[a] = until[a];
+            }
+            try fill(&kinds, from, until);
+        }
+        at = to;
+        ok(p.pyr_commit(ctx, null));
+        const mid = V3{ @floatFromInt(to[0] + 48), 0, @floatFromInt(to[2] + 40) };
+        worst = @max(worst, mismatch(look(mid + V3{ 0, 14, 0 }, mid + V3{ 30, 0, 20 })));
+        for (0..500) |i| {
+            const q = [3]i32{ to[0] + @as(i32, @intCast(i * 7 % land[0])), to[1] + @as(i32, @intCast(i * 5 % land[1])), to[2] + @as(i32, @intCast(i * 11 % land[2])) };
+            var m: u32 = 0;
+            ok(p.pyr_get_voxel(ctx, q[0] * 16 + 3, q[1] * 16 + 9, q[2] * 16 + 14, &m));
+            if (m != block(q[0], q[1], q[2])) worst = 1;
+        }
+    }
+    report("Ausschnitt wandert", worst < 0.002, "höchstens {d:.3} % der Pixel falsch", .{worst * 100});
+
+    // dieselbe Landschaft als Fernabschnitte, in Stufe 0 und doppelt so groß in Stufe 1
+    const mid = V3{ @floatFromInt(at[0] + 48), 0, @floatFromInt(at[2] + 40) };
+    const eye = mid + V3{ 0, 14, 0 };
+    const to = mid + V3{ 30, 0, 20 };
+    var want: [w * h]u8 = undefined;
+    classes(look(eye, to), &want);
+    ok(p.pyr_set_window(ctx, &.{ 4096, 0, 4096 }));
+    for (0..2) |l| {
+        const level: u5 = @intCast(l);
+        for (0..5) |c| for (0..3) |b| for (0..6) |a| {
+            const s = [3]i32{ (at[0] >> 4) + @as(i32, @intCast(a)), (at[1] >> 4) + @as(i32, @intCast(b)), (at[2] >> 4) + @as(i32, @intCast(c)) };
+            var grid: [18 * 18 * 18]u16 = undefined;
+            for (&grid, 0..) |*g, i| {
+                const q = [3]i32{ s[0] * 16 - 1 + @as(i32, @intCast(i % 18)), s[1] * 16 - 1 + @as(i32, @intCast(i / 18 % 18)), s[2] * 16 - 1 + @as(i32, @intCast(i / 324)) };
+                const inner = for (q, at, land) |x, o, n| {
+                    if (x < o or x >= o + @as(i32, @intCast(n))) break false;
+                } else true;
+                g.* = if (inner) block(q[0], q[1], q[2]) else 0;
+            }
+            ok(p.pyr_set_distant(ctx, level, &s, &grid));
+        };
+        ok(p.pyr_commit(ctx, null));
+        const k: V3 = @splat(@floatFromInt(@as(u32, 1) << level));
+        var got: [w * h]u8 = undefined;
+        classes(look(eye * k, to * k), &got);
+        var wrong: u32 = 0;
+        for (want, got) |x, y| wrong += @intFromBool(x != y);
+        report("Fernabschnitte", wrong < 130, "Stufe {d}: {d} von {d} Pixeln falsch", .{ l, wrong, w * h });
+        for (0..5) |c| for (0..3) |b| for (0..6) |a|
+            ok(p.pyr_set_distant(ctx, level, &.{ (at[0] >> 4) + @as(i32, @intCast(a)), (at[1] >> 4) + @as(i32, @intCast(b)), (at[2] >> 4) + @as(i32, @intCast(c)) }, null));
+    }
+    var st: p.CommitStats = undefined;
+    ok(p.pyr_commit(ctx, &st));
+    report("Ferne geleert", st.instances == 0 and st.triangles == 0 and st.gpu_bytes == 0, "{d} Instanzen, {d} Dreiecke, {d} Bytes", .{ st.instances, st.triangles, st.gpu_bytes });
 }
 
 fn voxels() !void {

@@ -6,6 +6,11 @@
 //! Vorkommen eine Instanz. Eine Formzelle bringt ihr Netz selbst mit, statt es aus Voxeln
 //! zu bekommen; alles andere (teilen, instanziieren, ändern, aufräumen) ist gleich.
 //!
+//! Die Welt ist ein Ausschnitt, der wandern kann (`move`): Platz im DAG, in den Abschnitten und
+//! im Lichtraster wiederholt sich ringförmig, darum bleibt beim Wandern alles andere liegen.
+//! Dahinter setzen Fernabschnitte die Landschaft fort: Netze aus groben Würfeln mit Material am
+//! Dreieck, ohne Inhalt im DAG.
+//!
 //! Alle Instanzen, auch freie Netze, liegen in einer Struktur. Jeder Abschnitt hat
 //! darin etwas Reserve; so genügt es bei Änderungen, neue Zelleninhalte zu vernetzen
 //! und die Struktur anzupassen, statt sie neu zu bauen.
@@ -140,6 +145,11 @@ const Section = struct {
 /// Vorkommen einer Zelle in einem Abschnitt; `at` = x + 16 (y + 16 z)
 const Use = struct { id: u32, at: u16 };
 
+/// Lage eines Fernabschnitts: 16^3 Würfel mit Kantenlänge 2^level ab `at` * 16 * 2^level
+const DistantKey = struct { level: u32, at: [3]i32 };
+const Distant = struct { geometry: Pair = .{ .{}, .{} }, slots: Ranges.Range = .{}, live: u32 = 0, pending: u32 = 0 };
+pub const max_level = 10;
+
 /// Vorgegebenes Netz einer Zelle in [0, 1]^3; `mesh.smooth` liegt schon auf der GPU
 const Shape = struct { mesh: mesher.Mesh, clear: bool, handle: u32, hash: u64 };
 
@@ -149,6 +159,7 @@ pub const World = struct {
     gpa: Allocator,
     g: *Gpu,
     size: [3]u32,
+    origin: [3]i32 = .{ 0, 0, 0 }, // erste Zelle des Ausschnitts, Vielfache von 16
     sections_size: [3]u32,
     dag: Dag,
     cells: std.AutoHashMapUnmanaged(u32, Cell) = .empty,
@@ -200,6 +211,11 @@ pub const World = struct {
     grid_size: [3]u32,
     grid_gpu: gpu.Buffer = .{},
 
+    distant: std.AutoHashMapUnmanaged(DistantKey, Distant) = .empty,
+    distant_mesh: mesher.Mesh = .{}, // noch nicht auf der GPU, dazu:
+    distant_queue: std.ArrayList(DistantKey) = .empty,
+    distant_counts: std.ArrayList(u32) = .empty, // zwei je Eintrag
+
     mesh: mesher.Mesh = .{}, // Arbeitsspeicher
     shared_list: std.ArrayList(Use) = .empty,
     small_list: std.ArrayList(struct { use: Use, hidden: u8 }) = .empty,
@@ -213,6 +229,8 @@ pub const World = struct {
             a.* = (b + 15) / 16;
             n *= a.*;
         }
+        var grid = s; // Zweierpotenzen: der Kernel maskiert nur
+        for (&grid) |*a| a.* = std.math.ceilPowerOfTwoAssert(u32, a.*);
         var d = try Dag.init(gpa);
         errdefer d.deinit();
         const sections = try gpa.alloc(Section, n);
@@ -222,7 +240,7 @@ pub const World = struct {
         var nodes: std.ArrayList(u32) = .empty;
         errdefer nodes.deinit(gpa);
         try nodes.appendNTimes(gpa, 0, n + 1);
-        return .{ .nodes = nodes, .gpa = gpa, .g = g, .size = size, .sections_size = s, .grid_size = s, .dag = d, .sections = sections, .nothing = nothing };
+        return .{ .nodes = nodes, .gpa = gpa, .g = g, .size = size, .sections_size = s, .grid_size = grid, .dag = d, .sections = sections, .nothing = nothing };
     }
 
     /// Unsichtbarer Platz; er liegt dort, wo er später gebraucht wird.
@@ -244,6 +262,10 @@ pub const World = struct {
             if (c.small) |m| gpa.free(m);
         }
         for (w.meshes.items) |*m| if (m.*) |*x| w.g.freeAccel(&x.geometry.accel);
+        var far = w.distant.valueIterator();
+        while (far.next()) |d| for (&d.geometry) |*x| w.g.freeAccel(&x.accel);
+        w.distant.deinit(gpa);
+        w.distant_mesh.deinit(gpa);
         for (w.retired.items) |*x| w.g.freeAccel(&x.accel);
         w.g.freeAccel(&w.scene);
         for ([_]*gpu.Buffer{ &w.dag_gpu, &w.attributes_gpu, &w.smooth_gpu, &w.nodes_gpu, &w.instances_gpu, &w.lights_gpu, &w.grid_gpu }) |b| b.deinit(w.g);
@@ -257,7 +279,7 @@ pub const World = struct {
         w.attributes.free.deinit(gpa);
         w.slots.free.deinit(gpa);
         w.numbers.free.deinit(gpa);
-        inline for (.{ "nodes", "nodes_dirty", "handles", "unused", "dirty", "instances", "instances_dirty", "meshes", "shapes", "lights", "retired", "shared_list", "small_list" }) |f| @field(w, f).deinit(gpa);
+        inline for (.{ "nodes", "nodes_dirty", "handles", "unused", "dirty", "instances", "instances_dirty", "meshes", "shapes", "lights", "retired", "shared_list", "small_list", "distant_queue", "distant_counts" }) |f| @field(w, f).deinit(gpa);
         w.* = undefined;
     }
 
@@ -406,32 +428,117 @@ pub const World = struct {
     }
 
     fn inside(w: *const World, p: [3]i32, scale: i32) bool {
-        return for (p, w.size) |a, n| {
-            if (a < 0 or a >= @as(i32, @intCast(n)) * scale) break false;
+        return for (p, w.origin, w.size) |a, o, n| {
+            if (a < o * scale or a >= (o + @as(i32, @intCast(n))) * scale) break false;
         } else true;
+    }
+    /// Platz einer Zelle im DAG
+    fn wrap(p: [3]i32) [3]u32 {
+        var q: [3]u32 = undefined;
+        for (&q, p) |*a, b| a.* = @intCast(b & (dagm.extent_cells - 1));
+        return q;
+    }
+    fn unwrap(w: *const World, q: [3]u32) [3]i32 {
+        var p: [3]i32 = undefined;
+        for (&p, q, w.origin) |*a, b, o| a.* = o + (@as(i32, @intCast(b)) - o & (dagm.extent_cells - 1));
+        return p;
+    }
+    /// Nummer des Abschnitts, der bei Zelle 16 * `s` beginnt
+    fn indexOf(w: *const World, s: [3]i32) u32 {
+        const n = w.sections_size;
+        var q: [3]u32 = undefined;
+        for (&q, s, n) |*a, b, c| a.* = @intCast(@mod(b, @as(i32, @intCast(c))));
+        return q[0] + n[0] * (q[1] + n[1] * q[2]);
+    }
+    fn originOf(w: *const World, index: u32) [3]i32 {
+        const n = w.sections_size;
+        var p: [3]i32 = undefined;
+        for (&p, [3]u32{ index % n[0], index / n[0] % n[1], index / (n[0] * n[1]) }, n, w.origin) |*a, i, c, o|
+            a.* = o + @mod(@as(i32, @intCast(i)) - (o >> 4), @as(i32, @intCast(c))) * 16;
+        return p;
+    }
+
+    /// Verschiebt den Ausschnitt. Was ihn verlässt, wird vergessen; neu Hinzugekommenes ist leer.
+    pub fn move(w: *World, to: [3]i32) Error!void {
+        for (to) |a| if (a & 15 != 0 or @abs(a) > 1 << 20) return invalid("Der Ausschnitt muss bei einem Vielfachen von 16 beginnen", .{});
+        var lo = w.origin;
+        var hi = w.origin;
+        for (&hi, w.size) |*a, n| a.* += @intCast(n);
+        for (0..3) |a| {
+            var from = lo;
+            var until = hi;
+            const edge = to[a] + @as(i32, @intCast(w.size[a]));
+            if (to[a] > lo[a]) {
+                until[a] = @min(hi[a], to[a]);
+                lo[a] = until[a];
+            } else if (edge < hi[a]) {
+                from[a] = @max(lo[a], edge);
+                hi[a] = from[a];
+            } else continue;
+            try w.clearSections(from, until);
+        }
+        w.origin = to;
+        w.lights_dirty = true;
+    }
+
+    fn clearSections(w: *World, from: [3]i32, until: [3]i32) Error!void {
+        const nothing: [4096]u32 = @splat(0);
+        var z = from[2];
+        while (z < until[2]) : (z += 16) {
+            var y = from[1];
+            while (y < until[1]) : (y += 16) {
+                var x = from[0];
+                while (x < until[0]) : (x += 16) {
+                    const q = wrap(.{ x, y, z });
+                    if (w.dag.nodeAt(q[0], q[1], q[2], 2) == 0) continue;
+                    try w.mark(w.indexOf(.{ x >> 4, y >> 4, z >> 4 }));
+                    try w.writeCells(.{ .min = q, .size = .{ 16, 16, 16 } }, &nothing);
+                }
+            }
+        }
     }
 
     pub fn setCells(w: *World, origin: [3]i32, size: [3]i32, handles: [*]const u32) Error!void {
-        var box: Dag.Box = undefined;
+        var first: [3]u32 = undefined; // Teil vor der Naht des Rings
+        const at = wrap(origin);
         for (0..3) |a| {
-            if (size[a] < 1 or origin[a] < 0 or @as(i64, origin[a]) + size[a] > w.size[a])
+            if (size[a] < 1 or origin[a] < w.origin[a] or @as(i64, origin[a]) + size[a] > @as(i64, w.origin[a]) + w.size[a])
                 return invalid("Quader liegt nicht in der Welt", .{});
-            box.min[a] = @intCast(origin[a]);
-            box.size[a] = @intCast(size[a]);
+            first[a] = @min(@as(u32, @intCast(size[a])), dagm.extent_cells - at[a]);
         }
-        const n = @as(usize, box.size[0]) * box.size[1] * box.size[2];
-        const ids = try w.gpa.alloc(u32, n);
+        const n = [3]usize{ @intCast(size[0]), @intCast(size[1]), @intCast(size[2]) };
+        const ids = try w.gpa.alloc(u32, n[0] * n[1] * n[2]);
         defer w.gpa.free(ids);
-        for (ids, handles[0..n]) |*id, h| {
+        for (ids, handles[0..ids.len]) |*id, h| {
             if (h != 0 and h >= w.handles.items.len) return invalid("unbekannte Zelle {d}", .{h});
             id.* = if (h == 0) 0 else w.handles.items[h];
         }
-        try w.writeCells(box, ids);
+        try w.touch(origin, size);
+        if (first[0] == n[0] and first[1] == n[1] and first[2] == n[2]) return w.writeCells(.{ .min = at, .size = first }, ids);
+        const part = try w.gpa.alloc(u32, ids.len);
+        defer w.gpa.free(part);
+        for (0..8) |k| {
+            var box: Dag.Box = undefined;
+            var skip: [3]usize = undefined;
+            for (0..3) |a| {
+                const second = k >> @intCast(a) & 1 != 0;
+                skip[a] = if (second) first[a] else 0;
+                box.min[a] = if (second) 0 else at[a];
+                box.size[a] = if (second) @intCast(n[a] - first[a]) else first[a];
+            }
+            const count = @as(usize, box.size[0]) * box.size[1] * box.size[2];
+            if (count == 0) continue;
+            var i: usize = 0;
+            for (0..box.size[2]) |z| for (0..box.size[1]) |y| {
+                @memcpy(part[i..][0..box.size[0]], ids[skip[0] + n[0] * (skip[1] + y + n[1] * (skip[2] + z)) ..][0..box.size[0]]);
+                i += box.size[0];
+            };
+            try w.writeCells(box, part[0..count]);
+        }
     }
 
+    /// Erst alles, was scheitern kann; dann ist die Änderung ganz oder gar nicht da.
     fn writeCells(w: *World, box: Dag.Box, ids: []const u32) Error!void {
-        // Erst alles, was scheitern kann; dann ist die Änderung ganz oder gar nicht da
-        try w.touch(box);
         const before = w.dag.root;
         try w.dag.setCells(box, ids);
         var new = Run{ .w = w, .sign = 1 };
@@ -446,26 +553,27 @@ pub const World = struct {
         try w.tidy();
     }
 
+    fn mark(w: *World, i: u32) Error!void {
+        if (w.sections[i].dirty) return;
+        try w.dirty.append(w.gpa, i);
+        w.sections[i].dirty = true;
+    }
+
     /// Merkt Abschnitte zum Neuvernetzen vor; auch Nachbarzellen können Flächen
     /// gewinnen oder verlieren.
-    fn touch(w: *World, box: Dag.Box) Error!void {
-        var lo: [3]u32 = undefined;
-        var hi: [3]u32 = undefined;
+    fn touch(w: *World, min: [3]i32, size: [3]i32) Error!void {
+        var lo: [3]i32 = undefined;
+        var hi: [3]i32 = undefined;
         for (0..3) |a| {
-            lo[a] = (box.min[a] -| 1) / 16;
-            hi[a] = @min(box.min[a] + box.size[a], w.size[a] - 1) / 16;
+            lo[a] = @max(min[a] - 1, w.origin[a]) >> 4;
+            hi[a] = @min(min[a] + size[a], w.origin[a] + @as(i32, @intCast(w.size[a])) - 1) >> 4;
         }
         var z = lo[2];
         while (z <= hi[2]) : (z += 1) {
             var y = lo[1];
             while (y <= hi[1]) : (y += 1) {
                 var x = lo[0];
-                while (x <= hi[0]) : (x += 1) {
-                    const i = x + w.sections_size[0] * (y + w.sections_size[1] * z);
-                    if (w.sections[i].dirty) continue;
-                    try w.dirty.append(w.gpa, i);
-                    w.sections[i].dirty = true;
-                }
+                while (x <= hi[0]) : (x += 1) try w.mark(w.indexOf(.{ x, y, z }));
             }
         }
     }
@@ -512,10 +620,8 @@ pub const World = struct {
         for (items, list) |*i, v| {
             if (!w.inside(.{ v.x, v.y, v.z }, 16)) return invalid("Voxel ({d}, {d}, {d}) liegt nicht in der Welt", .{ v.x, v.y, v.z });
             if (v.material > dagm.max_material) return invalid("Material {d} > {d}", .{ v.material, dagm.max_material });
-            const x: u32 = @intCast(v.x);
-            const y: u32 = @intCast(v.y);
-            const z: u32 = @intCast(v.z);
-            const key = Dag.pathKey(x >> 4, y >> 4, z >> 4);
+            const q = wrap(.{ v.x >> 4, v.y >> 4, v.z >> 4 });
+            const key = Dag.pathKey(q[0], q[1], q[2]);
             if (groups.items.len == 0 or groups.items[last].cell != key) {
                 const e = try find.getOrPut(w.gpa, key);
                 if (!e.found_existing) {
@@ -525,7 +631,7 @@ pub const World = struct {
                 last = e.value_ptr.*;
             }
             groups.items[last].len += 1;
-            i.* = .{ .group = last, .voxel = @intCast(dagm.voxelIndex(x & 15, y & 15, z & 15)), .material = @intCast(v.material) };
+            i.* = .{ .group = last, .voxel = @intCast(dagm.voxelIndex(@intCast(v.x & 15), @intCast(v.y & 15), @intCast(v.z & 15))), .material = @intCast(v.material) };
         }
         var sum: u32 = 0;
         for (groups.items) |*g| {
@@ -559,7 +665,7 @@ pub const World = struct {
             if (new != 0) _ = try w.cell(new);
             try updates.append(w.gpa, .{ .key = key, .cell = new });
             try changes.append(w.gpa, .{ .old = old, .new = new });
-            try w.touch(.{ .min = at, .size = .{ 1, 1, 1 } });
+            try w.touch(w.unwrap(at), .{ 1, 1, 1 });
         }
         if (updates.items.len == 0) return;
         try w.dag.setMany(updates.items);
@@ -576,7 +682,8 @@ pub const World = struct {
 
     pub fn getVoxel(w: *const World, x: i32, y: i32, z: i32) u16 {
         if (!w.inside(.{ x, y, z }, 16)) return 0;
-        return w.dag.getVoxel(@intCast(x), @intCast(y), @intCast(z));
+        const m = dagm.extent_cells * 16 - 1;
+        return w.dag.getVoxel(@intCast(x & m), @intCast(y & m), @intCast(z & m));
     }
 
     /// Erster Voxel entlang eines Strahls (3D-DDA).
@@ -585,7 +692,7 @@ pub const World = struct {
         var d: [3]f64 = undefined;
         var l: f64 = 0;
         for (0..3) |a| {
-            o[a] = @as(f64, origin[a]) * 16;
+            o[a] = (@as(f64, origin[a]) - @as(f64, @floatFromInt(w.origin[a]))) * 16; // ab der Ecke des Ausschnitts
             d[a] = direction[a];
             l += d[a] * d[a];
         }
@@ -618,9 +725,10 @@ pub const World = struct {
             next[a] = if (d[a] == 0) std.math.inf(f64) else (plane - o[a]) / d[a];
         }
         while (t <= end) {
-            const m = w.getVoxel(p[0], p[1], p[2]);
+            const at = [3]i32{ p[0] + w.origin[0] * 16, p[1] + w.origin[1] * 16, p[2] + w.origin[2] * 16 };
+            const m = w.getVoxel(at[0], at[1], at[2]);
             if (m != 0) {
-                var h = Hit{ .voxel = p, .normal = .{ 0, 0, 0 }, .t = @floatCast(t / 16), .material = m };
+                var h = Hit{ .voxel = at, .normal = .{ 0, 0, 0 }, .t = @floatCast(t / 16), .material = m };
                 if (axis) |a| h.normal[a] = if (d[a] > 0) -1 else 1;
                 return h;
             }
@@ -806,6 +914,7 @@ pub const World = struct {
     }
 
     fn giveSlots(w: *World, r: Ranges.Range) Error!void {
+        if (r.len == 0) return;
         for (w.instances.items[r.start..][0..r.len]) |*x| {
             const t = x.transform;
             x.* = w.hidden(.{ t[3], t[7], t[11] });
@@ -829,21 +938,25 @@ pub const World = struct {
         defer w.gpa.free(grid);
         @memset(grid, .{});
         for (w.lights.items, 0..) |l, i| {
-            var lo: [3]usize = undefined;
-            var hi: [3]usize = undefined;
+            var lo: [3]i32 = undefined;
+            var len: [3]usize = undefined;
             for (0..3) |a| {
-                const top: f32 = @floatFromInt(n[a] - 1);
-                lo[a] = @intFromFloat(std.math.clamp(@floor((l.position[a] - light_reach) / 16), 0, top));
-                hi[a] = @intFromFloat(std.math.clamp(@floor((l.position[a] + light_reach) / 16), 0, top));
+                const low: f32 = @floatFromInt(w.origin[a] >> 4);
+                const top = low + @as(f32, @floatFromInt(w.sections_size[a] - 1));
+                lo[a] = @intFromFloat(std.math.clamp(@floor((l.position[a] - light_reach) / 16), low, top));
+                len[a] = @intCast(@as(i32, @intFromFloat(std.math.clamp(@floor((l.position[a] + light_reach) / 16), low, top))) - lo[a] + 1);
             }
-            for (lo[2]..hi[2] + 1) |z| for (lo[1]..hi[1] + 1) |y| for (lo[0]..hi[0] + 1) |x| {
+            for (0..len[2]) |k| for (0..len[1]) |j| for (0..len[0]) |i_| {
+                const at = [3]i32{ lo[0] + @as(i32, @intCast(i_)), lo[1] + @as(i32, @intCast(j)), lo[2] + @as(i32, @intCast(k)) };
                 var d2: f32 = 0;
-                for ([3]usize{ x, y, z }, l.position) |c, p| {
+                for (at, l.position) |c, p| {
                     const a: f32 = @floatFromInt(c * 16);
                     const d = @max(0, @max(a - p, p - a - 16));
                     d2 += d * d;
                 }
-                const g = &grid[x + n[0] * (z + n[2] * y)];
+                var q: [3]usize = undefined;
+                for (&q, at, n) |*a, c, m| a.* = @intCast(c & @as(i32, @intCast(m - 1)));
+                const g = &grid[q[0] + n[0] * (q[2] + n[2] * q[1])];
                 if (d2 < light_reach * light_reach and g.count < g.index.len) {
                     g.index[g.count] = @intCast(i);
                     g.count += 1;
@@ -870,6 +983,7 @@ pub const World = struct {
         }
         defer w.g.trim();
         var out = Changed{ .lights = w.lights_dirty };
+        try w.buildDistant();
         while (w.retired.items.len != 0) {
             try w.drop(&w.retired.items[w.retired.items.len - 1]);
             _ = w.retired.pop();
@@ -982,7 +1096,7 @@ pub const World = struct {
         for (w.unused.items) |*c| c.* = map.get(c.*).?;
         // Einstiege: Abschnitte und vernetzte Zellen
         for (w.nodes.items[1 .. w.sections.len + 1], 0..) |*k, i| {
-            const o = w.originOf(@intCast(i));
+            const o = wrap(w.originOf(@intCast(i)));
             k.* = w.dag.nodeAt(o[0], o[1], o[2], 2);
         }
         var c = w.cells.iterator();
@@ -1085,7 +1199,8 @@ pub const World = struct {
         const b = &w.batch;
         try b.sections.append(gpa, index);
         const org = w.originOf(index);
-        try w.setNode(index + 1, w.dag.nodeAt(org[0], org[1], org[2], 2));
+        const node = wrap(org);
+        try w.setNode(index + 1, w.dag.nodeAt(node[0], node[1], node[2], 2));
         var ids: [18 * 18 * 18]u32 = undefined;
         if (!w.gather(org, &ids)) return b.counts.appendNTimes(gpa, 0, 2);
         var solid: mesher.Grid = undefined;
@@ -1253,44 +1368,125 @@ pub const World = struct {
         };
         workers[0].run();
         for (threads[1..n]) |t| if (t) |x| x.join();
-        var total = b.flat.len();
-        for (workers[0..n]) |k| {
+        var parts: [workers.len + 1]*const mesher.Mesh = undefined;
+        parts[0] = &b.flat;
+        for (parts[1..][0..n], workers[0..n]) |*q, *k| {
             if (k.failed) return error.OutOfMemory;
-            total += k.mesh.len();
+            q.* = &k.mesh;
         }
-        if (total == 0) {
-            for (cells) |id| w.cells.getPtr(id).?.state = .built;
-            return;
-        }
-
-        // Dreiecke und Attribute aller Netze liegen hintereinander
-        if (w.attributes.end + total >= id_rotated) return invalid("mehr als 2^27 Dreiecke", .{});
-        const size = @sizeOf(mesher.Triangle);
-        try w.g.upload.reserve(w.g, total * size);
-        const whole = w.attributes.take(@intCast(total));
-        errdefer w.attributes.give(gpa, whole) catch {};
-        var range = whole;
-        try w.attributes_gpu.grow(w.g, @as(usize, w.attributes.end) * 8);
-        var at: u64 = 0;
-        for (0..n + 1) |i| {
-            const m = if (i == 0) &b.flat else &workers[i - 1].mesh;
-            try w.g.write(w.g.upload.ptr + at * size, std.mem.sliceAsBytes(m.triangles.items));
-            try w.g.write(w.attributes_gpu.ptr + (range.start + at) * 8, std.mem.sliceAsBytes(m.attributes.items));
-            at += m.len();
-        }
-        try b.accels.resize(gpa, counts.len);
-        @memset(b.accels.items, .{});
-        errdefer for (b.accels.items) |*a| w.g.freeAccel(a);
-        try w.g.buildMeshes(w.g.upload.ptr, counts, b.accels.items);
-        for (counts, b.accels.items, 0..) |c, a, i| {
-            if (c == 0) continue;
-            const x = Geometry{ .accel = a, .attributes = .{ .start = range.start, .len = c } };
-            range.start += c;
+        const out = try gpa.alloc(Geometry, counts.len);
+        defer gpa.free(out);
+        try w.create(parts[0 .. n + 1], counts, out);
+        for (out, 0..) |x, i| {
+            if (x.accel.handle == 0) continue;
             if (i < flat_counts) {
                 w.sections[b.sections.items[i / 2]].geometry[i % 2] = x;
             } else w.cells.getPtr(cells[(i - flat_counts) / 2]).?.shared[i % 2] = x;
         }
         for (cells) |id| w.cells.getPtr(id).?.state = .built;
+    }
+
+    /// Legt Netze auf der GPU an: `parts` hintereinander enthalten je `counts[i]` Dreiecke.
+    fn create(w: *World, parts: []const *const mesher.Mesh, counts: []const u32, out: []Geometry) Error!void {
+        @memset(out, .{});
+        var total: usize = 0;
+        for (parts) |m| total += m.len();
+        if (total == 0) return;
+        if (w.attributes.end + total >= id_rotated) return invalid("mehr als 2^27 Dreiecke", .{});
+        const size = @sizeOf(mesher.Triangle);
+        try w.g.upload.reserve(w.g, total * size);
+        const whole = w.attributes.take(@intCast(total));
+        errdefer w.attributes.give(w.gpa, whole) catch {};
+        try w.attributes_gpu.grow(w.g, @as(usize, w.attributes.end) * 8);
+        var at: u64 = 0;
+        for (parts) |m| {
+            try w.g.write(w.g.upload.ptr + at * size, std.mem.sliceAsBytes(m.triangles.items));
+            try w.g.write(w.attributes_gpu.ptr + (whole.start + at) * 8, std.mem.sliceAsBytes(m.attributes.items));
+            at += m.len();
+        }
+        const accels = &w.batch.accels;
+        try accels.resize(w.gpa, counts.len);
+        @memset(accels.items, .{});
+        errdefer for (accels.items) |*a| w.g.freeAccel(a);
+        try w.g.buildMeshes(w.g.upload.ptr, counts, accels.items);
+        var start = whole.start;
+        for (counts, accels.items, out) |c, a, *x| if (c != 0) {
+            x.* = .{ .accel = a, .attributes = .{ .start = start, .len = c } };
+            start += c;
+        };
+    }
+
+    // ------------------------------------------------------------ Ferne
+
+    /// Setzt oder entfernt einen Fernabschnitt. `grid`: 16^3 Materialien mit einem Rand von einem
+    /// Würfel; der Rand verdeckt nur Flächen.
+    pub fn setDistant(w: *World, level: u32, at: [3]i32, grid: ?*const [18 * 18 * 18]u16) Error!void {
+        if (level > max_level) return invalid("Stufe {d} > {d}", .{ level, max_level });
+        for (at) |a| if (@abs(a) > 1 << 20) return invalid("Fernabschnitt liegt zu weit draußen", .{});
+        const key = DistantKey{ .level = level, .at = at };
+        if (grid) |g| {
+            for (g) |m| if (m > dagm.max_material) return invalid("Material {d} > {d}", .{ m, dagm.max_material });
+            const start = w.distant_mesh.len();
+            try mesher.blocks(&w.distant_mesh, w.gpa, g, &w.clear, false);
+            const middle = w.distant_mesh.len();
+            try mesher.blocks(&w.distant_mesh, w.gpa, g, &w.clear, true);
+            if (w.distant_mesh.len() != start) {
+                try w.distant_counts.appendSlice(w.gpa, &.{ @intCast(middle - start), @intCast(w.distant_mesh.len() - middle) });
+                try w.distant_queue.append(w.gpa, key);
+                const e = try w.distant.getOrPut(w.gpa, key);
+                if (!e.found_existing) e.value_ptr.* = .{};
+                e.value_ptr.pending = @intCast(w.distant_queue.items.len);
+                if (w.distant_mesh.len() > batch_triangles) try w.buildDistant();
+                return;
+            }
+        }
+        const old = w.distant.fetchRemove(key) orelse return; // ohne Flächen: wie entfernt
+        try w.giveSlots(old.value.slots);
+        w.live -= old.value.live;
+        for (old.value.geometry) |x| if (x.accel.handle != 0) try w.retired.append(w.gpa, x);
+    }
+
+    /// Bringt die vorgemerkten Fernabschnitte auf die GPU und trägt ihre Instanzen ein.
+    fn buildDistant(w: *World) Error!void {
+        if (w.distant_queue.items.len == 0) return;
+        const out = try w.gpa.alloc(Geometry, w.distant_counts.items.len);
+        defer w.gpa.free(out);
+        try w.create(&.{&w.distant_mesh}, w.distant_counts.items, out);
+        w.distant_mesh.clear();
+        for (w.distant_queue.items, 0..) |key, i| {
+            const new: *Pair = out[2 * i ..][0..2];
+            const d = w.distant.getPtr(key) orelse {
+                for (new) |*x| try w.drop(x); // inzwischen entfernt
+                continue;
+            };
+            if (d.pending != i + 1) {
+                for (new) |*x| try w.drop(x); // inzwischen ersetzt
+                continue;
+            }
+            d.pending = 0;
+            for (d.geometry) |x| if (x.accel.handle != 0) try w.retired.append(w.gpa, x);
+            d.geometry = new.*;
+            const s: f32 = @floatFromInt(@as(u32, 16) << @intCast(key.level));
+            const base = [3]f32{ @as(f32, @floatFromInt(key.at[0])) * s, @as(f32, @floatFromInt(key.at[1])) * s, @as(f32, @floatFromInt(key.at[2])) * s };
+            var count: u32 = 0;
+            for (new) |x| count += @intFromBool(x.accel.handle != 0);
+            if (count > d.slots.len) {
+                try w.giveSlots(d.slots);
+                d.slots = .{};
+                d.slots = try w.takeSlots(count, .{ base[0] + s / 2, base[1] + s / 2, base[2] + s / 2 });
+            } else try w.instances_dirty.append(w.gpa, d.slots);
+            w.live = w.live - d.live + count;
+            d.live = count;
+            var to = w.instances.items[d.slots.start..][0..d.slots.len];
+            for (new.*, mask_of) |x, mask| if (x.accel.handle != 0) {
+                to[0] = instance(x, mask, base, .{ 0, 0, 0 });
+                for ([3]usize{ 0, 5, 10 }) |k| to[0].transform[k] = s / 16;
+                to = to[1..];
+            };
+            for (to) |*x| x.* = w.hidden(.{ base[0] + s / 2, base[1] + s / 2, base[2] + s / 2 });
+        }
+        w.distant_queue.clearRetainingCapacity();
+        w.distant_counts.clearRetainingCapacity();
     }
 
     /// Trägt die Instanzen eines Abschnitts ein.
@@ -1328,11 +1524,6 @@ pub const World = struct {
             };
         }
         @memset(to[i..], w.hidden(middle));
-    }
-
-    fn originOf(w: *const World, index: u32) [3]u32 {
-        const n = w.sections_size;
-        return .{ index % n[0] * 16, index / n[0] % n[1] * 16, index / (n[0] * n[1]) * 16 };
     }
 
     fn instance(x: Geometry, mask: u32, base: [3]f32, o: [3]f32) optix.Instance {
@@ -1384,8 +1575,9 @@ pub const World = struct {
     }
 
     /// Zellen eines Abschnitts mit einer Zelle Rand; false = Abschnitt leer.
-    fn gather(w: *const World, org: [3]u32, ids: *[18 * 18 * 18]u32) bool {
-        const node = w.dag.nodeAt(org[0], org[1], org[2], 2);
+    fn gather(w: *const World, org: [3]i32, ids: *[18 * 18 * 18]u32) bool {
+        const q = wrap(org);
+        const node = w.dag.nodeAt(q[0], q[1], q[2], 2);
         if (node == 0) return false;
         for (0..18) |z| for (0..18) |y| for (0..18) |x| {
             const inner = x -% 1 < 16 and y -% 1 < 16 and z -% 1 < 16;
@@ -1394,8 +1586,9 @@ pub const World = struct {
                 id.* = w.dag.under(node, 2, @intCast(x - 1), @intCast(y - 1), @intCast(z - 1));
                 continue;
             }
-            const p = [3]i32{ @as(i32, @intCast(org[0] + x)) - 1, @as(i32, @intCast(org[1] + y)) - 1, @as(i32, @intCast(org[2] + z)) - 1 };
-            id.* = if (w.inside(p, 1)) w.dag.getCell(@intCast(p[0]), @intCast(p[1]), @intCast(p[2])) else 0;
+            const p = [3]i32{ org[0] + @as(i32, @intCast(x)) - 1, org[1] + @as(i32, @intCast(y)) - 1, org[2] + @as(i32, @intCast(z)) - 1 };
+            const c = wrap(p);
+            id.* = if (w.inside(p, 1)) w.dag.getCell(c[0], c[1], c[2]) else 0;
         };
         return true;
     }

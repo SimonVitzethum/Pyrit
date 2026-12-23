@@ -239,8 +239,7 @@
   CLEND: }
 
 // HashDAG descent at the voxel just below the surface -> palette colour (ar, ag, ab, aw)
-#define VOXAXIS(v, o, n) { .reg .f32 t_;  fma.rn.f32 t_, n, -0.01, o;  mul.f32 t_, t_, 16.0; \
-    max.f32 t_, t_, 0.0;  cvt.rmi.u32.f32 v, t_; }
+#define VOXAXIS(v, o, n) { .reg .f32 t_;  fma.rn.f32 t_, n, -0.01, o;  mul.f32 t_, t_, 16.0;  cvt.rmi.s32.f32 v, t_; }
 // On an edge the position may round into the empty voxel next to it: then try the
 // voxels across every border closer than 0.02 voxels.
 #define ACROSS(v, b, o, n, bit) { .reg .f32 t_, f_;  .reg .u32 c_, m_;  .reg .pred q_; \
@@ -270,7 +269,9 @@
   DAGE: CP(a, P_PAL)  mad.wide.u32 a, mat, 16, a;  ld.global.v4.f32 {ar, ag, ab, aw}, [a]; }
 
 // step off the surface and switch to the smooth normal
-#define LIFT fma.rn.f32 ox, nx, 1e-3, ox;  fma.rn.f32 oy, ny, 1e-3, oy;  fma.rn.f32 oz, nz, 1e-3, oz; \
+// (further, where coordinates are large and rounded)
+#define LIFT { .reg .f32 e_, f_;  abs.f32 e_, ox;  abs.f32 f_, oz;  max.f32 e_, e_, f_;  fma.rn.f32 e_, e_, 3e-7, 1e-3; \
+    fma.rn.f32 ox, nx, e_, ox;  fma.rn.f32 oy, ny, e_, oy;  fma.rn.f32 oz, nz, e_, oz; } \
     mov.f32 nx, snx;  mov.f32 ny, sny;  mov.f32 nz, snz;
 
 // environment: octahedral map, up = centre; w = how much of the sun disc shines through
@@ -323,7 +324,7 @@
 #define CACHEFIND(SLOT, CK, FOUND, CNT, r, g, b, v) { .reg .u32 cx, cy, cz, e_, h_, w0_, w1_, w2_, w3_, fr, m_, i_, age;  .reg .f32 x_, y_, z_, k_; \
     .reg .u64 a_, c_, best;  .reg .pred q_, f_; \
     CV3(x_, y_, z_, P_EYE)  sub.f32 x_, ox, x_;  sub.f32 y_, oy, y_;  sub.f32 z_, oz, z_;  DOT(k_, x_, y_, z_, x_, y_, z_) \
-    mul.f32 k_, k_, 0.0069444;  max.f32 k_, k_, 1.0;  lg2.approx.f32 k_, k_;  mul.f32 k_, k_, 0.5;  cvt.rmi.u32.f32 e_, k_;  min.u32 e_, e_, 7; \
+    mul.f32 k_, k_, 0.0069444;  max.f32 k_, k_, 1.0;  lg2.approx.f32 k_, k_;  mul.f32 k_, k_, 0.5;  cvt.rmi.u32.f32 e_, k_;  min.u32 e_, e_, 11; \
     cvt.rn.f32.u32 k_, e_;  sub.f32 k_, 3.0, k_;  ex2.approx.f32 k_, k_;  cvt.rni.f32.f32 x_, k_;  setp.ge.f32 q_, k_, 0.9;  selp.f32 k_, x_, k_, q_; \
     mul.f32 x_, ox, k_;  cvt.rmi.s32.f32 cx, x_;  mul.f32 x_, oy, k_;  cvt.rmi.s32.f32 cy, x_;  mul.f32 x_, oz, k_;  cvt.rmi.s32.f32 cz, x_; \
     abs.f32 x_, nx;  abs.f32 y_, ny;  abs.f32 z_, nz;  shl.b32 e_, e_, 3; \
@@ -363,12 +364,11 @@
     ld.global.v4.f32 {r, g, b, z_}, [a+16]; }
 #define RESADD(id, weight, pp) { .reg .f32 x_;  .reg .pred q_;  add.f32 wsum, wsum, weight;  RND(x_) \
     mul.f32 x_, x_, wsum;  setp.lt.f32 q_, x_, weight;  selp.b32 sel, id, sel, q_;  selp.f32 selp_, pp, selp_, q_; }
-// ncand torches of this 16-block light cell
+// ncand torches of this 16-block light cell; the grid repeats, torches out of reach give nothing
 #define TORCHES(ncand) { .reg .u32 cx, cy, cz, n, i, j;  .reg .u64 a, b;  .reg .f32 E, w, sc, k_;  .reg .pred q; \
-    max.f32 E, ox, 0.0;  cvt.rmi.u32.f32 cx, E;  max.f32 E, oy, 0.0;  cvt.rmi.u32.f32 cy, E; \
-    max.f32 E, oz, 0.0;  cvt.rmi.u32.f32 cz, E;  shr.u32 cx, cx, 4;  shr.u32 cy, cy, 4;  shr.u32 cz, cz, 4; \
-    CU(i, P_GX)  sub.u32 j, i, 1;  min.u32 cx, cx, j;  CU(n, P_GZ)  sub.u32 j, n, 1;  min.u32 cz, cz, j; \
-    CU(j, P_GY)  sub.u32 j, j, 1;  min.u32 cy, cy, j; \
+    cvt.rmi.s32.f32 cx, ox;  cvt.rmi.s32.f32 cy, oy;  cvt.rmi.s32.f32 cz, oz;  shr.u32 cx, cx, 4;  shr.u32 cy, cy, 4;  shr.u32 cz, cz, 4; \
+    CU(i, P_GX)  sub.u32 j, i, 1;  and.b32 cx, cx, j;  CU(n, P_GZ)  sub.u32 j, n, 1;  and.b32 cz, cz, j; \
+    CU(j, P_GY)  sub.u32 j, j, 1;  and.b32 cy, cy, j; \
     mad.lo.u32 cz, cy, n, cz;  mad.lo.u32 cx, cz, i, cx; \
     CP(a, P_GRID)  mad.wide.u32 a, cx, 128, a;  ld.global.u32 n, [a];  setp.eq.u32 q, n, 0;  @q bra TEND; \
     cvt.rn.f32.u32 sc, n;  mov.u32 i, ncand;  cvt.rn.f32.u32 k_, i;  rcp.approx.f32 k_, k_;  mul.f32 sc, sc, k_; \
