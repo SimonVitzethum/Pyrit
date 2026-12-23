@@ -240,20 +240,22 @@ fn storm(gpa: std.mem.Allocator, ctx: *p.Context, eye: [3]f32, name: []const u8,
     var i: u32 = 0;
     while (i < frames or (done == 0 and i < frames + 2000)) : (i += 1) {
         const start = now();
+        const cam = p.Camera{ .eye = eye, .forward = worldm.norm(.{ @cos(@as(f32, @floatFromInt(i)) * 0.005), -0.35, @sin(@as(f32, @floatFromInt(i)) * 0.005) }), .up = .{ 0, 1, 0 }, .fov_y = overland_fov };
+        try check(p.pyr_begin_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 160)));
+        if (herd) |*h| try h.wait();
         if (i < frames and i % every == 0) {
+            const t0 = now();
             try change(context, i / every);
             const t1 = now();
             try check(p.pyr_commit(ctx, null));
-            try parts[0].append(gpa, t1 - start);
+            try parts[0].append(gpa, t1 - t0);
             try parts[1].append(gpa, now() - t1);
         }
-        const cam = p.Camera{ .eye = eye, .forward = worldm.norm(.{ @cos(@as(f32, @floatFromInt(i)) * 0.005), -0.35, @sin(@as(f32, @floatFromInt(i)) * 0.005) }), .up = .{ 0, 1, 0 }, .fov_y = overland_fov };
+        try check(p.pyr_follow(ctx, &eye, 1, &done));
         if (herd) |*h| try h.step(eye, 1.0 / 160.0);
         var s: p.RenderStats = undefined;
-        try check(p.pyr_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 160), &s));
-        if (herd) |*h| try h.wait();
+        try check(p.pyr_finish_render(ctx, &s));
         try parts[2].append(gpa, s.trace_ms + s.filter_ms);
-        try check(p.pyr_follow(ctx, &eye, 1, &done));
         if (i < frames) try whole.append(gpa, now() - start);
     }
     const w = sorted(whole.items);
@@ -371,6 +373,7 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
     var slow = [2]u32{ 0, 0 };
     var lights: u32 = 0;
     var alive: f64 = 0;
+    var cpu: f64 = 0;
     const step = o.speed / 160;
     for (pictures, whole, 0..) |*t, *a, i| {
         const cam = overland(w, @as(f32, @floatFromInt(if (edit) frames + i else i)) * step); // liest Höhen, zählt nicht mit
@@ -378,17 +381,10 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
         const z = cam.eye[2] + cam.forward[2] * 40;
         const at = [3]i32{ @intFromFloat(x), @intFromFloat(w.height(x, z) - 1), @intFromFloat(z) };
         const start = now();
-        if (herd) |*h| {
-            try h.step(cam.eye, 1.0 / 160.0);
-            alive += now() - start;
-        }
-        var s: p.RenderStats = undefined;
-        try check(p.pyr_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 160), &s));
+        try check(p.pyr_begin_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 160)));
+        // ab hier arbeitet die GPU, und die CPU macht alles für das nächste Bild fertig
         if (herd) |*h| try h.wait();
-        t.* = s.trace_ms + s.filter_ms;
-        trace += s.trace_ms;
         _ = try w.land.?.prepare(cam.eye); // ändert nichts Sichtbares
-        if (landm.Land.window[0] != 16) try check(p.pyr_follow(ctx, &cam.eye, 1, null));
         const new = try w.land.?.light(cam.eye[0], cam.eye[2]);
         lights += @intFromBool(new);
         if (edit and i % 20 == 0) {
@@ -397,6 +393,17 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
             try check(p.pyr_commit(ctx, null));
             try edits.append(gpa, now() - t0);
         } else if (new) try check(p.pyr_commit(ctx, null));
+        if (landm.Land.window[0] != 16) try check(p.pyr_follow(ctx, &cam.eye, 1, null));
+        if (herd) |*h| {
+            const t0 = now();
+            try h.step(cam.eye, 1.0 / 160.0);
+            alive += now() - t0;
+        }
+        cpu += now() - start;
+        var s: p.RenderStats = undefined;
+        try check(p.pyr_finish_render(ctx, &s));
+        t.* = s.trace_ms + s.filter_ms;
+        trace += s.trace_ms;
         a.* = now() - start;
         slow[0] += @intFromBool(t.* > 6.25);
         slow[1] += @intFromBool(a.* > 6.25);
@@ -409,7 +416,7 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
     print("Flug {d}x{d} mit {d} Blöcken/s, {d} Bilder: Mittel {d:.2} ms ({d:.0} FPS, Pfade {d:.2} ms), p99 {d:.2}, max {d:.2} ms, {d} über 6,25 ms\n", .{ o.width, o.height, o.speed, frames, f.mean(), 1000 / f.mean(), trace / @as(f64, @floatFromInt(frames)), f.at(0.99), f.at(1), slow[0] });
     if (herd != null) print("  Wesen bewegen und übergeben: Mittel {d:.2} ms\n", .{alive / @as(f64, @floatFromInt(frames))});
     const g = sorted(whole);
-    print("  mit allem auf der CPU: Mittel {d:.2} ms, p99 {d:.2}, max {d:.2} ms, {d} über 6,25 ms; {d} Mal andere Lichter\n", .{ g.mean(), g.at(0.99), g.at(1), slow[1], lights });
+    print("  mit allem auf der CPU: Mittel {d:.2} ms, p99 {d:.2}, max {d:.2} ms, {d} über 6,25 ms, davon CPU neben dem Bild {d:.2} ms; {d} Mal andere Lichter\n", .{ g.mean(), g.at(0.99), g.at(1), slow[1], cpu / @as(f64, @floatFromInt(frames)), lights });
 }
 
 fn tour(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options, name: []const u8) !void {
@@ -512,6 +519,8 @@ fn interactive(ctx: *p.Context, world: *worldm.World) !void {
         if (W.keys[wl.key_leftshift]) move[1] -= 1;
         eye += move * @as(V3, @splat(dt * @as(f32, if (W.keys[wl.key_leftctrl]) 60 else 14)));
 
+        try check(p.pyr_begin_render(ctx, &.{ .eye = eye, .forward = forward, .up = .{ 0, 1, 0 }, .fov_y = 1.1 }, &look(@floatCast((t - begin) / 1000))));
+        if (herd) |*h| try h.wait();
         if (W.remove or W.place or W.blast) {
             if (world.land) |l| {
                 if (try l.pick(eye, forward, 200)) |q| {
@@ -545,20 +554,19 @@ fn interactive(ctx: *p.Context, world: *worldm.World) !void {
             W.blast = false;
         }
 
-        if (herd) |*h| try h.step(eye, dt);
-        try check(p.pyr_render(ctx, &.{ .eye = eye, .forward = forward, .up = .{ 0, 1, 0 }, .fov_y = 1.1 }, &look(@floatCast((t - begin) / 1000)), null));
-        if (herd) |*h| try h.wait();
-        const k = try win.acquireBuffer();
-        const bytes = @as(usize, width) * height * 4;
-        const out = W.mem[bytes * k ..][0..bytes];
-        try check(p.pyr_read_image(ctx, out.ptr, bytes));
-        crosshair(out, width, height);
         if (world.land) |l| {
             const at: [3]f32 = eye;
             _ = try l.prepare(at);
             if (landm.Land.window[0] != 16) try check(p.pyr_follow(ctx, &at, 1, null));
             if (try l.light(at[0], at[2])) try check(p.pyr_commit(ctx, null));
         }
+        if (herd) |*h| try h.step(eye, dt);
+        try check(p.pyr_finish_render(ctx, null));
+        const k = try win.acquireBuffer();
+        const bytes = @as(usize, width) * height * 4;
+        const out = W.mem[bytes * k ..][0..bytes];
+        try check(p.pyr_read_image(ctx, out.ptr, bytes));
+        crosshair(out, width, height);
         while (!W.frame_done and W.running) if (W.c.display_dispatch(W.display) < 0) return error.WaylandLost;
         win.present(k, true);
         if (W.c.display_roundtrip(W.display) < 0) return error.WaylandLost;

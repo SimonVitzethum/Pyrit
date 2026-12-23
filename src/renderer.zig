@@ -283,7 +283,9 @@ pub const Renderer = struct {
         return x;
     }
 
-    pub fn render(r: *Renderer, world: *const World, c: *const Camera, s: *const Settings) !RenderStats {
+    /// Trägt ein Bild auf; `finish` wartet darauf.
+    pub fn begin(r: *Renderer, world: *const World, c: *const Camera, s: *const Settings) !void {
+        _ = try r.finish();
         var p = try r.prepare(world, c, s);
         // Nach Änderungen gilt altes Licht nur noch wenig, alte Lichtauswahl gar nicht
         if (r.scene_changed or r.lights_changed) r.settle = settle_frames;
@@ -332,16 +334,21 @@ pub const Renderer = struct {
         p.in = r.resolved[k];
         p.glow_image = r.glow[1];
         add(&passes, &n, .finish, p);
-        const t = try r.g.launch(passes[0..n]);
+        try r.g.submit(passes[0..n]);
         r.fresh = false;
         r.scene_changed = false;
         r.lights_changed = false;
         r.settle -|= 1;
+    }
+    pub fn finish(r: *Renderer) !RenderStats {
+        const t = try r.g.finish();
         return .{ .trace_ms = t[0], .filter_ms = t[1] };
     }
 
     pub fn reference(r: *Renderer, world: *const World, c: *const Camera, s: *const Settings, frames: u32) !void {
         const n = @as(usize, r.params.width) * r.params.height;
+        _ = try r.finish();
+        try r.g.sync();
         r.g.free(&r.accumulation);
         r.accumulation = try r.g.allocZero(n * 16);
         r.fresh = true;
@@ -350,7 +357,8 @@ pub const Renderer = struct {
             p.flags = gpu.flag_accumulate | gpu.flag_reset | gpu.flag_no_seed;
             p.max_history = 1;
             p.eye[3] = 0; // alles bis zum Voxel
-            _ = try r.g.launch(&.{.{ .program = .render, .width = p.width, .height = p.height, .params = p }});
+            try r.g.submit(&.{.{ .program = .render, .width = p.width, .height = p.height, .params = p }});
+            _ = try r.finish();
         }
     }
 

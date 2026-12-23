@@ -446,7 +446,7 @@ pub const Field = struct {
         try f.records_gpu.grow(f.g, @as(usize, f.records.end) * @sizeOf(Record));
         try f.g.write(f.records_gpu.ptr + @as(u64, whole.start) * @sizeOf(Record), std.mem.sliceAsBytes(records));
         try f.g.upload.reserve(f.g, boxes.len * @sizeOf(Box));
-        try f.g.write(f.g.upload.ptr, std.mem.sliceAsBytes(boxes));
+        try f.g.writeSide(f.g.upload.ptr, std.mem.sliceAsBytes(boxes));
         errdefer for (accels) |*a| f.g.freeAccel(a);
         try f.g.buildBoxes(f.g.upload.ptr, counts, accels);
         var at = whole.start;

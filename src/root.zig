@@ -102,6 +102,8 @@ fn checkSize(w: u32, h: u32) !void {
 pub export fn pyr_destroy(ctx: ?*Context) void {
     const c = ctx orelse return;
     c.g.push() catch return;
+    _ = c.g.finish() catch {};
+    c.g.sync() catch {};
     for (c.textures.items) |*t| for (t) |*i| texture.destroy(&c.g, i);
     c.textures.deinit(gpa);
     c.r.deinit();
@@ -127,6 +129,8 @@ fn resize(c: *Context, width: u32, height: u32) !void {
     try checkSize(width, height);
     try c.g.push();
     defer c.g.pop();
+    _ = try c.g.finish();
+    try c.g.sync();
     try c.r.resize(width, height);
 }
 
@@ -418,8 +422,25 @@ fn render(c: *Context, camera: *const Camera, settings: *const Settings, stats: 
     try checkCommitted(c);
     try c.g.push();
     defer c.g.pop();
-    const s = try c.r.render(&c.world, camera, settings);
+    try c.r.begin(&c.world, camera, settings);
+    const s = try c.r.finish();
     if (stats) |x| x.* = s;
+}
+pub export fn pyr_begin_render(c: *Context, camera: *const Camera, settings: ?*const Settings) c_int {
+    return result(begin(c, camera, settings orelse &.{}));
+}
+fn begin(c: *Context, camera: *const Camera, settings: *const Settings) !void {
+    try checkCommitted(c);
+    try c.g.push();
+    defer c.g.pop();
+    try c.r.begin(&c.world, camera, settings);
+}
+pub export fn pyr_finish_render(c: *Context, stats: ?*RenderStats) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    const s = c.r.finish() catch |e| return code(e);
+    if (stats) |x| x.* = s;
+    return 0;
 }
 
 pub export fn pyr_render_reference(c: *Context, camera: *const Camera, settings: ?*const Settings, frames: u32) c_int {
@@ -445,7 +466,7 @@ pub export fn pyr_read_image(c: *Context, bgra8: [*]u8, bytes: usize) c_int {
     if (bytes < pixels(c) * 4) return bad("Puffer zu klein");
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
-    return result(c.g.read(bgra8[0 .. pixels(c) * 4], c.r.image));
+    return result(c.g.readPicture(bgra8[0 .. pixels(c) * 4], c.r.image));
 }
 pub export fn pyr_image_pointer(c: *Context) u64 {
     return c.r.image;

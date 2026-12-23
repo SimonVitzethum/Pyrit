@@ -78,6 +78,7 @@ pub fn main() !void {
     p.pyr_destroy(ctx);
 
     try field();
+    try beside();
 
     ok(p.pyr_create(&.{ .cells = land, .width = w, .height = h }, &c));
     ctx = c.?;
@@ -129,6 +130,76 @@ fn classes(cam: p.Camera, out: *[w * h]u8) void {
     ok(p.pyr_render(ctx, &cam, &.{ .flags = 6, .glow = 0 }, null));
     ok(p.pyr_read_image(ctx, @ptrCast(&img), @sizeOf(@TypeOf(img))));
     for (out, 0..) |*x, i| x.* = @intCast(classify(i));
+}
+
+/// Ändern, Netze bauen und wegwerfen, während die GPU zeichnet: jedes Bild zeigt genau den Stand bei
+/// seinem Beginn, wie wenn vorher gewartet wird
+fn beside() !void {
+    const gpa = std.heap.c_allocator;
+    const frames = 60;
+    const pictures = try gpa.create([2][frames][w * h]u8);
+    defer gpa.destroy(pictures);
+    for (pictures, 0..) |*out, mode| {
+        var c: ?*p.Context = null;
+        ok(p.pyr_create(&.{ .cells = .{ 32, 32, 32 }, .width = w, .height = h }, &c));
+        ctx = c.?;
+        defer p.pyr_destroy(ctx);
+        ok(p.pyr_set_sun(ctx, &.{ 0, 1, 0 }, &.{ 0, 0, 0 }));
+        ok(p.pyr_set_environment(ctx, 64, &@as([64 * 64][4]f32, @splat(@splat(0)))));
+        var kinds: [7]u32 = @splat(0);
+        for (1..7) |i| {
+            ok(p.pyr_set_material(ctx, @intCast(i), &.{ .color = .{ @floatFromInt(@intFromBool(i % 3 == 1)), @floatFromInt(@intFromBool(i % 3 == 2)), @floatFromInt(@intFromBool(i % 3 == 0)) }, .emission = 20 }));
+            var v: [4096]u16 = undefined;
+            for (&v, 0..) |*m, q| m.* = if (i < 4 or (q * 7 + q / 16 * 3) % 11 < 4) @intCast(i) else 0;
+            ok(p.pyr_create_cell(ctx, &v, &kinds[i]));
+        }
+        ok(p.pyr_commit(ctx, null));
+        var prng = std.Random.DefaultPrng.init(9);
+        const r = prng.random();
+        var mesh: ?u32 = null;
+        var id: u32 = 0;
+        for (out, 0..) |*picture, i| {
+            const a = @as(f32, @floatFromInt(i)) * 0.1;
+            const cam = look(.{ 16 + 26 * @cos(a), 20, 16 + 26 * @sin(a) }, .{ 16, 14, 16 });
+            ok(p.pyr_begin_render(ctx, &cam, &.{ .flags = 6, .glow = 0 }));
+            if (mode == 0) ok(p.pyr_finish_render(ctx, null));
+            for (0..12) |_| {
+                var cells: [64]u32 = undefined;
+                for (&cells) |*x| x.* = if (r.boolean()) 0 else kinds[1 + r.uintLessThan(usize, 6)];
+                ok(p.pyr_set_cells(ctx, &.{ r.intRangeLessThan(i32, 0, 28), r.intRangeLessThan(i32, 0, 28), r.intRangeLessThan(i32, 0, 28) }, &.{ 4, 4, 4 }, &cells));
+            }
+            if (mesh) |m| {
+                ok(p.pyr_remove_instance(ctx, id));
+                ok(p.pyr_commit(ctx, null));
+                ok(p.pyr_set_movers(ctx, null, 0));
+                ok(p.pyr_destroy_mesh(ctx, m));
+            }
+            var facets: [200]p.Facet = undefined;
+            for (&facets) |*f| {
+                const at = V3{ r.float(f32) * 32, r.float(f32) * 32, r.float(f32) * 32 };
+                for (&f.position) |*q| q.* = at + V3{ r.float(f32) * 3, r.float(f32) * 3, r.float(f32) * 3 };
+                f.color = @splat(0);
+                f.material = 1 + r.uintLessThan(u32, 3);
+            }
+            mesh = 0;
+            ok(p.pyr_create_facet_mesh(ctx, &facets, facets.len, &mesh.?));
+            const t = [12]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+            ok(p.pyr_add_instance(ctx, mesh.?, &t, &id));
+            ok(p.pyr_commit(ctx, null));
+            ok(p.pyr_set_movers(ctx, &.{.{ .mesh = mesh.?, .id = 3, .transform = .{ 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0 } }}, 1));
+            if (mode == 1) ok(p.pyr_finish_render(ctx, null));
+            // das Bild ist fertig, auch wenn schon Neues läuft
+            ok(p.pyr_read_image(ctx, @ptrCast(&img), @sizeOf(@TypeOf(img))));
+            for (picture, 0..) |*x, k| x.* = @intCast(classify(k));
+        }
+    }
+    var wrong: usize = 0;
+    var changed: usize = 0;
+    for (0..frames) |i| for (pictures[0][i], pictures[1][i], pictures[0][i -| 1]) |a, b, c| {
+        wrong += @intFromBool(a != b);
+        changed += @intFromBool(a != c);
+    };
+    report("Ändern neben dem Zeichnen wie nacheinander", wrong == 0 and changed > w * h, "{d} Pixel anders", .{wrong});
 }
 
 /// Dieselbe Landschaft als Netz, als Feld und als Feld mit Dreiecken davor: die Bilder müssen gleich

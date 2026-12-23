@@ -254,6 +254,12 @@ int pyr_commit(PyrContext *ctx, PyrCommitStats *stats);
 int pyr_commit_within(PyrContext *ctx, float ms, int show, PyrCommitStats *stats);
 int pyr_render(PyrContext *ctx, const PyrCamera *camera, const PyrSettings *settings,
                PyrRenderStats *stats);                                  /* settings, stats may be NULL */
+/* The same in two steps, so that the CPU works while the GPU draws. Between them everything else may
+ * be called: edits, commits, pyr_follow, pyr_set_movers. The picture shows the state at
+ * pyr_begin_render, all that follows counts from the next one. pyr_begin_render finishes a picture
+ * that nobody has waited for. */
+int pyr_begin_render(PyrContext *ctx, const PyrCamera *camera, const PyrSettings *settings);
+int pyr_finish_render(PyrContext *ctx, PyrRenderStats *stats);
 /* Unfiltered average of `frames` independent frames, for checking the renderer. */
 int pyr_render_reference(PyrContext *ctx, const PyrCamera *camera, const PyrSettings *settings, uint32_t frames);
 /* Light on visible surfaces, without albedo and direct sun: 3 floats per pixel. */
