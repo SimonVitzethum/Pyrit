@@ -87,6 +87,15 @@ int pyr_resize(PyrContext *ctx, uint32_t width, uint32_t height);
 /* index 1..255 */
 int pyr_set_material(PyrContext *ctx, uint32_t index, const PyrMaterial *material);
 
+/* Texture for a material, after pyr_set_material; one tile per world unit. faces: 1 sides,
+ * 2 top, 4 bottom, added up. size: power of two, 4..4096. color: sRGB, alpha unused; its mean
+ * becomes the colour of the material. surface may be NULL: normal x, normal y (128 = flat, y
+ * pointing down the image), roughness, reflectance (below 230: at right angles, 255 = 1; from
+ * 230: metal). Smooth surfaces and metals mirror their surroundings. Stored as BC7 with mipmaps:
+ * 1.33 bytes per pixel and image. */
+int pyr_set_texture(PyrContext *ctx, uint32_t material, uint32_t faces, uint32_t size,
+                    const uint8_t *color, const uint8_t *surface);
+
 /* Registers 16^3 voxels (x + 16*(y + 16*z)); equal content yields equal storage. Handle 0 = empty cell. */
 int pyr_create_cell(PyrContext *ctx, const uint8_t voxels[4096], uint32_t *cell);
 /* A cell of any shape: a triangle mesh inside 0..1 on each axis, arguments as in

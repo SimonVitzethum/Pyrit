@@ -15,6 +15,8 @@ No graphics API: Pyrit talks to CUDA and OptiX in the driver and hands back an i
 - **Round shapes without triangles.** Spheres, and segments with a round cross-section whose
   radius may taper: hair, wires, branches, spikes (`pyr_create_round_mesh`,
   `pyr_create_round_shape`). RTX 50 cards intersect both in hardware.
+- **Textures with PBR maps** on voxels: colour, normal, roughness and reflectance or metal, one
+  tile per unit, separate for sides, top and bottom (`pyr_set_texture`), kept as BC7 with mipmaps.
 - **HashDAG storage.** Equal parts of the world are stored once. The demo world,
   8192 x 2048 x 8192 voxels, takes 54 MB.
 - **Edits at run time**, from single voxels to large boxes, plus moving meshes.
@@ -75,6 +77,32 @@ Nsight Systems at 20 kHz, last 1.6 s of continuous rendering, mean throughput of
 
 The image passes, a quarter of the frame, trace no rays. While tracing, the shader registers are
 83 to 86 % taken, so few more rays fit in flight, and 15 of 32 lanes per warp are active.
+
+### Minecraft worlds
+
+`bench/minecraft/world.py` turns part of a saved world (any overworld with 384 blocks of
+height) and a LabPBR resource pack into a scene: block models as voxels, leaves and plants with
+their holes, torches and lava as lights. Then `pyrit-demo --minecraft file --texture 1024`.
+Measured with a generated jungle world and all 255 materials filled from a 64 pixel pack,
+722 to 876 images enlarged to the size given, with grain added so that no mipmap level is
+empty. 1920 x 1080, 480 frames of flight over the whole area:
+
+| Chunks | Textures | mean | p99 | max | GPU memory in use |
+|---|---|---|---|---|---|
+| 512 | none | 4.2 ms | 5.7 | 5.8 | 1.2 GB |
+| 512 | 512² | 4.8 ms | 6.4 | 7.5 | 1.5 GB |
+| 512 | 1024² | 4.8 ms | 6.3 | 7.4 | 2.9 GB |
+| 512 | 2048² | 4.8 ms | 6.3 | 7.2 | 6.4 GB |
+| 1024 | none | 4.3 ms | 5.7 | 5.8 | |
+| 1024 | 1024² | 4.9 ms | 6.2 | 6.4 | 3.0 GB |
+| 4096 | none | 4.0 ms | 5.9 | 6.1 | 2.6 GB |
+| 4096 | 1024² | 4.6 ms | 6.8 | 7.1 | 3.9 GB |
+
+The size of the textures does not show in the time, having them does: 0.6 ms, half of it for
+the mirror rays of smooth surfaces and metals. Edits do depend on the size of the world: a block takes
+1.3, 2.6 and 5.8 ms (median) with 512, 1024 and 4096 chunks, a ball of 268,000 voxels 11, 9 and
+35 ms, at worst 46. Compressing 876 images takes 33 s at 1024² and 130 s at 2048²,
+on one core and at every start; nothing is cached.
 
 ### Against other renderers, look
 
@@ -193,6 +221,10 @@ Running out of memory must not take the desktop down with it:
   light from the cell average.
 - Moving images keep about 94 % of the edge contrast of a still one.
 - At most 31 point lights per 16³-unit region; light reaches 14 units.
+- Textures: seen directly only, light bouncing off or mirrored shows a material's mean colour.
+  Height maps are ignored (no parallax), rough reflections are sharp but fade out, normal maps
+  do not bend the indirect light. Voxels have 255 materials; 4096 chunks of the test world
+  would need about 120 more, which got the nearest colour.
 - Transparency is limited to water. NVIDIA only. The window demo is Wayland only.
 
 The previous renderer (streaming, LOD, DLSS, animation) is in the Git history at

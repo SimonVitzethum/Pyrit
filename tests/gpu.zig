@@ -72,6 +72,11 @@ pub fn main() !void {
     try voxels();
     p.pyr_destroy(ctx);
 
+    ok(p.pyr_create(&.{ .cells = .{ 32, 32, 32 }, .width = w, .height = h }, &c));
+    ctx = c.?;
+    textures();
+    p.pyr_destroy(ctx);
+
     ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &c));
     ctx = c.?;
     try shapes();
@@ -202,6 +207,58 @@ fn voxels() !void {
     ok(p.pyr_commit(ctx, &st));
     report("Welt geleert", mismatch(look(.{ -20, 30, -20 }, center)) == 0 and st.instances == 0 and st.triangles == 0 and st.gpu_bytes == 0, "{d} Instanzen, {d} Dreiecke, {d} Bytes", .{ st.instances, st.triangles, st.gpu_bytes });
     report("Grenzen", p.pyr_set_voxels(ctx, &.{.{ .x = -1, .y = 0, .z = 0, .material = 1 }}, 1) == 2 and p.pyr_remove_instance(ctx, 5) == 2, "\"{s}\"", .{p.pyr_error()});
+}
+
+/// Ein leuchtender Block, je Seite in vier Felder geteilt: liegt jedes Feld, wo es soll?
+fn textures() void {
+    ok(p.pyr_set_sun(ctx, &.{ 0, 1, 0 }, &.{ 0, 0, 0 }));
+    ok(p.pyr_set_material(ctx, 1, &.{ .color = .{ 1, 1, 1 }, .emission = 2 }));
+    // Klasse je Feld (oben links, oben rechts, unten links, unten rechts) für Seiten, oben, unten
+    const want = [3][4]u32{ .{ 1, 2, 3, 1 }, .{ 2, 3, 3, 1 }, .{ 3, 1, 2, 2 } };
+    const n = 64;
+    var pixels: [n * n][4]u8 = undefined;
+    for (want, 0..) |fields, k| {
+        for (&pixels, 0..) |*q, i| {
+            q.* = @splat(0);
+            q[fields[i % n / (n / 2) + 2 * (i / n / (n / 2))] - 1] = 255;
+        }
+        ok(p.pyr_set_texture(ctx, 1, @as(u32, 1) << @intCast(k), n, &pixels, null));
+    }
+    std.debug.assert(p.pyr_set_texture(ctx, 1, 8, n, &pixels, null) == 2);
+    std.debug.assert(p.pyr_set_texture(ctx, 1, 1, 48, &pixels, null) == 2);
+    var cell: u32 = 0;
+    const v: [4096]u8 = @splat(1);
+    ok(p.pyr_create_cell(ctx, &v, &cell));
+    ok(p.pyr_set_cells(ctx, &.{ 16, 16, 16 }, &.{ 1, 1, 1 }, &.{cell}));
+    ok(p.pyr_commit(ctx, null));
+    var seen: usize = 0;
+    var wrong: usize = 0;
+    for ([_]V3{ .{ 1.6, 1.4, 1.2 }, .{ -1.5, -1.3, -1.1 }, .{ -1.2, 1.5, 1.4 }, .{ 1.3, -1.6, -1.4 } }) |from| {
+        const cam = look(V3{ 16.5, 16.5, 16.5 } + from, .{ 16.5, 16.5, 16.5 });
+        for (0..4) |_| ok(p.pyr_render(ctx, &cam, &.{ .flags = 6, .glow = 0 }, null));
+        ok(p.pyr_read_image(ctx, @ptrCast(&img), @sizeOf(@TypeOf(img))));
+        const f = norm(cam.forward);
+        const right = norm(cross(f, cam.up));
+        const up = cross(right, f);
+        const t = @tan(cam.fov_y / 2);
+        for (0..h) |y| for (0..w) |x| {
+            const a = ((@as(f32, @floatFromInt(x)) + 0.5) / w * 2 - 1) * t * w / h;
+            const b = (1 - (@as(f32, @floatFromInt(y)) + 0.5) / h * 2) * t;
+            const d: V3 = f + right * @as(V3, @splat(a)) + up * @as(V3, @splat(b));
+            const e: V3 = cam.eye;
+            const near: [3]f32 = (@select(f32, d > @as(V3, @splat(0)), @as(V3, @splat(16)), @as(V3, @splat(17))) - e) / d;
+            const axis = std.mem.indexOfMax(f32, &near);
+            const at: [3]f32 = e + d * @as(V3, @splat(near[axis])) - @as(V3, @splat(16));
+            const face: usize = if (axis != 1) 0 else if (d[1] < 0) 1 else 2;
+            const tu = if (axis == 0) at[2] else at[0];
+            const tv = if (axis == 1) at[2] else 1 - at[1];
+            // Ränder und Mittellinien auslassen: dort mischen sich die Farben
+            if (@abs(@abs(tu - 0.5) - 0.25) > 0.18 or @abs(@abs(tv - 0.5) - 0.25) > 0.18) continue;
+            seen += 1;
+            wrong += @intFromBool(classify(y * w + x) != want[face][@as(usize, @intFromBool(tu > 0.5)) + 2 * @as(usize, @intFromBool(tv > 0.5))]);
+        };
+    }
+    report("Texturen auf allen sechs Seiten", wrong == 0 and seen > 10000, "{d} von {d} Pixeln falsch", .{ wrong, seen });
 }
 
 fn sphere(list: *std.ArrayList([3]f32), t: ?*const [12]f32) !void {

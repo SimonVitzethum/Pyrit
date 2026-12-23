@@ -15,6 +15,50 @@ pub const jit_error_log_buffer: c_int = 5;
 pub const jit_error_log_buffer_size: c_int = 6;
 
 /// Feldnamen = exportierte Symbolnamen
+pub const CUarray = ?*opaque {};
+pub const CUmipmappedArray = ?*opaque {};
+pub const ArrayDescriptor = extern struct { width: usize, height: usize, depth: usize = 0, format: c_int, channels: c_uint, flags: c_uint = 0 };
+pub const format_bc7: c_int = 0x9d;
+pub const format_bc7_srgb: c_int = 0x9e;
+/// Speicherarten: 1 Host, 3 Array
+pub const Copy2D = extern struct {
+    src_x: usize = 0,
+    src_y: usize = 0,
+    src_type: c_int,
+    src_host: ?*const anyopaque = null,
+    src_device: CUdeviceptr = 0,
+    src_array: CUarray = null,
+    src_pitch: usize = 0,
+    dst_x: usize = 0,
+    dst_y: usize = 0,
+    dst_type: c_int,
+    dst_host: ?*anyopaque = null,
+    dst_device: CUdeviceptr = 0,
+    dst_array: CUarray = null,
+    dst_pitch: usize = 0,
+    width_bytes: usize,
+    height: usize,
+};
+pub const ResourceDescriptor = extern struct { kind: c_int = 1, array: CUmipmappedArray, reserved: [30]c_int = @splat(0), flags: c_uint = 0 };
+/// Kacheln, linear zwischen Pixeln und Stufen
+pub const TextureDescriptor = extern struct {
+    address: [3]c_int = .{ 0, 0, 0 },
+    filter: c_int = 1,
+    flags: c_uint,
+    anisotropy: c_uint = 8,
+    mip_filter: c_int = 1,
+    bias: f32 = 0,
+    min_level: f32 = 0,
+    max_level: f32,
+    border: [4]f32 = @splat(0),
+    reserved: [12]c_int = @splat(0),
+};
+pub const texture_normalized: c_uint = 2;
+pub const texture_srgb: c_uint = 0x10;
+comptime {
+    @import("std").debug.assert(@sizeOf(ResourceDescriptor) == 144 and @sizeOf(TextureDescriptor) == 104 and @sizeOf(Copy2D) == 128 and @sizeOf(ArrayDescriptor) == 40);
+}
+
 pub const Driver = struct {
     cuInit: *const fn (c_uint) callconv(.c) CUresult,
     cuGetErrorString: *const fn (CUresult, *?[*:0]const u8) callconv(.c) CUresult,
@@ -38,6 +82,12 @@ pub const Driver = struct {
     cuEventRecord: *const fn (CUevent, CUstream) callconv(.c) CUresult,
     cuEventSynchronize: *const fn (CUevent) callconv(.c) CUresult,
     cuEventElapsedTime: *const fn (*f32, CUevent, CUevent) callconv(.c) CUresult,
+    cuMipmappedArrayCreate: *const fn (*CUmipmappedArray, *const ArrayDescriptor, c_uint) callconv(.c) CUresult,
+    cuMipmappedArrayGetLevel: *const fn (*CUarray, CUmipmappedArray, c_uint) callconv(.c) CUresult,
+    cuMipmappedArrayDestroy: *const fn (CUmipmappedArray) callconv(.c) CUresult,
+    cuMemcpy2D_v2: *const fn (*const Copy2D) callconv(.c) CUresult,
+    cuTexObjectCreate: *const fn (*u64, *const ResourceDescriptor, *const TextureDescriptor, ?*const anyopaque) callconv(.c) CUresult,
+    cuTexObjectDestroy: *const fn (u64) callconv(.c) CUresult,
     cuModuleLoadDataEx: *const fn (*CUmodule, [*]const u8, c_uint, [*]const c_int, [*]const ?*anyopaque) callconv(.c) CUresult,
     cuModuleUnload: *const fn (CUmodule) callconv(.c) CUresult,
     cuModuleGetFunction: *const fn (*CUfunction, CUmodule, [*:0]const u8) callconv(.c) CUresult,

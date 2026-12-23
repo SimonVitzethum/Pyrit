@@ -383,11 +383,44 @@
     fma.rn.f32 f_, tsum, 0.012, 1.0;  rcp.approx.f32 f_, f_;  mul.f32 gx, gx, f_;  mul.f32 gz, gz, f_; \
     neg.f32 nx, gx;  mov.f32 ny, 1.0;  neg.f32 nz, gz;  NORMALIZE(nx, ny, nz) }
 
+// light arriving along d at o -> (gr, gg, gb); GLITTER: strength of the sun's own mirror image
+#define REFLECTION(GLITTER) { \
+    CLOSEST(1) \
+    @hit bra MIRHIT; \
+    SKYMAP(gr, gg, gb, r3, dx, dy, dz) \
+    CV3(qx, qy, qz, P_SUN)  DOT(r0, dx, dy, dz, qx, qy, qz) \
+    sub.f32 r0, r0, 0.9994;  mul.f32 r0, r0, 2500.0;  max.f32 r0, r0, 0.0;  min.f32 r0, r0, 1.0;  mul.f32 r0, r0, r0;  mul.f32 r0, r0, r3;  mul.f32 r0, r0, GLITTER; \
+    fma.rn.f32 gr, r0, scr, gr;  fma.rn.f32 gg, r0, scg, gg;  fma.rn.f32 gb, r0, scb, gb; \
+    bra MIRDONE; \
+MIRHIT: \
+    mov.f32 r4, th; \
+    MATERIAL \
+    LIFT \
+    max.f32 r0, aw, 0.0;  add.f32 r0, r0, 0.0; \
+    mul.f32 gr, ar, r0;  mul.f32 gg, ag, r0;  mul.f32 gb, ab, r0; \
+    CACHEFIND(sl1, ck1, f1, cn1, c2r, c2g, c2b, c2v) \
+    @f1 bra MIRLIT; \
+    SKYLOW(c2r, c2g, c2b, nx, ny, nz)  mul.f32 c2r, c2r, 0.5;  mul.f32 c2g, c2g, 0.5;  mul.f32 c2b, c2b, 0.5; \
+MIRLIT: \
+    DOT(r3, nx, ny, nz, sx, sy, sz) \
+    setp.le.f32 p, r3, 0.0; \
+    @p bra MIRSHADE; \
+    SHADOW(ox, oy, oz, sx, sy, sz, 1e5) \
+    @!vis bra MIRSHADE; \
+    fma.rn.f32 c2r, r3, scr, c2r;  fma.rn.f32 c2g, r3, scg, c2g;  fma.rn.f32 c2b, r3, scb, c2b; \
+MIRSHADE: \
+    fma.rn.f32 gr, ar, c2r, gr;  fma.rn.f32 gg, ag, c2g, gg;  fma.rn.f32 gb, ab, c2b, gb; \
+    FOG(r3, r4, dy) \
+    max.f32 r4, dy, 0.03;  SKYLOW(r0, r1, r2, dx, r4, dz)  sub.f32 r4, 1.0, r3; \
+    mul.f32 gr, gr, r3;  fma.rn.f32 gr, r0, r4, gr;  mul.f32 gg, gg, r3;  fma.rn.f32 gg, r1, r4, gg;  mul.f32 gb, gb, r3;  fma.rn.f32 gb, r2, r4, gb; \
+  MIRDONE: }
+
 #ifndef IMAGE
 ENTRY(render)
 {
     .reg .u32 num;
     .reg .f32 sns, sdist, hv, hd, hn;                      // sun: n.s, distance to what blocks it, history
+    .reg .f32 pnl, spr, spg, spb;                          // textured: n.s of the bent normal, glint of the sun
     .reg .pred fresh;
     .reg .u32 px, py, pw, ph, pix, rng, nq, nid0, trimat, mat, alb8, nmir, sel, b, nb, flags, tu, ncand, w0, w1, rm, ppi, mask0;
     .reg .u32 ck0, cn0, ck1, cn1, ck2, cn2, wet;
@@ -512,35 +545,7 @@ CALM:
     mul.f32 r0, r0, -2.0;
     fma.rn.f32 dx, nx, r0, dx;  fma.rn.f32 dy, ny, r0, dy;  fma.rn.f32 dz, nz, r0, dz;  max.f32 dy, dy, 5e-3;  NORMALIZE(dx, dy, dz)
     add.f32 oy, oy, 2e-3;
-    CLOSEST(1)
-    @hit bra MIRHIT;
-    SKYMAP(gr, gg, gb, r3, dx, dy, dz)
-    CV3(qx, qy, qz, P_SUN)  DOT(r0, dx, dy, dz, qx, qy, qz)          // glitter of the sun on the waves
-    sub.f32 r0, r0, 0.9994;  mul.f32 r0, r0, 2500.0;  max.f32 r0, r0, 0.0;  min.f32 r0, r0, 1.0;  mul.f32 r0, r0, r0;  mul.f32 r0, r0, r3;  mul.f32 r0, r0, 14.0;
-    fma.rn.f32 gr, r0, scr, gr;  fma.rn.f32 gg, r0, scg, gg;  fma.rn.f32 gb, r0, scb, gb;
-    bra MIRDONE;
-MIRHIT:
-    mov.f32 r4, th;
-    MATERIAL
-    LIFT
-    max.f32 r0, aw, 0.0;  add.f32 r0, r0, 0.0;
-    mul.f32 gr, ar, r0;  mul.f32 gg, ag, r0;  mul.f32 gb, ab, r0;
-    CACHEFIND(sl1, ck1, f1, cn1, c2r, c2g, c2b, c2v)
-    @f1 bra MIRLIT;
-    SKYLOW(c2r, c2g, c2b, nx, ny, nz)  mul.f32 c2r, c2r, 0.5;  mul.f32 c2g, c2g, 0.5;  mul.f32 c2b, c2b, 0.5;
-MIRLIT:
-    DOT(r3, nx, ny, nz, sx, sy, sz)
-    setp.le.f32 p, r3, 0.0;
-    @p bra MIRSHADE;
-    SHADOW(ox, oy, oz, sx, sy, sz, 1e5)
-    @!vis bra MIRSHADE;
-    fma.rn.f32 c2r, r3, scr, c2r;  fma.rn.f32 c2g, r3, scg, c2g;  fma.rn.f32 c2b, r3, scb, c2b;
-MIRSHADE:
-    fma.rn.f32 gr, ar, c2r, gr;  fma.rn.f32 gg, ag, c2g, gg;  fma.rn.f32 gb, ab, c2b, gb;
-    FOG(r3, r4, dy)
-    max.f32 r4, dy, 0.03;  SKYLOW(r0, r1, r2, dx, r4, dz)  sub.f32 r4, 1.0, r3;
-    mul.f32 gr, gr, r3;  fma.rn.f32 gr, r0, r4, gr;  mul.f32 gg, gg, r3;  fma.rn.f32 gg, r1, r4, gg;  mul.f32 gb, gb, r3;  fma.rn.f32 gb, r2, r4, gb;
-MIRDONE:
+    REFLECTION(14.0)
     mul.f32 r0, F, mr;  fma.rn.f32 er, r0, gr, er;  mul.f32 r0, F, mg;  fma.rn.f32 eg, r0, gg, eg;  mul.f32 r0, F, mb;  fma.rn.f32 eb, r0, gb, eb;
     sub.f32 r0, 1.0, F;  mul.f32 mr, mr, r0;  mul.f32 mg, mg, r0;  mul.f32 mb, mb, r0;
     mov.f32 dx, ex;  mov.f32 dy, ey;  mov.f32 dz, ez;
@@ -550,6 +555,76 @@ MIRDONE:
     bra PRIM;
 SOLID:
     LIFT
+#ifdef TEXTURES                                               // a kernel of its own: untextured worlds are 0.6 ms faster without
+    // ---------------- textures: one tile per unit on the plane the surface faces, seen through the
+    // footprint of the pixel. Surface map: normal x y, roughness, reflectance (from 230/255: metal).
+    // The normal bends sun and mirror image, not the filtered light.
+    mov.f32 pnl, -1.0;  mov.f32 spr, 0.0;  mov.f32 spg, 0.0;  mov.f32 spb, 0.0;
+    {
+        .reg .u64 ta, tc, ts;
+        .reg .u32 fc;
+        .reg .pred q, level, xs, metal;
+        .reg .f32 s, t, ds, dt, w, l, co, a0, a1, b0, b1, bx, by, bz, rough, f0, fr, fg, fb, nv, nl, nh, k, a2, hx, hy, hz;
+        CP(ta, P_PAL)  add.u64 ta, ta, 4096;  mad.wide.u32 ta, mat, 48, ta;
+        setp.gt.f32 q, ny, 0.5;  selp.u32 fc, 1, 0, q;  setp.lt.f32 q, ny, -0.5;  selp.u32 fc, 2, fc, q;
+        mad.wide.u32 ta, fc, 16, ta;  ld.global.v2.u64 {tc, ts}, [ta];
+        setp.eq.u64 q, tc, 0;  @q bra TEXEND;
+        setp.ne.u32 level, fc, 0;  abs.f32 s, nx;  abs.f32 t, nz;  setp.gt.f32 xs, s, t;
+        selp.f32 s, oz, ox, xs;  selp.f32 ds, dz, dx, xs;  neg.f32 t, oy;  neg.f32 dt, dy;
+        selp.f32 s, ox, s, level;  selp.f32 ds, dx, ds, level;  selp.f32 t, oz, t, level;  selp.f32 dt, dz, dt, level;
+        CV3(bx, by, bz, P_U)  DOT(w, bx, by, bz, bx, by, bz)  sqrt.approx.f32 w, w;  cvt.rn.f32.u32 l, pw;  div.approx.f32 w, w, l;
+        mul.f32 w, w, 1.4;  mul.f32 w, w, tsum;                      // 0.7 pixels: the resolve pass averages the rest
+        DOT(co, dx, dy, dz, nx, ny, nz)  neg.f32 co, co;  max.f32 co, co, 0.05;  rcp.approx.f32 co, co;
+        mul.f32 l, ds, ds;  fma.rn.f32 l, dt, dt, l;  add.f32 l, l, 1e-8;  rsqrt.approx.f32 l, l;  mul.f32 l, l, w;
+        mul.f32 b1, ds, l;  mul.f32 b0, dt, l;  neg.f32 b0, b0;  mul.f32 l, l, co;  mul.f32 a0, ds, l;  mul.f32 a1, dt, l;
+        tex.grad.2d.v4.f32.f32 {ar, ag, ab, k}, [tc, {s, t}], {a0, a1}, {b0, b1};
+        setp.eq.u64 q, ts, 0;  @q bra TEXEND;
+        tex.grad.2d.v4.f32.f32 {ds, dt, rough, f0}, [ts, {s, t}], {a0, a1}, {b0, b1};
+        fma.rn.f32 ds, ds, 2.0, -1.0;  fma.rn.f32 dt, dt, 2.0, -1.0;
+        mul.f32 l, ds, ds;  fma.rn.f32 l, dt, dt, l;  sub.f32 l, 1.0, l;  max.f32 l, l, 0.05;  sqrt.approx.f32 l, l;
+        mul.f32 bx, nx, l;  mul.f32 by, ny, l;  mul.f32 bz, nz, l;
+        not.pred q, level;  and.pred xs, xs, q;
+        @xs add.f32 bz, bz, ds;  @!xs add.f32 bx, bx, ds;  @level add.f32 bz, bz, dt;  @!level sub.f32 by, by, dt;
+        NORMALIZE(bx, by, bz)
+        setp.gt.f32 metal, f0, 0.9;
+        selp.f32 fr, ar, f0, metal;  selp.f32 fg, ag, f0, metal;  selp.f32 fb, ab, f0, metal;
+        DOT(nv, dx, dy, dz, bx, by, bz)  neg.f32 nv, nv;  max.f32 nv, nv, 0.05;
+        // sun: GGX, in units of the diffuse light (pi cancels)
+        DOT(nl, bx, by, bz, sx, sy, sz)  max.f32 nl, nl, 0.0;  mov.f32 pnl, nl;
+        sub.f32 hx, sx, dx;  sub.f32 hy, sy, dy;  sub.f32 hz, sz, dz;  NORMALIZE(hx, hy, hz)
+        DOT(nh, bx, by, bz, hx, hy, hz)  max.f32 nh, nh, 0.0;  DOT(k, sx, sy, sz, hx, hy, hz)  max.f32 k, k, 0.0;
+        sub.f32 k, 1.0, k;  mul.f32 l, k, k;  mul.f32 l, l, l;  mul.f32 k, k, l;                      // Fresnel
+        mul.f32 a0, rough, rough;  max.f32 a0, a0, 0.02;  mul.f32 a2, a0, a0;
+        mul.f32 l, nh, nh;  add.f32 w, a2, -1.0;  fma.rn.f32 l, l, w, 1.0;  mul.f32 l, l, l;  max.f32 l, l, 1e-7;  div.approx.f32 w, a2, l;
+        mul.f32 l, nl, nv;  add.f32 l, l, l;  add.f32 t, nl, nv;  sub.f32 t, t, l;  fma.rn.f32 l, t, a0, l;  add.f32 l, l, 1e-4;
+        div.approx.f32 l, 0.5, l;  mul.f32 w, w, l;  mul.f32 w, w, nl;  min.f32 w, w, 20.0;
+        sub.f32 l, 1.0, fr;  fma.rn.f32 l, l, k, fr;  mul.f32 l, l, w;  mul.f32 l, l, mr;  mul.f32 spr, l, scr;
+        sub.f32 l, 1.0, fg;  fma.rn.f32 l, l, k, fg;  mul.f32 l, l, w;  mul.f32 l, l, mg;  mul.f32 spg, l, scg;
+        sub.f32 l, 1.0, fb;  fma.rn.f32 l, l, k, fb;  mul.f32 l, l, w;  mul.f32 l, l, mb;  mul.f32 spb, l, scb;
+        // surroundings: a mirror ray, fading out as the surface gets rough; rough stone does without
+        fma.rn.f32 w, rough, -2.2222222, 1.0;  max.f32 w, w, 0.0;  selp.f32 w, 1.0, w, metal;
+        setp.lt.f32 q, w, 0.1;  setp.gt.or.u32 q, nmir, 0, q;  @q bra TEXEND;
+        sub.f32 k, 1.0, nv;  mul.f32 l, k, k;  mul.f32 l, l, l;  mul.f32 k, k, l;  sub.f32 l, 1.0, rough;
+        max.f32 t, l, fr;  sub.f32 t, t, fr;  fma.rn.f32 fr, t, k, fr;  mul.f32 fr, fr, w;
+        max.f32 t, l, fg;  sub.f32 t, t, fg;  fma.rn.f32 fg, t, k, fg;  mul.f32 fg, fg, w;
+        max.f32 t, l, fb;  sub.f32 t, t, fb;  fma.rn.f32 fb, t, k, fb;  mul.f32 fb, fb, w;
+        @metal mov.f32 ar, 0.0;  @metal mov.f32 ag, 0.0;  @metal mov.f32 ab, 0.0;
+        {
+            .reg .f32 kx, ky, kz, lx, ly, lz, mx, my, mz_, kr, kg, kb, kw;
+            mov.f32 kx, ox;  mov.f32 ky, oy;  mov.f32 kz, oz;  mov.f32 lx, dx;  mov.f32 ly, dy;  mov.f32 lz, dz;
+            mov.f32 mx, nx;  mov.f32 my, ny;  mov.f32 mz_, nz;  mov.f32 kr, ar;  mov.f32 kg, ag;  mov.f32 kb, ab;  mov.f32 kw, aw;
+            DOT(l, dx, dy, dz, bx, by, bz)  mul.f32 l, l, -2.0;
+            fma.rn.f32 dx, bx, l, dx;  fma.rn.f32 dy, by, l, dy;  fma.rn.f32 dz, bz, l, dz;
+            DOT(l, dx, dy, dz, nx, ny, nz)  sub.f32 l, 0.02, l;  max.f32 l, l, 0.0;
+            fma.rn.f32 dx, nx, l, dx;  fma.rn.f32 dy, ny, l, dy;  fma.rn.f32 dz, nz, l, dz;  NORMALIZE(dx, dy, dz)
+            REFLECTION(0.0)
+            mul.f32 l, fr, mr;  fma.rn.f32 er, l, gr, er;  mul.f32 l, fg, mg;  fma.rn.f32 eg, l, gg, eg;  mul.f32 l, fb, mb;  fma.rn.f32 eb, l, gb, eb;
+            mov.f32 ox, kx;  mov.f32 oy, ky;  mov.f32 oz, kz;  mov.f32 dx, lx;  mov.f32 dy, ly;  mov.f32 dz, lz;
+            mov.f32 nx, mx;  mov.f32 ny, my;  mov.f32 nz, mz_;  mov.f32 ar, kr;  mov.f32 ag, kg;  mov.f32 ab, kb;  mov.f32 aw, kw;
+        }
+      TEXEND:
+    }
+#endif
     // ---------------- guides, emission, fog
     mov.u32 nid0, nmir;  setp.gt.f32 p, mz, 0.0;  @p or.b32 nid0, nid0, 16;
     OCT8(nq, nx, ny, nz)
@@ -562,8 +637,14 @@ SOLID:
     setp.le.f32 p, r3, 0.0;
     @p bra NOSUN;
     mov.f32 sns, r3;
+#ifdef TEXTURES
+    setp.ge.f32 p, pnl, 0.0;  @p mov.f32 sns, pnl;
+#endif
     SHADOW(ox, oy, oz, sx, sy, sz, 1e5)
     selp.f32 sv0, 1.0, 0.0, vis;
+#ifdef TEXTURES
+    fma.rn.f32 er, spr, sv0, er;  fma.rn.f32 eg, spg, sv0, eg;  fma.rn.f32 eb, spb, sv0, eb;
+#endif
     @vis bra NOSUN;
     call (sdist), _optix_hitobject_get_ray_tmax, ();
 NOSUN:

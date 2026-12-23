@@ -6,6 +6,9 @@
 //!                                       oder --view x,h,z,Richtung,Neigung (h über Grund)
 //!                                       --move s fährt s Einheiten je Bild seitwärts
 //!   zig build demo -- --shapes datei     Szene aus bench/look/shapes.py statt der Landschaft
+//!   zig build demo -- --minecraft datei --texture 512
+//!                                       Ausschnitt aus bench/minecraft/world.py, Texturen mit
+//!                                       512x512 Pixeln je Block (0: nur Farben)
 //!   Weitere Optionen: --size 1920x1080, --frames 480
 //!
 //! Steuerung: W/A/S/D fliegen, Leertaste hoch, Umschalt runter, Strg schneller,
@@ -17,6 +20,7 @@ const p = @import("pyrit");
 const wl = @import("wayland.zig");
 const win = @import("window.zig");
 const worldm = @import("world.zig");
+const minecraft = @import("minecraft.zig");
 const check = worldm.check;
 const print = std.debug.print;
 
@@ -25,7 +29,7 @@ fn now() f64 {
     return @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).toNanoseconds())) / 1e6;
 }
 
-const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null, at: f32 = 0.75, view: ?[5]f32 = null, move: f32 = 0, region: i32 = 0, spin: bool = false, dump: ?[]const u8 = null, shapes: ?[]const u8 = null };
+const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null, at: f32 = 0.75, view: ?[5]f32 = null, move: f32 = 0, region: i32 = 0, spin: bool = false, dump: ?[]const u8 = null, shapes: ?[]const u8 = null, minecraft: ?[]const u8 = null, texture: u32 = 512 };
 
 fn parse(args: []const [:0]const u8) !Options {
     var o = Options{};
@@ -62,6 +66,10 @@ fn parse(args: []const [:0]const u8) !Options {
         } else if (std.mem.eql(u8, a, "--shapes")) {
             o.shapes = args[i];
             worldm.plain = true;
+        } else if (std.mem.eql(u8, a, "--minecraft")) {
+            o.minecraft = args[i];
+        } else if (std.mem.eql(u8, a, "--texture")) {
+            o.texture = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, a, "--export")) {
             o.dump = args[i];
         } else if (std.mem.eql(u8, a, "--move")) {
@@ -89,16 +97,19 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     };
     var c: ?*p.Context = null;
-    try check(p.pyr_create(&.{ .cells = .{ worldm.size[0], worldm.size[1], worldm.size[2] }, .width = o.width, .height = o.height }, &c));
+    const t0 = now();
+    const file: ?minecraft.File = if (o.minecraft) |path| try .open(init.gpa, path) else null;
+    defer if (file) |f| init.gpa.free(f.data);
+    const size: [3]u32 = @bitCast(if (file) |f| f.size() else worldm.size);
+    try check(p.pyr_create(&.{ .cells = .{ size[0], size[1], size[2] }, .width = o.width, .height = o.height }, &c));
     const ctx = c.?;
     defer p.pyr_destroy(ctx);
-    const t0 = now();
-    var world = if (o.shapes) |path| try worldm.World.shapes(init.gpa, ctx, path) else try worldm.World.build(init.gpa, ctx, o.region, o.dump);
+    var world = if (file) |f| try minecraft.load(init.gpa, ctx, f, o.texture) else if (o.shapes) |path| try worldm.World.shapes(init.gpa, ctx, path) else try worldm.World.build(init.gpa, ctx, o.region, o.dump);
     defer world.deinit();
     const t1 = now();
     var st: p.CommitStats = undefined;
     try check(p.pyr_commit(ctx, &st));
-    print("Welt {d}x{d}x{d} Voxel, {d} Lichter: erzeugt in {d:.0} ms, auf der GPU in {d:.0} ms\n", .{ worldm.size[0] * 16, worldm.size[1] * 16, worldm.size[2] * 16, world.lights.items.len, t1 - t0, st.ms });
+    print("Welt {d}x{d}x{d} Voxel, {d} Lichter: erzeugt in {d:.0} ms, auf der GPU in {d:.0} ms\n", .{ size[0] * 16, size[1] * 16, size[2] * 16, world.lights.items.len, t1 - t0, st.ms });
     print("HashDAG {d:.1} MB, {d} Abschnitte, {d} Dreiecke, {d} Instanzen, RT-Strukturen {d:.0} MB\n", .{ mb(st.dag_bytes), st.sections, st.triangles, st.instances, mb(st.gpu_bytes) });
     if (o.bench) try bench(init.gpa, ctx, &world, o);
     if (o.out) |path| try picture(init.gpa, ctx, &world, o, path);
@@ -113,6 +124,14 @@ const V3 = worldm.V3;
 /// Rundflug um See und Skulptur, s in 0..1
 fn flight(w: *const worldm.World, s: f32) p.Camera {
     const a = s * std.math.tau;
+    if (w.foreign) {
+        // andere Welten: Ellipse über das ganze Gelände, Blick voraus und etwas zur Mitte
+        const mx = @as(f32, @floatFromInt(w.width)) / 2;
+        const mz = @as(f32, @floatFromInt(w.depth)) / 2;
+        var y: f32 = 0;
+        for (0..225) |i| y += w.height(mx + 0.7 * mx * @cos(a) + (@as(f32, @floatFromInt(i % 15)) - 7) * 4, mz + 0.7 * mz * @sin(a) + (@as(f32, @floatFromInt(i / 15)) - 7) * 4);
+        return .{ .eye = .{ mx + 0.7 * mx * @cos(a), y / 225 + 18, mz + 0.7 * mz * @sin(a) }, .forward = worldm.norm(.{ -mx * @sin(a) - 0.4 * mx * @cos(a), -0.22 * @max(mx, mz), mz * @cos(a) - 0.4 * mz * @sin(a) }), .up = .{ 0, 1, 0 }, .fov_y = 2 * std.math.atan(@as(f32, 0.62)) };
+    }
     var eye = [3]f32{ 256 + 118 * @cos(a), 0, 256 + 100 * @sin(a) };
     var ground: f32 = 0;
     for (0..13) |j| for (0..13) |i| {
@@ -158,8 +177,8 @@ fn bench(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options) 
     for ([_]bool{ false, true }) |big| {
         var sections: u32 = 0;
         for (&edit) |*t| {
-            const x = r.intRangeLessThan(i32, 180, 330);
-            const z = r.intRangeLessThan(i32, 180, 330);
+            const x = @as(i32, @intCast(w.width / 2)) + r.intRangeLessThan(i32, -76, 74);
+            const z = @as(i32, @intCast(w.depth / 2)) + r.intRangeLessThan(i32, -76, 74);
             const y: i32 = @intFromFloat(w.height(@floatFromInt(x), @floatFromInt(z)));
             const start = now();
             if (big) try w.blast(.{ x * 16 + 5, y * 16 + 9, z * 16 + 3 }, 40) else try w.setBlock(.{ x, y, z }, r.boolean());

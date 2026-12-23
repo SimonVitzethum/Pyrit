@@ -128,6 +128,7 @@ pub const Gpu = struct {
     pipeline: optix.Pipeline = null,
     sbt: optix.ShaderBindingTable = undefined,
     sbt_memory: Ptr = 0,
+    textured: bool = false,
     image_module: cuda.CUmodule = null,
     kernels: [program_count]cuda.CUfunction = @splat(null), // Bildfilter; [0] bleibt leer
     params: Ptr = 0,
@@ -211,6 +212,14 @@ pub const Gpu = struct {
         g.context = null;
     }
 
+    /// Prüft, ob etwas Platz hat, das nicht durch `alloc` geht.
+    pub fn room(g: *Gpu, bytes: usize) Error!void {
+        var free_bytes: usize = 0;
+        var total: usize = 0;
+        try g.check(g.cu.cuMemGetInfo_v2(&free_bytes, &total));
+        if (free_bytes < bytes +| headroom) return g.noMemory(bytes);
+    }
+
     pub fn alloc(g: *Gpu, bytes: usize) Error!Ptr {
         if (g.fail_in) |*n| {
             if (n.* == 0) return g.noMemory(bytes);
@@ -231,7 +240,7 @@ pub const Gpu = struct {
         try g.check(r);
         return p;
     }
-    fn noMemory(g: *Gpu, bytes: usize) Error {
+    pub fn noMemory(g: *Gpu, bytes: usize) Error {
         var free_bytes: usize = 0;
         var total: usize = 0;
         _ = g.cu.cuMemGetInfo_v2(&free_bytes, &total);
@@ -265,11 +274,42 @@ pub const Gpu = struct {
     }
 
     fn createPipeline(g: *Gpu) Error!void {
-        const ptx = @embedFile("rays_ptx");
+        try g.checkOx(g.ox.ft.optixDeviceContextCreate(g.context, &.{}, &g.optix_context), "");
+        try g.build(@embedFile("rays_ptx"));
+    }
+
+    /// Wechselt auf den Strahlkernel mit Texturen; ohne sie ist der andere schneller.
+    pub fn useTextures(g: *Gpu) Error!void {
+        if (g.textured) return;
+        try g.sync();
+        var old = .{ g.pipeline, g.groups, g.module, g.sbt_memory, g.sbt };
+        g.pipeline = null;
+        g.groups = @splat(null);
+        g.module = null;
+        g.sbt_memory = 0;
+        defer {
+            if (old[0] != null) _ = g.ox.ft.optixPipelineDestroy(old[0]);
+            for (old[1]) |p| if (p != null) {
+                _ = g.ox.ft.optixProgramGroupDestroy(p);
+            };
+            if (old[2] != null) _ = g.ox.ft.optixModuleDestroy(old[2]);
+            g.free(&old[3]);
+        }
+        errdefer { // das alte bleibt, das halbe neue geht
+            std.mem.swap(optix.Pipeline, &g.pipeline, &old[0]);
+            std.mem.swap(@TypeOf(g.groups), &g.groups, &old[1]);
+            std.mem.swap(optix.Module, &g.module, &old[2]);
+            std.mem.swap(Ptr, &g.sbt_memory, &old[3]);
+            g.sbt = old[4];
+        }
+        try g.build(@embedFile("textured_ptx"));
+        g.textured = true;
+    }
+
+    fn build(g: *Gpu, ptx: []const u8) Error!void {
         var log: [4096]u8 = @splat(0);
         var n: usize = log.len;
         const ft = &g.ox.ft;
-        try g.checkOx(ft.optixDeviceContextCreate(g.context, &.{}, &g.optix_context), "");
         const po = optix.PipelineCompileOptions{
             .traversableGraphFlags = optix.traversable_graph_flag_allow_single_level_instancing, // tiefer verschachtelt: +60 % Bildzeit
             .numAttributeValues = 2,
@@ -278,7 +318,7 @@ pub const Gpu = struct {
             .usesPrimitiveTypeFlags = optix.primitive_type_flags_triangle | optix.primitive_type_flags_sphere | optix.primitive_type_flags_round_linear,
         };
         try g.checkOx(ft.optixModuleCreate(g.optix_context, &.{}, &po, ptx.ptr, ptx.len, &log, &n, &g.module), &log);
-        for (&g.round_modules, [2]c_uint{ optix.primitive_type_sphere, optix.primitive_type_round_linear }) |*m, t|
+        for (&g.round_modules, [2]c_uint{ optix.primitive_type_sphere, optix.primitive_type_round_linear }) |*m, t| if (m.* == null)
             try g.checkOx(ft.optixBuiltinISModuleGet(g.optix_context, &.{}, &po, &.{ .builtinISModuleType = t, .buildFlags = mesh_flags }, m), "");
         var desc = [5]optix.ProgramGroupDesc{
             .{ .kind = optix.program_group_kind_raygen, .u = .{ .raygen = .{ .module = g.module, .entryFunctionName = "__raygen__render" } } },

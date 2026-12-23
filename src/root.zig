@@ -5,6 +5,7 @@ const gpu = @import("gpu.zig");
 const worldm = @import("world.zig");
 const renderer = @import("renderer.zig");
 const dag = @import("dag.zig");
+const texture = @import("texture.zig");
 
 pub const Info = extern struct { cells: [3]u32, width: u32, height: u32 };
 pub const Material = extern struct { color: [3]f32, emission: f32 = 0, kind: u32 = 0 };
@@ -22,6 +23,8 @@ pub const Context = struct {
     g: gpu.Gpu,
     world: worldm.World,
     r: renderer.Renderer,
+    textures: std.ArrayList([2]texture.Image) = .empty,
+    tints: [256][3][3]f32 = @splat(@splat(@splat(0))), // mittlere Farbe je Material und Seite
 };
 
 fn code(e: anyerror) c_int {
@@ -68,6 +71,8 @@ fn create(info: *const Info, out: *?*Context) !void {
     defer c.g.pop();
     c.world = try worldm.World.init(gpa, &c.g, info.cells);
     errdefer c.world.deinit();
+    c.textures = .empty;
+    c.tints = @splat(@splat(@splat(0)));
     c.r = try renderer.Renderer.init(&c.g, info.width, info.height);
     out.* = c;
 }
@@ -81,6 +86,8 @@ fn checkSize(w: u32, h: u32) !void {
 pub export fn pyr_destroy(ctx: ?*Context) void {
     const c = ctx orelse return;
     c.g.push() catch return;
+    for (c.textures.items) |*t| for (t) |*i| texture.destroy(&c.g, i);
+    c.textures.deinit(gpa);
     c.r.deinit();
     c.world.deinit();
     c.g.pop();
@@ -115,6 +122,45 @@ fn setMaterial(c: *Context, index: u32, v: [4]f32) !void {
     try c.g.push();
     defer c.g.pop();
     try c.g.write(c.r.palette + index * 16, std.mem.asBytes(&v));
+}
+
+/// Texturen eines Materials; seine Farbe wird deren Mittel
+pub export fn pyr_set_texture(c: *Context, index: u32, faces: u32, size: u32, color: [*]const [4]u8, surface: ?[*]const [4]u8) c_int {
+    if (index == 0 or index > 255) return bad("Materialnummer liegt nicht in 1..255");
+    if (faces == 0 or faces > 7) return bad("unbekannte Seiten");
+    if (size < 4 or size > 4096 or !std.math.isPowerOfTwo(size)) return bad("Kantenlänge muss eine Zweierpotenz von 4 bis 4096 sein");
+    return result(setTexture(c, index, faces, size, color[0 .. @as(usize, size) * size], if (surface) |s| s[0 .. @as(usize, size) * size] else null));
+}
+fn setTexture(c: *Context, index: u32, faces: u32, size: u32, color: []const [4]u8, surface: ?[]const [4]u8) !void {
+    try c.g.push();
+    defer c.g.pop();
+    try c.g.useTextures();
+    var new: [2]texture.Image = .{ .{}, .{} };
+    errdefer for (&new) |*i| texture.destroy(&c.g, i);
+    try c.textures.ensureUnusedCapacity(gpa, 1);
+    new[0] = try texture.create(gpa, &c.g, size, color, true);
+    if (surface) |s| new[1] = try texture.create(gpa, &c.g, size, s, false);
+    var sum: @Vector(3, f64) = @splat(0);
+    for (color) |p| {
+        const x = @Vector(3, f64){ @floatFromInt(p[0]), @floatFromInt(p[1]), @floatFromInt(p[2]) } / @as(@Vector(3, f64), @splat(255));
+        sum += x * x;
+    }
+    const mean: [3]f64 = sum / @as(@Vector(3, f64), @splat(@floatFromInt(color.len)));
+    for (0..3) |f| {
+        if (faces >> @intCast(f) & 1 == 0) continue;
+        const pair = [2]u64{ new[0].object, new[1].object };
+        try c.g.write(c.r.palette + 256 * 16 + index * @sizeOf(texture.Set) + f * 16, std.mem.asBytes(&pair));
+    }
+    // Abpraller sehen nur diese Farbe
+    const old = &c.tints[index];
+    for (0..3) |f| if (faces >> @intCast(f) & 1 != 0) {
+        old[f] = .{ @floatCast(mean[0]), @floatCast(mean[1]), @floatCast(mean[2]) };
+    };
+    var all: [3]f32 = undefined;
+    for (&all, 0..) |*x, k| x.* = (old[0][k] * 4 + old[1][k] + old[2][k]) / 6;
+    try c.g.write(c.r.palette + index * 16, std.mem.asBytes(&all));
+    c.r.settle = renderer.settle_frames;
+    c.textures.appendAssumeCapacity(new); // ersetzte Bilder bleiben bis zum Ende: ein Bild könnte noch laufen
 }
 
 pub export fn pyr_create_cell(c: *Context, voxels: *const dag.Voxels, out: *u32) c_int {
@@ -283,6 +329,7 @@ pub export fn pyr_image_pointer(c: *Context) u64 {
 test {
     _ = dag;
     _ = @import("mesher.zig");
+    _ = @import("texture.zig");
     _ = worldm;
     _ = @import("noise.zig");
     _ = @import("memory.zig");

@@ -10,7 +10,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "debug, safe, fast (Vorgabe) oder small") orelse .fast;
 
     // PTX ist von Hand geschrieben, der C-Präprozessor löst nur die Makros auf
-    const ptx = Ptx{ .rays = expand(b, "-DRAYS", "rays.ptx"), .image = expand(b, "-DIMAGE", "image.ptx") };
+    const ptx = Ptx{ .rays = expand(b, &.{"-DRAYS"}, "rays.ptx"), .textured = expand(b, &.{ "-DRAYS", "-DTEXTURES" }, "textured.ptx"), .image = expand(b, &.{"-DIMAGE"}, "image.ptx") };
 
     const lib = module(b, "src/root.zig", target, optimize, ptx, null);
     b.installArtifact(b.addLibrary(.{ .name = "pyrit", .root_module = lib, .linkage = .static }));
@@ -38,10 +38,11 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-test", "Tests auf der GPU").dependOn(&b.addRunArtifact(gpu).step);
 }
 
-const Ptx = struct { rays: std.Build.LazyPath, image: std.Build.LazyPath };
+const Ptx = struct { rays: std.Build.LazyPath, textured: std.Build.LazyPath, image: std.Build.LazyPath };
 
-fn expand(b: *std.Build, part: []const u8, name: []const u8) std.Build.LazyPath {
-    const cpp = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-E", "-P", "-undef", "-nostdinc", part, "-x", "c" });
+fn expand(b: *std.Build, defines: []const []const u8, name: []const u8) std.Build.LazyPath {
+    const cpp = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-E", "-P", "-undef", "-nostdinc", "-x", "c" });
+    cpp.addArgs(defines);
     cpp.addFileArg(b.path("src/pyrit.ptx.S"));
     cpp.addArg("-o");
     return cpp.addOutputFileArg(name);
@@ -51,6 +52,7 @@ fn module(b: *std.Build, path: []const u8, target: std.Build.ResolvedTarget, opt
     const m = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize, .link_libc = true });
     if (pyrit) |p| m.addImport("pyrit", p) else {
         m.addAnonymousImport("rays_ptx", .{ .root_source_file = ptx.rays });
+        m.addAnonymousImport("textured_ptx", .{ .root_source_file = ptx.textured });
         m.addAnonymousImport("image_ptx", .{ .root_source_file = ptx.image });
     }
     return m;

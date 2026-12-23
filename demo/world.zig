@@ -419,6 +419,10 @@ pub const World = struct {
     gpa: Allocator,
     ctx: *p.Context,
     corner: []i16, // Geländehöhe an den Zellecken in Voxeln
+    width: usize = nx, // Grundfläche in Zellen
+    depth: usize = nz,
+    tall: usize = ny,
+    foreign: bool = false, // Stoffe und Lampen nicht von hier
     lights: std.ArrayList(p.Light) = .empty,
     block: u32 = 0,
 
@@ -513,14 +517,14 @@ pub const World = struct {
 
     /// Höhe von Gelände oder Wasser in Einheiten
     pub fn height(w: *const World, x: f32, z: f32) f32 {
-        const a = std.math.clamp(x, 0, nx - 1);
-        const b = std.math.clamp(z, 0, nz - 1);
+        const a = std.math.clamp(x, 0, float(w.width - 1));
+        const b = std.math.clamp(z, 0, float(w.depth - 1));
         const i: usize = @intFromFloat(a);
         const j: usize = @intFromFloat(b);
         const f = a - @floor(a);
         const g = b - @floor(b);
-        const c = w.corner[i + (nx + 1) * j ..];
-        const d = w.corner[i + (nx + 1) * (j + 1) ..];
+        const c = w.corner[i + (w.width + 1) * j ..];
+        const d = w.corner[i + (w.width + 1) * (j + 1) ..];
         const h = (float(c[0]) * (1 - f) + float(c[1]) * f) * (1 - g) + (float(d[0]) * (1 - f) + float(d[1]) * f) * g;
         return @max(sea, h / 16);
     }
@@ -602,7 +606,7 @@ pub const World = struct {
             const d = [3]i32{ @as(i32, @intCast(i)) - r, @as(i32, @intCast(j)) - r, @as(i32, @intCast(k)) - r };
             if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > r * r) continue;
             const v = [3]i32{ at[0] + d[0], at[1] + d[1], at[2] + d[2] };
-            const inside = for (v, size) |a, s| {
+            const inside = for (v, [3]usize{ w.width, w.tall, w.depth }) |a, s| {
                 if (a < 0 or a >= s * 16) break false;
             } else true;
             if (inside) try list.append(w.gpa, .{ .x = v[0], .y = v[1], .z = v[2], .material = 0 });
@@ -613,6 +617,7 @@ pub const World = struct {
 
     /// Ein Licht gilt, solange in seiner Nähe ein Leuchtvoxel steht.
     fn updateLights(w: *World) !void {
+        if (w.foreign) return;
         const before = w.lights.items.len;
         var i: usize = 0;
         while (i < w.lights.items.len) {
@@ -1146,6 +1151,15 @@ fn writeLight(gpa: Allocator, dir: []const u8) !void {
 
 const sun_strength = 7.5;
 
+/// Sonne und Himmel
+pub fn daylight(gpa: Allocator, ctx: *p.Context) !void {
+    const strength = sun_strength;
+    const color = sky.sunlight(norm(sun_direction)) * splat(strength);
+    try check(p.pyr_set_sun(ctx, &sun_direction, &@as([3]f32, color)));
+    const map = try sky.build(gpa, 2048, norm(sun_direction), strength);
+    defer gpa.free(map);
+    try check(p.pyr_set_environment(ctx, 2048, map.ptr));
+}
 fn materials(gpa: Allocator, ctx: *p.Context) !void {
     for (palette) |m| for (0..4) |s| {
         const f = 1 + m[2] * (float(s) - 1.5) / 1.5;
@@ -1157,13 +1171,7 @@ fn materials(gpa: Allocator, ctx: *p.Context) !void {
     try check(p.pyr_set_material(ctx, flat(.glow, 0), &.{ .color = .{ 1.0, 0.52, 0.18 }, .emission = 3.2 }));
     try check(p.pyr_set_material(ctx, flat(.glow, 1), &.{ .color = .{ 1.0, 0.45, 0.14 }, .emission = 1.5 }));
     try check(p.pyr_set_material(ctx, flat(.lamp, 0), &.{ .color = .{ 1.0, 0.56, 0.22 }, .emission = 14 }));
-
-    const strength = sun_strength;
-    const color = sky.sunlight(norm(sun_direction)) * splat(strength);
-    try check(p.pyr_set_sun(ctx, &sun_direction, &@as([3]f32, color)));
-    const map = try sky.build(gpa, 2048, norm(sun_direction), strength);
-    defer gpa.free(map);
-    try check(p.pyr_set_environment(ctx, 2048, map.ptr));
+    try daylight(gpa, ctx);
     if (plain) {
         for (4..4 * (@as(usize, @backingInt(Stuff.autumn)) + 1)) |m| try check(p.pyr_set_material(ctx, @intCast(m), &.{ .color = colorOf(@intCast(m)) }));
     } else try check(p.pyr_set_fog(ctx, 0.0030, sea, 26));
