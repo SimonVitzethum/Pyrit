@@ -558,6 +558,23 @@
     fma.rn.f32 f_, tsum, 0.012, 1.0;  rcp.approx.f32 f_, f_;  mul.f32 gx, gx, f_;  mul.f32 gz, gz, f_; \
     neg.f32 nx, gx;  mov.f32 ny, 1.0;  neg.f32 nz, gz;  NORMALIZE(nx, ny, nz) }
 
+// how the waves above gather the sun on the ground at (X, Y, Z), YS the level of the water: K = 1 without waves.
+// The surface point that lights it is where x = xs - D t + a grad h(xs), t the way of the sun in calm water; there the
+// light is as much denser as the map xs -> x contracts
+#define CWAVE(kx, kz, om, amp) mul.f32 w_, xs_, kx;  fma.rn.f32 w_, zs_, kz, w_;  fma.rn.f32 w_, tm, om, w_;  sin.approx.f32 v_, w_;  cos.approx.f32 w_, w_;  mul.f32 v_, v_, amp;  neg.f32 v_, v_;  mul.f32 w_, w_, amp; \
+    fma.rn.f32 gx, w_, kx, gx;  fma.rn.f32 gz, w_, kz, gz;  mul.f32 w_, v_, kx;  mul.f32 v_, v_, kz;  fma.rn.f32 hxx, w_, kx, hxx;  fma.rn.f32 hxz, w_, kz, hxz;  fma.rn.f32 hzz, v_, kz, hzz;
+#define RIPPLES(K, X, Y, Z, YS) { .reg .f32 w_, v_, tm, gx, gz, f_, xs_, zs_, D, tx_, tz_, hxx, hxz, hzz;  .reg .u32 n_;  .reg .pred q; \
+    CF(tm, P_TIME)  sub.f32 D, YS, Y;  CV3(tx_, w_, tz_, P_SUN)  mul.f32 tx_, tx_, 0.7519;  mul.f32 tz_, tz_, 0.7519; \
+    mul.f32 w_, tx_, tx_;  fma.rn.f32 w_, tz_, tz_, w_;  sub.f32 w_, 1.0, w_;  rsqrt.approx.f32 w_, w_;  mul.f32 v_, w_, D;  fma.rn.f32 tx_, tx_, v_, X;  fma.rn.f32 tz_, tz_, v_, Z; \
+    fma.rn.f32 f_, D, 0.04, 1.0;  fma.rn.f32 w_, tsum, 0.012, 1.0;  mul.f32 f_, f_, w_;  div.approx.f32 f_, v_, f_;  mul.f32 f_, f_, 0.2481;        /* deep down light is scattered, far off a pixel sees many waves */ \
+    mov.f32 xs_, tx_;  mov.f32 zs_, tz_;  mov.u32 n_, 0; \
+  RIPPLE: mov.f32 gx, 0.0;  mov.f32 gz, 0.0;  mov.f32 hxx, 0.0;  mov.f32 hxz, 0.0;  mov.f32 hzz, 0.0; \
+    CWAVE(0.55, 0.31, 0.9, 0.024)  CWAVE(-0.42, 0.93, 1.25, 0.018)  CWAVE(1.63, -0.74, 1.7, 0.009)  CWAVE(0.81, 2.17, 2.1, 0.0065) \
+    CWAVE(-3.1, 1.9, 2.7, 0.0032)  CWAVE(3.7, 3.3, 3.2, 0.0024)  CWAVE(-2.3, -5.6, 3.6, 0.0018) \
+    add.u32 n_, n_, 1;  setp.ge.u32 q, n_, 5;  @q bra RIPPLED;  mul.f32 w_, f_, gx;  sub.f32 xs_, tx_, w_;  mul.f32 w_, f_, gz;  sub.f32 zs_, tz_, w_;  bra RIPPLE; \
+  RIPPLED: fma.rn.f32 w_, f_, hxx, 1.0;  fma.rn.f32 v_, f_, hzz, 1.0;  mul.f32 w_, w_, v_;  mul.f32 v_, f_, hxz;  mul.f32 v_, v_, v_;  sub.f32 w_, w_, v_; \
+    abs.f32 w_, w_;  max.f32 w_, w_, 0.2;  rcp.approx.f32 K, w_; }
+
 // light arriving along d at o -> (gr, gg, gb); GLITTER: strength of the sun's own mirror image
 #define REFLECTION(GLITTER) { DUSTY(.reg .f32 sx_, sy_, sz_, sw_, dustr_, dustg_, dustb_, st_;  mov.f32 sx_, ox;  mov.f32 sy_, oy;  mov.f32 sz_, oz;) \
     CLOSEST(1) \
@@ -597,6 +614,7 @@ ENTRY(render)
 {
     .reg .u32 num;
     .reg .f32 sns, sdist, hv, hd, hn;                      // sun: n.s, distance to what blocks it, history
+    .reg .f32 level_;                                       // of the water the view went through
     .reg .f32 pnl, spr, spg, spb;                          // textured: n.s of the bent normal, glint of the sun
     .reg .f32 glr, glg, glb;                               // what rough surfaces mirror, as light on their colour
     .reg .pred fresh;
@@ -652,13 +670,18 @@ ENTRY(render)
       CROSS(ex, ey, ez, sx, sy, sz, tx, 0.0, tz)
       fma.rn.f32 sx, tx, r2, sx;  fma.rn.f32 sz, tz, r2, sz;
       fma.rn.f32 sx, ex, r3, sx;  fma.rn.f32 sy, ey, r3, sy;  fma.rn.f32 sz, ez, r3, sz;  NORMALIZE(sx, sy, sz) }
-    mov.f32 mr, 1.0;  mov.f32 mg, 1.0;  mov.f32 mb, 1.0;  mov.f32 tsum, 0.0;  mov.u32 nmir, 0;  mov.u32 wet, 0;  mov.u32 mask0, 3;  mov.f32 mz, 0.0;
+    mov.f32 mr, 1.0;  mov.f32 mg, 1.0;  mov.f32 mb, 1.0;  mov.f32 tsum, 0.0;  mov.u32 nmir, 0;  mov.u32 wet, 0;  mov.u32 mask0, 3;  mov.f32 mz, 0.0;  mov.f32 level_, -1e9;
     DUSTY(mov.u32 bent, 0;)
     BENDING(mov.u32 within, 0;  mov.u32 faces, 0;  mov.f32 gz, 0.0;  mov.f32 eps, 2e-3;)
     mov.f32 er, 0.0;  mov.f32 eg, 0.0;  mov.f32 eb, 0.0;
     mov.f32 ir, 0.0;  mov.f32 ig, 0.0;  mov.f32 ib, 0.0;
     mov.f32 sns, 0.0;  mov.f32 sdist, 0.0;  mov.f32 sv0, 0.0;  mov.f32 hw, 0.0;  mov.f32 hv, 0.0;  mov.f32 hd, 0.0;  mov.f32 hn, 0.0;
 
+    #ifdef GLASS
+#define UNDER 9
+#else
+#define UNDER 1
+#endif
     // ---------------- primary visibility, followed through water and metal
 PRIM:
     DUSTY(mov.f32 fromx, ox;  mov.f32 fromy, oy;  mov.f32 fromz, oz;)
@@ -734,7 +757,7 @@ PHIT:
     setp.eq.u32 p, leaves, 1;  @p neg.f32 nx, nx;  @p neg.f32 ny, ny;  @p neg.f32 nz, nz;
     MATERIAL
     setp.eq.u32 p, leaves, 1;  @p neg.f32 nx, nx;  @p neg.f32 ny, ny;  @p neg.f32 nz, nz;
-    setp.lt.f32 p, aw, -2.5;  setp.eq.and.u32 p, mask0, 3, p;
+    setp.lt.f32 p, aw, -2.5;  setp.ne.and.u32 p, mask0, 1, p;
     @p bra GLASSY;
 #else
     MATERIAL
@@ -745,10 +768,10 @@ PHIT:
     @p bra SOLID;
     setp.eq.f32 p, aw, -2.0;
     @p bra METAL;
-    setp.eq.u32 p, mask0, 1;                               // lookup failed on solid ground: grey
+    setp.ne.u32 p, mask0, 3;                               // lookup failed on solid ground: grey
     @p bra SOLID;
     setp.eq.f32 p, aw, -1.0;
-    mov.u32 mask0, 1;
+    mov.u32 mask0, UNDER;                                  // under water: solid ground, and glass
     @p bra WATER;
     fma.rn.f32 ox, dx, 2e-3, ox;  fma.rn.f32 oy, dy, 2e-3, oy;  fma.rn.f32 oz, dz, 2e-3, oz;   // leaving water: straight on
     bra PRIM;
@@ -760,11 +783,20 @@ GLASSY:
     setp.eq.f32 p, gz, 0.0;  @p mul.f32 gz, zv, tsum;
     add.u32 faces, faces, 1;  setp.gt.u32 p, faces, 24;  @p bra OPENSKY;
     neg.f32 eta, aw;  add.f32 eta, eta, -2.5;                         // the index
+    setp.eq.u32 p, mask0, UNDER;  mul.f32 r0, eta, 0.7519;  @p mov.f32 eta, r0;                                   // against water
     sub.f32 r0, eta, 1.0;  add.f32 r1, eta, 1.0;  div.approx.f32 f0_, r0, r1;  mul.f32 f0_, f0_, f0_;
     setp.eq.u32 p, coarse, 0;  @p bra FINE;
     // so far away that only its colour counts
-    mul.f32 mr, mr, ar;  mul.f32 mg, mg, ag;  mul.f32 mb, mb, ab;  mov.u32 mask0, 1;
+    mul.f32 mr, mr, ar;  mul.f32 mg, mg, ag;  mul.f32 mb, mb, ab;
+    setp.eq.u32 p, mask0, UNDER;  mov.u32 mask0, 1;  @p mov.u32 wet, 1;  @p bra STRAIGHT;
+    { .reg .f32 c, x, y, z;                                            // and the sky in it
+      DOT(c, dx, dy, dz, nx, ny, nz)  add.f32 r0, c, 1.0;  max.f32 r0, r0, 0.0;  min.f32 r0, r0, 1.0;  mul.f32 r1, r0, r0;  mul.f32 r1, r1, r1;  mul.f32 r1, r1, r0;  sub.f32 r0, 1.0, f0_;  fma.rn.f32 F, r0, r1, f0_;
+      mul.f32 c, c, -2.0;  fma.rn.f32 x, nx, c, dx;  fma.rn.f32 y, ny, c, dy;  max.f32 y, y, 0.03;  fma.rn.f32 z, nz, c, dz;  NORMALIZE(x, y, z)
+      SKYMAP(r0, r1, r2, r3, x, y, z)
+      mul.f32 r3, F, mr;  fma.rn.f32 er, r3, r0, er;  mul.f32 r3, F, mg;  fma.rn.f32 eg, r3, r1, eg;  mul.f32 r3, F, mb;  fma.rn.f32 eb, r3, r2, eb;
+      sub.f32 r0, 1.0, F;  mul.f32 mr, mr, r0;  mul.f32 mg, mg, r0;  mul.f32 mb, mb, r0; }
 STRAIGHT:
+    setp.eq.u32 p, mask0, UNDER;  setp.eq.and.u32 p, within, 0, p;  @p mov.u32 wet, 1;                            // back in the water
     fma.rn.f32 ox, dx, eps, ox;  fma.rn.f32 oy, dy, eps, oy;  fma.rn.f32 oz, dz, eps, oz;
     bra PRIM;
 FINE:
@@ -773,8 +805,8 @@ FINE:
     // where the next body begins at this very place there is no surface at all
     { .reg .u32 h_;  .reg .f32 x_, y_, z_, e_;
       neg.f32 e_, eps;  fma.rn.f32 x_, dx, e_, ox;  fma.rn.f32 y_, dy, e_, oy;  fma.rn.f32 z_, dz, e_, oz;  mul.f32 e_, eps, 2.2;
-      TRAVERSE(x_, y_, z_, dx, dy, dz, e_, 29, 3)  call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 p, h_, 0;  @p bra FREE;
-      TRAVERSE(x_, y_, z_, dx, dy, dz, e_, 29, 2)  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 p, h_, 0;  @p bra STRAIGHT;
+      TRAVERSE(x_, y_, z_, dx, dy, dz, e_, 29, mask0)  call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 p, h_, 0;  @p bra FREE;
+      { .reg .u32 m_;  and.b32 m_, mask0, 10;  TRAVERSE(x_, y_, z_, dx, dy, dz, e_, 29, m_) }  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 p, h_, 0;  @p bra STRAIGHT;
       // solid ground touches the glass: it is seen directly, without a gap of air that would mirror
       mov.f32 ox, x_;  mov.f32 oy, y_;  mov.f32 oz, z_;  mov.u32 mask0, 1;  bra PRIM;
     FREE: }
@@ -830,8 +862,10 @@ WATER:
     SKYLOW(r0, r1, r2, 0.0, 1.0, 0.0)
     fma.rn.f32 r0, scr, 0.35, r0;  fma.rn.f32 r1, scg, 0.35, r1;  fma.rn.f32 r2, scb, 0.35, r2;
     mul.f32 c0r, ar, r0;  mul.f32 c0g, ag, r1;  mul.f32 c0b, ab, r2;
+    BENDING(mov.u32 within, 0;)
     setp.lt.f32 p, ny, 0.9;
     @p bra CALM;
+    mov.f32 level_, oy;
     WAVES
 CALM:
     DOT(r0, dx, dy, dz, nx, ny, nz)
@@ -1082,14 +1116,18 @@ NOSUN:
     }
 UNTINTED:
 #endif
-#ifdef DUST
-    // shadow of the particles, as the difference to the light the filter adds later, and the light of those that glow
+    // waves gather the sun on the ground, particles take from it: as the difference to the light the filter adds later
     setp.eq.f32 p, sv0, 0.0;  @p bra UNVEILED;
-    VEIL(r3, ox, oy, oz)  add.f32 r3, r3, -1.0;  mul.f32 r3, r3, sns;
+    mov.f32 r3, 1.0;  sub.f32 r0, level_, oy;  setp.lt.f32 p, r0, 0.01;  @p bra STILL;
+    RIPPLES(r3, ox, oy, oz, level_)
+STILL:
+#ifdef DUST
+    VEIL(r0, ox, oy, oz)  mul.f32 r3, r3, r0;
+#endif
+    add.f32 r3, r3, -1.0;  setp.eq.f32 p, r3, 0.0;  @p bra UNVEILED;  mul.f32 r3, r3, sns;
     mul.f32 r0, r3, scr;  fma.rn.f32 er, r0, ar, er;  mul.f32 r0, r3, scg;  fma.rn.f32 eg, r0, ag, eg;  mul.f32 r0, r3, scb;  fma.rn.f32 eb, r0, ab, eb;
 UNVEILED:
-    GLOWING(er, eg, eb, ar, ag, ab)
-#endif
+    DUSTY(GLOWING(er, eg, eb, ar, ag, ab))
     { .reg .f32 fr_, fg_, fb_;  FOG(fr_, fg_, fb_, tsum, d0y)
     max.f32 r4, d0y, 0.03;  SKYLOW(r0, r1, r2, d0x, r4, d0z)
     mul.f32 er, er, fr_;  sub.f32 r4, 1.0, fr_;  fma.rn.f32 er, r0, r4, er;  mul.f32 eg, eg, fg_;  sub.f32 r4, 1.0, fg_;  fma.rn.f32 eg, r1, r4, eg;

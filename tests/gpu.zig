@@ -1011,6 +1011,8 @@ fn glass() !void {
     ok(p.pyr_set_material(ctx, 5, &.{ .color = .{ 1, 1, 1 }, .kind = 3, .ior = 1 }));
     ok(p.pyr_set_material(ctx, 6, &.{ .color = .{ 1, 1, 1 }, .kind = 3 }));
     ok(p.pyr_set_material(ctx, 7, &.{ .color = .{ 0.9, 0.2, 0.2 }, .kind = 3, .ior = 1 }));
+    ok(p.pyr_set_material(ctx, 9, &.{ .color = .{ 0, 0, 0 }, .kind = 1 }));
+    ok(p.pyr_set_material(ctx, 10, &.{ .color = .{ 1, 1, 1 }, .kind = 3, .ior = 1.33 }));
     // bunte Wand aus Würfeln bei z = 30, davor der Körper
     var cells: [3]u32 = undefined;
     for (&cells, 1..) |*c, i| ok(p.pyr_create_cell(ctx, &@as([4096]u16, @splat(@intCast(i))), c));
@@ -1113,6 +1115,30 @@ fn glass() !void {
     ok(p.pyr_set_cells(ctx, &.{ 20, 4, 20 }, &.{ 24, 1, 24 }, &@as([24 * 24]u32, @splat(0))));
     ok(p.pyr_commit(ctx, null));
     report("Glas bricht, stößt nahtlos an und färbt", unseen < w * h / 200 and bent < w * h / 100 and moved > w * h / 50 and seams < w * h / 200 and tint < 4 and lit[0][2] > lit[0][1] + 40, "ohne Brechung {d}, versetzt {d} (Versatz {d}), Naht {d} Pixel falsch, Farbe {any} statt {any}", .{ unseen, bent, moved, seams, lit[1], lit[0] });
+
+    // unter Wasser: Glas, das so bricht wie Wasser, ist dort unsichtbar, anderes nicht; und ein Kasten Luft gibt es nicht
+    var water: u32 = 0;
+    ok(p.pyr_create_cell(ctx, &@as([4096]u16, @splat(9)), &water));
+    var pattern: [24 * 24]u32 = undefined;
+    for (&pattern, 0..) |*c, i| c.* = cells[(i % 24 + i / 24 * 2 + i / 24 / 3) % 3];
+    ok(p.pyr_set_cells(ctx, &.{ 20, 4, 20 }, &.{ 24, 1, 24 }, &pattern));
+    ok(p.pyr_set_cells(ctx, &.{ 20, 5, 20 }, &.{ 24, 3, 24 }, &@as([24 * 24 * 3]u32, @splat(water))));
+    const dive = look(.{ 32, 13, 28 }, .{ 32, 6, 32 });
+    ok(p.pyr_commit(ctx, null));
+    classes(dive, &plain);
+    var differs: [2]usize = @splat(0);
+    for (&differs, [2]u16{ 10, 6 }) |*n, m| {
+        soup.clearRetainingCapacity();
+        try sphere(&soup, &.{ 1.2, 0, 0, 32, 0, 1.2, 0, 6.5, 0, 0, 1.2, 32 });
+        ok(p.pyr_create_mesh(ctx, soup.items.ptr, @intCast(soup.items.len), null, null, @intCast(soup.items.len / 3), &(@as([1600]u16, @splat(m))), &mesh[0]));
+        ok(p.pyr_add_instance(ctx, mesh[0], &eye, &id[0]));
+        ok(p.pyr_commit(ctx, null));
+        classes(dive, &with);
+        for (plain, with) |x, y| n.* += @intFromBool(x != y);
+        ok(p.pyr_remove_instance(ctx, id[0]));
+        ok(p.pyr_destroy_mesh(ctx, mesh[0]));
+    }
+    report("Glas unter Wasser", differs[0] < w * h / 500 and differs[1] > w * h / 200, "wie Wasser {d}, wie Glas {d} Pixel anders", .{ differs[0], differs[1] });
 }
 
 /// Teilchen: richtig groß am richtigen Ort, nahe vor fernen, hinter Wänden verdeckt, im Licht wie die Welt;
