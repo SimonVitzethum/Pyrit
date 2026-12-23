@@ -178,9 +178,8 @@
     call (th), _optix_hitobject_get_ray_tmax, (); \
     call (pr), _optix_hitobject_get_primitive_idx, (); \
     call (ii), _optix_hitobject_get_instance_id, (); \
-    and.b32 sg_, ii, 0x8000000;  and.b32 ii, ii, 0x7ffffff; \
     add.u32 pr, pr, ii;  CP(a_, P_ATTR)  mad.wide.u32 a_, pr, 8, a_;  ld.global.v2.u32 {on, sm}, [a_]; \
-    and.b32 trimat, sm, 255;  shl.b32 trimat, trimat, 8;  shr.u32 o0, on, 24;  or.b32 trimat, trimat, o0;  and.b32 on, on, 0xffffff;  shr.u32 sm, sm, 8;  mov.u32 num, sm; \
+    and.b32 sg_, sm, 32;  and.b32 trimat, sm, 31;  shl.b32 trimat, trimat, 8;  shr.u32 o0, on, 24;  or.b32 trimat, trimat, o0;  and.b32 on, on, 0xffffff;  shr.u32 sm, sm, 8;  mov.u32 num, sm; \
     { .reg .f32 px, py, pz, pr_, qx_, qy_, qz_, qr_; \
       .reg .f32 a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, i0, i1, i2, det, vx_, vy_, vz_, l2, al, k_, h_l;  .reg .u32 in_; \
     setp.eq.u32 q_, on, 0x800800;  @q_ bra BALL;  setp.eq.u32 q_, on, 0x800801;  @q_ bra TUBE; \
@@ -214,7 +213,7 @@
   NORMAL0: NORMALIZE(nx, ny, nz) \
   NORMAL1: } \
     mov.f32 snx, nx;  mov.f32 sny, ny;  mov.f32 snz, nz; \
-    setp.eq.u32 q_, sm, 0;  setp.eq.or.u32 q_, trimat, 0, q_;  @q_ bra FLAT; \
+    setp.eq.u32 q_, sm, 0;  setp.eq.or.u32 q_, trimat, 0, q_;  setp.gt.or.u32 q_, trimat, 4095, q_;  @q_ bra FLAT; \
     { .reg .f32 bu, bv, bw, x_, y_, z_;  .reg .u32 zero_, one_;  mov.u32 zero_, 0;  mov.u32 one_, 1; \
       call (b0_), _optix_hitobject_get_attribute, (zero_);  call (b1_), _optix_hitobject_get_attribute, (one_); \
       mov.b32 bu, b0_;  mov.b32 bv, b1_;  sub.f32 bw, 1.0, bu;  sub.f32 bw, bw, bv; \
@@ -248,7 +247,11 @@
     and.b32 m_, att, bit;  setp.ne.u32 q_, m_, 0;  selp.b32 v, c_, b, q_; }
 #define MATERIAL { .reg .u32 vx, vy, vz, bx, by, bz, att, s, ix, t, cnt, ptr;  .reg .u64 pool, a, mask, bit, bel;  .reg .pred q; \
     VOXAXIS(vx, ox, nx)  VOXAXIS(vy, oy, ny)  VOXAXIS(vz, oz, nz) \
-    mov.u32 mat, trimat;  setp.ne.u32 q, trimat, 0;  @q bra DAGE; \
+    mov.u32 mat, trimat;  setp.gt.u32 q, trimat, 4095;  @!q bra DAGN; \
+    /* the triangle carries its colour itself, square root coded */ \
+    mov.u32 mat, 0;  mov.f32 aw, 0.0;  bfe.u32 t, num, 0, 8;  cvt.rn.f32.u32 ar, t;  bfe.u32 t, num, 8, 8;  cvt.rn.f32.u32 ag, t;  bfe.u32 t, num, 16, 8;  cvt.rn.f32.u32 ab, t; \
+    mul.f32 ar, ar, ar;  mul.f32 ar, ar, 1.5378701e-5;  mul.f32 ag, ag, ag;  mul.f32 ag, ag, 1.5378701e-5;  mul.f32 ab, ab, ab;  mul.f32 ab, ab, 1.5378701e-5;  bra DAGF; \
+  DAGN: setp.ne.u32 q, trimat, 0;  @q bra DAGE; \
     CP(pool, P_POOL)  mov.u32 bx, vx;  mov.u32 by, vy;  mov.u32 bz, vz;  mov.u32 att, 0; \
     /* start at the node of the cell that was hit, not at the root */ \
     and.b32 s, num, 0x7fffff;  CP(a, P_NODES)  mad.wide.u32 a, s, 4, a;  ld.global.u32 ptr, [a]; \
@@ -266,7 +269,8 @@
     setp.ne.u32 q, mat, 0;  @q bra DAGE; \
   DAGR: add.u32 att, att, 1;  setp.gt.u32 q, att, 7;  @q bra DAGE; \
     ACROSS(vx, bx, ox, nx, 1)  ACROSS(vy, by, oy, ny, 2)  ACROSS(vz, bz, oz, nz, 4)  bra DAGS; \
-  DAGE: CP(a, P_PAL)  mad.wide.u32 a, mat, 16, a;  ld.global.v4.f32 {ar, ag, ab, aw}, [a]; }
+  DAGE: CP(a, P_PAL)  mad.wide.u32 a, mat, 16, a;  ld.global.v4.f32 {ar, ag, ab, aw}, [a]; \
+  DAGF: }
 
 // step off the surface and switch to the smooth normal
 // (further, where coordinates are large and rounded)
@@ -295,13 +299,15 @@
 #define SKYMAP(r, g, b, w, X, Y, Z) ENV(r, g, b, w, X, Y, Z, P_SKY, P_SKYN)
 #define SKYLOW(r, g, b, X, Y, Z) { .reg .f32 w_;  ENV(r, g, b, w_, X, Y, Z, P_SKYLO, P_SKYLON) }
 
-// transmittance T of height fog over distance t from the eye along (X, Y, Z)
-#define FOG(T, t, Y) { .reg .f32 k_, h_, y_, z_, a_, b_, e_;  .reg .pred q_;  CV4(k_, h_, y_, z_, P_FOG) \
+// transmittance of height fog over distance t from the eye along (X, Y, Z). Air scatters blue
+// more than red, so what is far turns blue
+#define FOG(TR, TG, TB, t, Y) { .reg .f32 k_, h_, y_, z_, a_, b_, e_;  .reg .pred q_;  CV4(k_, h_, y_, z_, P_FOG) \
     FROM.f32 a_, [params+P_EYE+4];  sub.f32 a_, a_, y_;  max.f32 a_, a_, 0.0;  mul.f32 a_, a_, h_;  neg.f32 a_, a_;  ex2.approx.f32 a_, a_; \
     mul.f32 b_, Y, t;  mul.f32 b_, b_, h_;  max.f32 b_, b_, -8.0; \
     abs.f32 e_, b_;  setp.lt.f32 q_, e_, 1e-3;  selp.f32 b_, 1e-3, b_, q_; \
     neg.f32 e_, b_;  ex2.approx.f32 e_, e_;  sub.f32 e_, 1.0, e_;  rcp.approx.f32 b_, b_;  mul.f32 e_, e_, b_; \
-    mul.f32 e_, e_, a_;  mul.f32 e_, e_, k_;  mul.f32 e_, e_, t;  neg.f32 e_, e_;  ex2.approx.f32 T, e_; }
+    mul.f32 e_, e_, a_;  mul.f32 e_, e_, k_;  mul.f32 e_, e_, t;  neg.f32 e_, e_; \
+    ex2.approx.f32 TG, e_;  mul.f32 k_, e_, 0.62;  ex2.approx.f32 TR, k_;  mul.f32 k_, e_, 1.75;  ex2.approx.f32 TB, k_; }
 
 // two blue noise values, another pair per slot, golden-ratio sequence over time
 #define BLUE(a, b, slot) { .reg .u32 i_, j_;  .reg .u64 a_;  .reg .f32 f_, t_; \
@@ -413,9 +419,10 @@ MIRLIT: \
     fma.rn.f32 c2r, r3, scr, c2r;  fma.rn.f32 c2g, r3, scg, c2g;  fma.rn.f32 c2b, r3, scb, c2b; \
 MIRSHADE: \
     fma.rn.f32 gr, ar, c2r, gr;  fma.rn.f32 gg, ag, c2g, gg;  fma.rn.f32 gb, ab, c2b, gb; \
-    FOG(r3, r4, dy) \
-    max.f32 r4, dy, 0.03;  SKYLOW(r0, r1, r2, dx, r4, dz)  sub.f32 r4, 1.0, r3; \
-    mul.f32 gr, gr, r3;  fma.rn.f32 gr, r0, r4, gr;  mul.f32 gg, gg, r3;  fma.rn.f32 gg, r1, r4, gg;  mul.f32 gb, gb, r3;  fma.rn.f32 gb, r2, r4, gb; \
+    { .reg .f32 fr_, fg_, fb_;  FOG(fr_, fg_, fb_, r4, dy) \
+    max.f32 r4, dy, 0.03;  SKYLOW(r0, r1, r2, dx, r4, dz) \
+    mul.f32 gr, gr, fr_;  sub.f32 r4, 1.0, fr_;  fma.rn.f32 gr, r0, r4, gr;  mul.f32 gg, gg, fg_;  sub.f32 r4, 1.0, fg_;  fma.rn.f32 gg, r1, r4, gg; \
+    mul.f32 gb, gb, fb_;  sub.f32 r4, 1.0, fb_;  fma.rn.f32 gb, r2, r4, gb; } \
   MIRDONE: }
 
 #ifndef IMAGE
@@ -482,9 +489,9 @@ PRIM:
     @p bra DRY;
     // the way through water: absorption, and light scattered back in the body colour
     selp.f32 r3, th, 60.0, hit;  mov.u32 wet, 0;
-    mul.f32 r0, r3, -0.50;  mul.f32 r1, r3, -0.16;  mul.f32 r2, r3, -0.12;
+    mul.f32 r0, r3, -0.62;  mul.f32 r1, r3, -0.26;  mul.f32 r2, r3, -0.22;
     ex2.approx.f32 r0, r0;  ex2.approx.f32 r1, r1;  ex2.approx.f32 r2, r2;
-    mul.f32 r3, r3, -0.20;  ex2.approx.f32 r3, r3;  sub.f32 r3, 1.0, r3;
+    mul.f32 r3, r3, -0.30;  ex2.approx.f32 r3, r3;  sub.f32 r3, 1.0, r3;
     mul.f32 c0v, mr, r3;  fma.rn.f32 er, c0v, c0r, er;  mul.f32 c0v, mg, r3;  fma.rn.f32 eg, c0v, c0g, eg;
     mul.f32 c0v, mb, r3;  fma.rn.f32 eb, c0v, c0b, eb;
     mul.f32 mr, mr, r0;  mul.f32 mg, mg, r1;  mul.f32 mb, mb, r2;
@@ -721,10 +728,11 @@ SOLID:
     @vis bra NOSUN;
     call (sdist), _optix_hitobject_get_ray_tmax, ();
 NOSUN:
-    FOG(r3, tsum, d0y)
-    max.f32 r4, d0y, 0.03;  SKYLOW(r0, r1, r2, d0x, r4, d0z)  sub.f32 r4, 1.0, r3;
-    mul.f32 er, er, r3;  fma.rn.f32 er, r0, r4, er;  mul.f32 eg, eg, r3;  fma.rn.f32 eg, r1, r4, eg;  mul.f32 eb, eb, r3;  fma.rn.f32 eb, r2, r4, eb;
-    mul.f32 ar, ar, r3;  mul.f32 ag, ag, r3;  mul.f32 ab, ab, r3;
+    { .reg .f32 fr_, fg_, fb_;  FOG(fr_, fg_, fb_, tsum, d0y)
+    max.f32 r4, d0y, 0.03;  SKYLOW(r0, r1, r2, d0x, r4, d0z)
+    mul.f32 er, er, fr_;  sub.f32 r4, 1.0, fr_;  fma.rn.f32 er, r0, r4, er;  mul.f32 eg, eg, fg_;  sub.f32 r4, 1.0, fg_;  fma.rn.f32 eg, r1, r4, eg;
+    mul.f32 eb, eb, fb_;  sub.f32 r4, 1.0, fb_;  fma.rn.f32 eb, r2, r4, eb;
+    mul.f32 ar, ar, fr_;  mul.f32 ag, ag, fg_;  mul.f32 ab, ab, fb_; }
     // albedo as 3 x 8 bit (square root coded) + normal id
     sqrt.approx.f32 r0, ar;  sqrt.approx.f32 r1, ag;  sqrt.approx.f32 r2, ab;
     fma.rn.f32 r0, r0, 255.0, 0.5;  fma.rn.f32 r1, r1, 255.0, 0.5;  fma.rn.f32 r2, r2, 255.0, 0.5;

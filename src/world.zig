@@ -18,6 +18,7 @@
 const std = @import("std");
 const optix = @import("optix.zig");
 const mesher = @import("mesher.zig");
+const detail = @import("detail.zig");
 const gpu = @import("gpu.zig");
 const dagm = @import("dag.zig");
 const Ranges = @import("ranges.zig").Ranges;
@@ -53,7 +54,7 @@ const Pace = struct {
         return @as(f64, @floatFromInt(meshes)) + @as(f64, @floatFromInt(triangles)) / 1024;
     }
 };
-const id_rotated = 1 << 27;
+const max_triangles = 1 << 28; // so viel fasst die instanceId
 
 pub const Light = extern struct { position: [3]f32, intensity: f32, color: [3]f32 };
 const GpuLight = extern struct { position: [3]f32, intensity: f32, color: [3]f32, pad: f32 = 0 };
@@ -150,9 +151,9 @@ pub const World = struct {
     retired: std.ArrayList(Geometry) = .empty, // bis zum commit noch sichtbar
 
     attributes: Ranges = .{},
-    attributes_gpu: gpu.Buffer = .{},
+    attributes_gpu: gpu.Growing = .{ .most = max_triangles * 8 },
     smooth: Ranges = .{},
-    smooth_gpu: gpu.Buffer = .{},
+    smooth_gpu: gpu.Growing = .{ .most = 192 << 20 },
 
     /// Einstieg in den DAG je Abschnitt (ab 1) und danach je vernetzter Zelle: ein
     /// Treffer beginnt dort statt an der Wurzel. Netze bleiben so gültig, wenn der DAG
@@ -249,7 +250,8 @@ pub const World = struct {
         for (w.retired.items) |*x| w.g.freeAccel(&x.accel);
         w.g.freeAccel(&w.next);
         w.g.freeAccel(&w.scene);
-        for ([_]*gpu.Buffer{ &w.dag_gpu, &w.attributes_gpu, &w.smooth_gpu, &w.nodes_gpu, &w.instances_gpu, &w.lights_gpu, &w.grid_gpu }) |b| b.deinit(w.g);
+        for ([_]*gpu.Growing{ &w.attributes_gpu, &w.smooth_gpu }) |b| b.deinit(w.g);
+        for ([_]*gpu.Buffer{ &w.dag_gpu, &w.nodes_gpu, &w.instances_gpu, &w.lights_gpu, &w.grid_gpu }) |b| b.deinit(w.g);
         gpa.free(w.sections);
         w.endSweep();
         w.dag.deinit();
@@ -758,7 +760,7 @@ pub const World = struct {
     fn upload(w: *World, m: *const mesher.Mesh) Error!Geometry {
         if (m.len() == 0) return .{};
         const round = m.points.items.len != 0;
-        if (w.attributes.end + m.len() >= id_rotated) return invalid("mehr als 2^27 Dreiecke", .{});
+        if (w.attributes.end + m.len() >= max_triangles) return invalid("mehr als 2^28 Dreiecke", .{});
         var x = Geometry{
             .accel = if (round) try w.g.buildRound(m.points.items, m.segments.items) else try w.g.buildTriangles(m.triangles.items),
             .hit = if (!round) 0 else if (m.segments.items.len == 0) gpu.hit_sphere else gpu.hit_segment,
@@ -859,6 +861,7 @@ pub const World = struct {
             try w.meshes.append(w.gpa, null);
             break :blk w.meshes.items.len - 1;
         };
+        for (w.mesh.attributes.items) |*a| a.material |= mesher.placed;
         w.meshes.items[i] = .{ .geometry = try w.upload(&w.mesh), .mask = mask }; // bei Fehler bleibt der Platz leer
         return @intCast(i);
     }
@@ -875,20 +878,18 @@ pub const World = struct {
         w.meshes.items[i] = null;
     }
 
-    fn checkTransform(t: *const [12]f32) Error!u32 {
+    fn checkTransform(t: *const [12]f32) Error!void {
         const det = t[0] * (t[5] * t[10] - t[6] * t[9]) - t[1] * (t[4] * t[10] - t[6] * t[8]) + t[2] * (t[4] * t[9] - t[5] * t[8]);
         if (!(@abs(det) > 0) or !std.math.isFinite(det + t[3] + t[7] + t[11])) return invalid("Matrix ist nicht umkehrbar", .{});
-        const plain = t[1] == 0 and t[2] == 0 and t[4] == 0 and t[6] == 0 and t[8] == 0 and t[9] == 0 and t[0] == t[5] and t[5] == t[10] and t[0] > 0;
-        return if (plain) 0 else id_rotated;
     }
 
     pub fn addInstance(w: *World, mesh: u32, transform: *const [12]f32) Error!u32 {
         const m = try w.getMesh(mesh);
-        const flag = try checkTransform(transform);
+        try checkTransform(transform);
         const r = try w.takeSlots(1, .{ 0, 0, 0 });
         errdefer w.giveSlots(r) catch {};
         try w.placed.put(w.gpa, r.start, mesh);
-        w.instances.items[r.start] = .{ .transform = transform.*, .instanceId = m.geometry.attributes.start | flag, .sbtOffset = m.geometry.hit, .visibilityMask = m.mask, .traversableHandle = m.geometry.accel.handle };
+        w.instances.items[r.start] = .{ .transform = transform.*, .instanceId = m.geometry.attributes.start, .sbtOffset = m.geometry.hit, .visibilityMask = m.mask, .traversableHandle = m.geometry.accel.handle };
         m.instances += 1;
         w.live += 1;
         return r.start;
@@ -896,10 +897,10 @@ pub const World = struct {
 
     pub fn moveInstance(w: *World, i: u32, transform: *const [12]f32) Error!void {
         const mesh = w.placed.get(i) orelse return invalid("unbekannte Instanz {d}", .{i});
-        const flag = try checkTransform(transform);
+        try checkTransform(transform);
         const s = &w.instances.items[i];
         s.transform = transform.*;
-        s.instanceId = (try w.getMesh(mesh)).geometry.attributes.start | flag;
+        s.instanceId = (try w.getMesh(mesh)).geometry.attributes.start;
         try w.instances_dirty.append(w.gpa, .{ .start = i, .len = 1 });
         w.stray +|= 1;
     }
@@ -1599,44 +1600,107 @@ pub const World = struct {
         var total: usize = 0;
         for (parts) |q| total += q.to - q.from;
         if (total == 0) return;
-        if (w.attributes.end + total >= id_rotated) return invalid("mehr als 2^27 Dreiecke", .{});
+        if (w.attributes.used + total >= max_triangles) return invalid("mehr als 2^28 Dreiecke", .{});
         const size = @sizeOf(mesher.Triangle);
         try w.g.upload.reserve(w.g, total * size);
-        const whole = w.attributes.take(@intCast(total));
-        errdefer w.attributes.give(w.gpa, whole) catch {};
+        // Kleine Netze liegen am Stück, das spart Aufträge; große füllen einzeln die Lücken
+        const apart = total > counts.len * 1024;
+        const whole = if (apart) Ranges.Range{} else w.attributes.take(@intCast(total));
+        errdefer for (out) |*x| {
+            w.attributes.give(w.gpa, x.attributes) catch {};
+            x.* = .{};
+        };
+        var start = whole.start;
+        for (counts, out) |c, *x| if (c != 0) {
+            x.attributes = if (apart) w.attributes.take(c) else .{ .start = start, .len = c };
+            start += c;
+        };
+        if (w.attributes.end >= max_triangles) return invalid("mehr als 2^28 Dreiecke", .{});
         try w.attributes_gpu.grow(w.g, @as(usize, w.attributes.end) * 8);
         var at: u64 = 0;
         for (parts) |q| {
             try w.g.write(w.g.upload.ptr + at * size, std.mem.sliceAsBytes(q.mesh.triangles.items[q.from..q.to]));
-            try w.g.write(w.attributes_gpu.ptr + (whole.start + at) * 8, std.mem.sliceAsBytes(q.mesh.attributes.items[q.from..q.to]));
             at += q.to - q.from;
+        }
+        var part: usize = 0;
+        var done: usize = 0; // Dreiecke aus `parts[part]`
+        for (out) |x| {
+            var to = x.attributes.start;
+            const end = to + x.attributes.len;
+            while (to != end) {
+                const q = &parts[part];
+                const from = q.from + done;
+                const n = @min(end - to, q.to - from);
+                try w.g.write(w.attributes_gpu.ptr + @as(u64, to) * 8, std.mem.sliceAsBytes(q.mesh.attributes.items[from..][0..n]));
+                to += @intCast(n);
+                done += n;
+                if (q.from + done == q.to) {
+                    part += 1;
+                    done = 0;
+                }
+            }
         }
         const accels = &w.batch.accels;
         try accels.resize(w.gpa, counts.len);
         @memset(accels.items, .{});
         errdefer for (accels.items) |*a| w.g.freeAccel(a);
         try w.g.buildMeshes(w.g.upload.ptr, counts, accels.items);
-        var start = whole.start;
-        for (counts, accels.items, out) |c, a, *x| if (c != 0) {
-            x.* = .{ .accel = a, .attributes = .{ .start = start, .len = c } };
-            start += c;
-        };
+        for (accels.items, out) |a, *x| x.accel = a;
     }
 
     // ------------------------------------------------------------ Ferne
 
     /// Zerlegt `size` Würfel samt Rand in Flächen; auch neben allem anderen her.
-    pub fn makeBlock(w: *const World, size: [3]u32, grid: [*]const u16) Error!*Block {
+    pub fn makeBlock(w: *const World, size: [3]u32, grid: [*]const u16, heights: [2]f32) Error!*Block {
+        for (heights) |h| if (!(h > 0 and h <= 1)) return invalid("Höhe im Würfel: über 0 bis 1", .{});
         for (size) |n| if (n == 0 or n > 512) return invalid("Fernabschnitt: 1 bis 512 Würfel je Achse", .{});
         const cubes = grid[0 .. @as(usize, size[0] + 2) * (size[1] + 2) * (size[2] + 2)];
-        for (cubes) |m| if (m > dagm.max_material) return invalid("Material {d} > {d}", .{ m, dagm.max_material });
+        for (cubes) |m| {
+            const q = m & ~mesher.layer;
+            if (q > dagm.max_material or (q != m and (q == 0 or w.clear[q]))) return invalid("Material {d} geht hier nicht", .{m});
+        }
         const b = try w.gpa.create(Block);
         b.* = .{ .size = size };
         errdefer w.freeBlock(b);
-        try mesher.blocks(&b.mesh, w.gpa, size, cubes, &w.clear, false);
+        try mesher.blocks(&b.mesh, w.gpa, size, cubes, &w.clear, false, heights);
         b.middle = @intCast(b.mesh.len());
-        try mesher.blocks(&b.mesh, w.gpa, size, cubes, &w.clear, true);
+        try mesher.blocks(&b.mesh, w.gpa, size, cubes, &w.clear, true, heights);
         return b;
+    }
+    /// Dasselbe als glatte Fläche, siehe `mesher.net`
+    pub fn makeSmooth(w: *const World, size: [3]u32, grid: [*]const u16, fill: [*]const u8, looks: []const detail.Look) Error!*Block {
+        for (size) |n| if (n == 0 or n > 512) return invalid("Fernabschnitt: 1 bis 512 Würfel je Achse", .{});
+        const count = @as(usize, size[0] + 2) * (size[1] + 2) * (size[2] + 2);
+        for (grid[0..count]) |m| if (m >= looks.len or m > dagm.max_material) return invalid("Material {d} ohne Aussehen", .{m});
+        const b = try w.gpa.create(Block);
+        b.* = .{ .size = size };
+        errdefer w.freeBlock(b);
+        try mesher.net(&b.mesh, w.gpa, size, grid[0..count], fill[0..count], looks, &w.clear, false);
+        b.middle = @intCast(b.mesh.len());
+        try mesher.net(&b.mesh, w.gpa, size, grid[0..count], fill[0..count], looks, &w.clear, true);
+        return b;
+    }
+    /// Einzelne deckende Dreiecke dazu, in Würfeln
+    pub fn addToBlock(w: *const World, b: *Block, facets: []const detail.Facet) Error!void {
+        const old = b.mesh.len();
+        errdefer {
+            b.mesh.triangles.shrinkRetainingCapacity(old);
+            b.mesh.attributes.shrinkRetainingCapacity(old);
+        }
+        for (facets) |f| {
+            if (f.material > dagm.max_material) return invalid("Material {d} > {d}", .{ f.material, dagm.max_material });
+            const n = b.mesh.len();
+            try b.mesh.add(w.gpa, f.position, @intCast(f.material));
+            if (b.mesh.len() == n or f.material != 0) continue;
+            const a = &b.mesh.attributes.items[n];
+            a.material = mesher.own_color;
+            a.index = mesher.packColor(f.color);
+        }
+        // Durchsichtiges bleibt hinten
+        const more = b.mesh.len() - old;
+        std.mem.rotate(mesher.Triangle, b.mesh.triangles.items[b.middle..], old - b.middle);
+        std.mem.rotate(mesher.Attribute, b.mesh.attributes.items[b.middle..], old - b.middle);
+        b.middle += @intCast(more);
     }
     pub fn freeBlock(w: *const World, b: *Block) void {
         b.mesh.deinit(w.gpa);

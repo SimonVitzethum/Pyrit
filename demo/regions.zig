@@ -2,9 +2,10 @@
 //! vorberechnen. Koordinaten: Blöcke wie im Spiel, nur y beginnt bei 0 statt -64.
 //!
 //! Ablauf: `scan` sammelt alle Blockzustände, bench/minecraft/world.py macht daraus Stoffe und
-//! Zellen, `bake` legt die Welt in Würfeln von 2, 4, 8 und 16 Blöcken ab.
+//! Zellen, `bake` legt die Welt in Würfeln von 2, 4, 8 und 16 Blöcken ab, jeder mit seiner Füllung.
 
 const std = @import("std");
+const p = @import("pyrit");
 const Allocator = std.mem.Allocator;
 const c = std.c;
 const print = std.debug.print;
@@ -12,7 +13,7 @@ const print = std.debug.print;
 pub const tall = 384;
 pub const edge = 32; // Regionen je Kante des Ausschnitts: 1024 Chunks
 pub const chunks = edge * 32;
-pub const top_level = 5;
+pub const top_level = 4;
 pub const Chunk = [tall * 256]u16; // x + 16 (z + 16 y)
 
 /// Woher ein Chunk kommt: fehlende werden an der Grenze des Vorhandenen gespiegelt
@@ -398,9 +399,51 @@ pub fn opaque_(water: []const bool, m: u16) bool {
     return m != 0 and !water[m];
 }
 
-/// Ein Würfel je Block: Schnee und Teppich färben den Block darunter; was tief unter der
+/// Aus einem Würfel und dem dünnen Belag darauf wird ein eigener Stoff: Seiten vom einen,
+/// Oberseite vom anderen. Welche Paare vorkommen, sammelt `bake`; danach stehen sie in der Datei. Für die groben Stufen,
+/// in denen der Belag dünner als ein Bildpunkt ist.
+pub const Pairs = struct {
+    first: u16, // Stoff des ersten Paars
+    list: [size][2]u16 = undefined,
+    count: u32 = 0,
+    table: []std.atomic.Value(u16), // je Belag und Würfel, 0: noch keiner
+    looks: []p.Look,
+    busy: std.atomic.Mutex = .unlocked,
+    const size = 4096;
+
+    pub fn create(gpa: Allocator, first: usize, looks: []p.Look) !*Pairs {
+        const q = try gpa.create(Pairs);
+        q.* = .{ .first = @intCast(first), .looks = looks, .table = try gpa.alloc(std.atomic.Value(u16), size * size) };
+        @memset(q.table, .init(0));
+        return q;
+    }
+    fn add(q: *Pairs, under: u16, cover: u16) u16 {
+        if (q.first + q.count >= size) return cover;
+        const m: u16 = @intCast(q.first + q.count);
+        q.list[q.count] = .{ under, cover };
+        q.count += 1;
+        q.table[@as(usize, cover) * size + under].store(m, .release);
+        return m;
+    }
+    fn of(q: *Pairs, under: u16, cover: u16) u16 {
+        const at = &q.table[@as(usize, cover) * size + under];
+        const m = at.load(.acquire);
+        if (m != 0) return m;
+        while (!q.busy.tryLock()) std.atomic.spinLoopHint();
+        defer q.busy.unlock();
+        const again = at.load(.acquire);
+        if (again != 0) return again;
+        if (q.first + q.count < size) {
+            q.looks[q.first + q.count] = q.looks[under];
+            q.looks[q.first + q.count].top = q.looks[cover].top;
+        }
+        return q.add(under, cover);
+    }
+};
+
+/// Ein Würfel je Block: Schnee und Teppich färben den Block darunter von oben; was tief unter der
 /// Oberfläche liegt, wird Fels, damit Höhlen keine Flächen erzeugen.
-pub fn cubes(chunk: *const Chunk, states: []const State, water: []const bool, rock: u16, out: *Chunk) void {
+pub fn cubes(chunk: *const Chunk, states: []const State, water: []const bool, rock: u16, pairs: ?*Pairs, out: *Chunk) void {
     var low: usize = tall;
     for (0..256) |i| {
         var y: usize = tall;
@@ -410,7 +453,9 @@ pub fn cubes(chunk: *const Chunk, states: []const State, water: []const bool, ro
             out[i + 256 * y] = s.cube;
             if (y + 1 < tall and opaque_(water, s.cube)) {
                 const over = states[chunk[i + 256 * (y + 1)]].cover;
-                if (over != 0) out[i + 256 * y] = over;
+                if (over != 0) if (pairs) |k| {
+                    out[i + 256 * y] = k.of(s.cube, over);
+                };
             }
         }
         y = tall;
@@ -420,12 +465,14 @@ pub fn cubes(chunk: *const Chunk, states: []const State, water: []const bool, ro
     @memset(out[0 .. 256 * (low -| 6)], rock);
 }
 
-pub const Header = extern struct { magic: u32 = 0x46525950, levels: u32 = top_level, index: u64, x: i32, z: i32 };
-const Kind = enum(u8) { same, small, raw };
+pub const Header = extern struct { magic: u32 = 0x48525950, levels: u32 = top_level, index: u64, x: i32, z: i32, first: u32, pairs: u32 };
+const Kind = enum(u8) { same, small, raw, medium };
 
 pub const Pyramid = struct {
     data: []align(4096) const u8,
     index: [top_level][]align(1) const u64,
+    first: u32, // Stoff des ersten Paars, siehe `Pairs`
+    pairs: []align(1) const [2]u16,
 
     fn size(level: usize) [2]usize {
         return .{ @as(usize, chunks) >> @intCast(level), ((@as(usize, tall) >> @intCast(level)) + 15) / 16 };
@@ -439,38 +486,45 @@ pub const Pyramid = struct {
         if (n < @sizeOf(Header)) return error.BadFile;
         const data = try std.posix.mmap(null, @intCast(n), .{ .READ = true }, .{ .TYPE = .SHARED }, file, 0);
         const h: *const Header = @ptrCast(data.ptr);
-        if (h.magic != (Header{ .index = 0, .x = 0, .z = 0 }).magic or h.levels != top_level) return error.BadFile;
-        var p = Pyramid{ .data = data, .index = undefined };
+        if (h.magic != (Header{ .index = 0, .x = 0, .z = 0, .first = 0, .pairs = 0 }).magic or h.levels != top_level) return error.BadFile;
+        var t = Pyramid{ .data = data, .index = undefined, .first = h.first, .pairs = undefined };
         var at = h.index;
-        for (&p.index, 1..) |*x, k| {
+        for (&t.index, 1..) |*x, k| {
             const s = size(k);
             x.* = @ptrCast(data[at..][0 .. s[0] * s[0] * s[1] * 8]);
             at += x.len * 8;
         }
-        return p;
+        t.pairs = @ptrCast(data[at..][0 .. h.pairs * 4]);
+        return t;
     }
-    /// Ein einzelner Würfel
-    pub fn cube(p: *const Pyramid, level: usize, q: [3]i32) u16 {
+    /// Material eines Würfels, der wenigstens halb voll ist
+    pub fn solid(t: *const Pyramid, level: usize, q: [3]i32) u16 {
+        const v = t.cube(level, q);
+        return if (v >> 12 >= 8) v & 0xfff else 0;
+    }
+    /// Ein einzelner Würfel: Material und in den oberen 4 Bit, wie voll er ist
+    fn cube(t: *const Pyramid, level: usize, q: [3]i32) u16 {
         const s = size(level);
         for (q, [3]usize{ s[0], s[1], s[0] }) |a, n| if (a < 0 or a >= n * 16) return 0;
         const x: usize = @intCast(q[0]);
         const y: usize = @intCast(q[1]);
         const z: usize = @intCast(q[2]);
-        const e = p.index[level - 1][x / 16 + s[0] * (z / 16 + s[0] * (y / 16))];
+        const e = t.index[level - 1][x / 16 + s[0] * (z / 16 + s[0] * (y / 16))];
         const from = e >> 8;
         const i = (x & 15) + 16 * ((y & 15) + 16 * (z & 15));
         switch (@as(Kind, @fromBackingInt(@intCast(e & 255)))) {
             .same => return @intCast(from),
-            .small => return std.mem.readInt(u16, p.data[from + 2 * (p.data[from + 32 + i / 2] >> @intCast(i % 2 * 4) & 15) ..][0..2], .little),
-            .raw => return std.mem.readInt(u16, p.data[from + 2 * i ..][0..2], .little),
+            .small => return std.mem.readInt(u16, t.data[from + 2 * (t.data[from + 32 + i / 2] >> @intCast(i % 2 * 4) & 15) ..][0..2], .little),
+            .raw => return std.mem.readInt(u16, t.data[from + 2 * i ..][0..2], .little),
+            .medium => return std.mem.readInt(u16, t.data[from + 2 * @as(usize, t.data[from + 512 + i]) ..][0..2], .little),
         }
     }
     /// Abschnitt `sect` (relativ zur Ecke des Ausschnitts); null: überall gleich, siehe `same`
-    pub fn get(p: *const Pyramid, level: usize, sect: [3]i32, out: *[4096]u16, same: *u16) bool {
+    pub fn get(t: *const Pyramid, level: usize, sect: [3]i32, out: *[4096]u16, same: *u16) bool {
         const s = size(level);
         same.* = 0;
         if (sect[0] < 0 or sect[1] < 0 or sect[2] < 0 or sect[0] >= s[0] or sect[1] >= s[1] or sect[2] >= s[0]) return false;
-        const e = p.index[level - 1][@as(usize, @intCast(sect[0])) + s[0] * (@as(usize, @intCast(sect[2])) + s[0] * @as(usize, @intCast(sect[1])))];
+        const e = t.index[level - 1][@as(usize, @intCast(sect[0])) + s[0] * (@as(usize, @intCast(sect[2])) + s[0] * @as(usize, @intCast(sect[1])))];
         const from = e >> 8;
         switch (@as(Kind, @fromBackingInt(@intCast(e & 255)))) {
             .same => {
@@ -478,13 +532,17 @@ pub const Pyramid = struct {
                 return false;
             },
             .small => {
-                const palette: *align(1) const [16]u16 = @ptrCast(p.data[from..][0..32]);
-                for (p.data[from + 32 ..][0..2048], 0..) |b, i| {
+                const palette: *align(1) const [16]u16 = @ptrCast(t.data[from..][0..32]);
+                for (t.data[from + 32 ..][0..2048], 0..) |b, i| {
                     out[2 * i] = palette[b & 15];
                     out[2 * i + 1] = palette[b >> 4];
                 }
             },
-            .raw => @memcpy(std.mem.asBytes(out), p.data[from..][0..8192]),
+            .raw => @memcpy(std.mem.asBytes(out), t.data[from..][0..8192]),
+            .medium => {
+                const palette: *align(1) const [256]u16 = @ptrCast(t.data[from..][0..512]);
+                for (t.data[from + 512 ..][0..4096], out) |b, *o| o.* = palette[b];
+            },
         }
         return true;
     }
@@ -498,6 +556,8 @@ const Bake = struct {
     states: []const State,
     water: []const bool,
     rock: u16,
+    looks: []const p.Look,
+    pairs: *Pairs,
     file: c_int,
     end: std.atomic.Value(u64) = .init(@sizeOf(Header)),
     index: [top_level][]u64,
@@ -523,29 +583,43 @@ const Bake = struct {
             const z = k / 32;
             const there = b.area.read(s, b.sources, @intCast(@as(i64, b.area.x) * 32 + @as(i64, @intCast(rx * 32 + x))), @intCast(@as(i64, b.area.z) * 32 + @as(i64, @intCast(rz * 32 + z))), &names, &chunk[0]) catch false;
             if (!there) continue;
-            cubes(&chunk[0], b.states, b.water, b.rock, &chunk[1]);
-            for (0..tall) |y| for (0..16) |j| @memcpy(grid[x * 16 + 512 * (z * 16 + j + 512 * y) ..][0..16], chunk[1][16 * (j + 16 * y) ..][0..16]);
+            cubes(&chunk[0], b.states, b.water, b.rock, b.pairs, &chunk[1]);
+            for (0..tall) |y| for (0..16) |j| @memcpy(grid[x * 16 + 512 * (y + tall * (z * 16 + j)) ..][0..16], chunk[1][16 * (j + 16 * y) ..][0..16]);
         }
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(b.gpa);
         var n: usize = 512;
         var h: usize = tall;
+        var fill = try b.gpa.alloc(u8, grid.len);
+        defer b.gpa.free(fill);
+        for (fill, grid) |*f, m| f.* = if (m == 0) 0 else 255;
         for (1..top_level + 1) |level| {
-            const half = b.gpa.alloc(u16, n / 2 * (n / 2) * (h / 2)) catch return error.OutOfMemory;
-            for (0..h / 2) |y| for (0..n / 2) |z| for (0..n / 2) |x| {
-                half[x + n / 2 * (z + n / 2 * y)] = shrink(grid, n, x * 2, y * 2, z * 2);
+            const half = try b.gpa.alloc(u16, n / 2 * (n / 2) * (h / 2));
+            const filled = b.gpa.alloc(u8, half.len) catch |e| {
+                b.gpa.free(half);
+                return e;
             };
+            p.pyr_reduce_cubes(&.{ @intCast(n), @intCast(h), @intCast(n) }, grid.ptr, fill.ptr, b.looks.ptr, half.ptr, filled.ptr);
             b.gpa.free(grid);
+            b.gpa.free(fill);
             grid = half;
+            fill = filled;
             n /= 2;
             h /= 2;
             const size = Pyramid.size(level);
             const side = n / 16;
+            const kept = try b.gpa.alloc(u8, fill.len);
+            defer b.gpa.free(kept);
+            p.pyr_keep_thin(&.{ @intCast(n), @intCast(h), @intCast(n) }, fill.ptr, kept.ptr);
             for (0..size[1]) |y| for (0..side) |z| for (0..side) |x| {
                 var v: [4096]u16 = undefined;
                 for (&v, 0..) |*q, i| {
                     const yy = y * 16 + (i >> 4 & 15);
-                    q.* = if (yy < h) grid[x * 16 + (i & 15) + n * (z * 16 + (i >> 8) + n * yy)] else 0;
+                    q.* = 0;
+                    if (yy >= h) continue;
+                    const j = x * 16 + (i & 15) + n * (yy + h * (z * 16 + (i >> 8)));
+                    const f = (@as(u16, kept[j]) + 8) / 17;
+                    if (f != 0) q.* = grid[j] | f << 12;
                 }
                 b.index[level - 1][rx * side + x + size[0] * (rz * side + z + size[0] * y)] = try pack(b.gpa, &out, &v);
             };
@@ -571,36 +645,17 @@ const Bake = struct {
         }
     }
 
-    fn shrink(g: []const u16, n: usize, x: usize, y: usize, z: usize) u16 {
-        var v: [2][4]u16 = undefined;
-        var filled: [2]u32 = .{ 0, 0 };
-        for (&v, &filled, 0..) |*row, *f, j| {
-            const at = x + n * (z + n * (y + j));
-            row.* = .{ g[at], g[at + 1], g[at + n], g[at + n + 1] };
-            for (row) |m| f.* += @intFromBool(m != 0);
-        }
-        if (filled[0] + filled[1] < 4) return 0;
-        const row = if (filled[1] >= 2) &v[1] else &v[0]; // von oben gesehen
-        var best: u16 = 0;
-        var votes: u32 = 0;
-        for (row) |m| {
-            var k: u32 = 0;
-            for (row) |o| k += @intFromBool(m == o);
-            if (m != 0 and k > votes) {
-                best = m;
-                votes = k;
-            }
-        }
-        return best;
-    }
-
     fn pack(gpa: Allocator, out: *std.ArrayList(u8), v: *const [4096]u16) !u64 {
-        var palette: [16]u16 = @splat(0);
+        var palette: [256]u16 = @splat(0);
         var count: usize = 0;
-        var small: [2048]u8 = @splat(0);
-        for (v, 0..) |m, i| {
+        var number: [4096]u8 = undefined;
+        for (v, &number, 0..) |m, *o, i| {
+            if (i != 0 and m == v[i - 1]) {
+                o.* = number[i - 1];
+                continue;
+            }
             const k = std.mem.indexOfScalar(u16, palette[0..count], m) orelse blk: {
-                if (count == 16) {
+                if (count == palette.len) {
                     const at = out.items.len;
                     try out.appendSlice(gpa, std.mem.asBytes(v));
                     return @as(u64, at) << 8 | @backingInt(Kind.raw);
@@ -609,20 +664,27 @@ const Bake = struct {
                 count += 1;
                 break :blk count - 1;
             };
-            small[i / 2] |= @as(u8, @intCast(k)) << @intCast(i % 2 * 4);
+            o.* = @intCast(k);
         }
         if (count == 1) return @as(u64, palette[0]) << 8;
         const at = out.items.len;
-        try out.appendSlice(gpa, std.mem.asBytes(&palette));
-        try out.appendSlice(gpa, &small);
+        if (count > 16) {
+            try out.appendSlice(gpa, std.mem.asBytes(&palette));
+            try out.appendSlice(gpa, &number);
+            return @as(u64, at) << 8 | @backingInt(Kind.medium);
+        }
+        try out.appendSlice(gpa, std.mem.asBytes(palette[0..16]));
+        for (0..2048) |i| try out.append(gpa, number[2 * i] | number[2 * i + 1] << 4);
         return @as(u64, at) << 8 | @backingInt(Kind.small);
     }
 };
 
-pub fn bake(gpa: Allocator, dir: []const u8, states: []const State, water: []const bool, rock: u16) !void {
+pub fn bake(gpa: Allocator, dir: []const u8, states: []const State, water: []const bool, rock: u16, looks: []const p.Look) !void {
+    const all = try gpa.alloc(p.Look, Pairs.size);
+    @memcpy(all[0..looks.len], looks);
     var path: [4200]u8 = undefined;
     const b = try gpa.create(Bake);
-    b.* = .{ .gpa = gpa, .area = try .open(gpa, dir), .names = try nameList(gpa, dir), .sources = @ptrCast((try load(gpa, dir, "chunks.bin")).ptr), .states = states, .water = water, .rock = rock, .index = undefined, .file = c.open(try std.fmt.bufPrintSentinel(&path, "{s}/fern.bin", .{dir}, 0), .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o644)) };
+    b.* = .{ .gpa = gpa, .area = try .open(gpa, dir), .names = try nameList(gpa, dir), .sources = @ptrCast((try load(gpa, dir, "chunks.bin")).ptr), .states = states, .water = water, .rock = rock, .looks = all, .pairs = try .create(gpa, looks.len, all), .index = undefined, .file = c.open(try std.fmt.bufPrintSentinel(&path, "{s}/fern.bin", .{dir}, 0), .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o644)) };
     if (b.file < 0) return error.WriteFailed;
     defer _ = c.close(b.file);
     for (&b.index, 1..) |*x, k| {
@@ -633,11 +695,12 @@ pub fn bake(gpa: Allocator, dir: []const u8, states: []const State, water: []con
     parallel(edge * edge, 14, b, Bake.run);
     if (b.failed.load(.monotonic) != 0) return error.BakeFailed;
     var at = b.end.load(.monotonic);
-    const h = Header{ .index = at, .x = b.area.x, .z = b.area.z };
+    const h = Header{ .index = at, .x = b.area.x, .z = b.area.z, .first = b.pairs.first, .pairs = b.pairs.count };
     for (b.index) |x| {
         try Bake.write(b.file, std.mem.sliceAsBytes(x), at);
         at += x.len * 8;
     }
+    try Bake.write(b.file, std.mem.sliceAsBytes(b.pairs.list[0..b.pairs.count]), at);
     try Bake.write(b.file, std.mem.asBytes(&h), 0);
-    print("Stufen: {d:.0} MB\n", .{@as(f64, @floatFromInt(at)) / 1e6});
+    print("Stufen: {d:.0} MB, {d} Paare aus Würfel und Belag\n", .{ @as(f64, @floatFromInt(at)) / 1e6, b.pairs.count });
 }

@@ -15,11 +15,15 @@ const tall = regions.tall;
 const Material = extern struct { faces: [3]u32, kind: u32, glow: f32 };
 const Pixels = [64 * 64][4]u8;
 
-/// Kantenlänge des Ausschnitts mit vollem Detail und halbe Kantenlänge von Ring 0; jeder
-/// weitere reicht doppelt so weit
-pub const window = [3]u32{ 384, tall, 384 };
-const reach = 640;
-const rings = 5;
+/// Kantenlänge des Ausschnitts mit allen Voxeln
+pub var window = [3]u32{ 384, tall, 384 };
+fn half0() i32 {
+    return @intCast(window[0] / 2);
+}
+/// Ring k besteht aus Würfeln von 2^k Blöcken, Ring 0 dazu aus vereinfachten Formen von allem,
+/// was kein Würfel ist. Wie weit jeder reicht, folgt aus dem Bild, siehe `Stream.view`.
+const rings = regions.top_level + 1;
+pub var sight: i32 = 8192; // Blöcke in jede Richtung
 /// So weit eilt das Laden der Kamera höchstens voraus
 const ahead = 96;
 
@@ -29,6 +33,7 @@ pub const Pack = struct {
     cells: []align(1) const [4096]u16,
     states: []const regions.State,
     water: []bool,
+    looks: []p.Look, // Mittel je Material, [0] ist Luft
     rock: u16,
 
     pub fn open(gpa: Allocator, dir: []const u8) !Pack {
@@ -46,18 +51,48 @@ pub const Pack = struct {
         q.rock = @intCast(h[4]);
         q.water = try gpa.alloc(bool, h[1] + 1);
         q.water[0] = false;
-        for (q.materials, q.water[1..]) |m, *w| w.* = m.kind == 1;
+        q.looks = try gpa.alloc(p.Look, h[1] + 1);
+        q.looks[0] = .{ .side = @splat(0), .top = @splat(0) };
+        for (q.materials, q.water[1..], q.looks[1..]) |m, *w, *l| {
+            w.* = m.kind == 1;
+            l.* = .{ .side = average(&q.images[m.faces[0]][0]), .top = average(&q.images[m.faces[1]][0]), .kind = m.kind, .emission = m.glow };
+        }
         return q;
     }
+    /// Stoffe für Würfel mit Belag, siehe `regions.Pairs`
+    fn extend(q: *Pack, gpa: Allocator, pairs: []align(1) const [2]u16) !void {
+        const n = q.materials.len;
+        const all = try gpa.alloc(Material, n + pairs.len);
+        @memcpy(all[0..n], q.materials);
+        q.looks = try gpa.realloc(q.looks, all.len + 1);
+        q.water = try gpa.realloc(q.water, all.len + 1);
+        for (pairs, all[n..], q.looks[n + 1 ..], q.water[n + 1 ..]) |k, *m, *l, *w| {
+            if (k[0] == 0 or k[1] == 0 or k[0] > n or k[1] > n) return error.BadFile;
+            m.* = all[k[0] - 1];
+            m.faces[1] = all[k[1] - 1].faces[1];
+            l.* = q.looks[k[0]];
+            l.top = q.looks[k[1]].top;
+            w.* = false;
+        }
+        q.materials = all;
+    }
 };
+
+/// Etwas in einem Chunk, das kein Würfel ist
+const Part = struct { x: u8, z: u8, y: u16, shape: u16 };
+/// Eine Form in Stufen: [k] für Bildpunkte von 1 / 2^k Blöcken
+const Shape = [finest + 1][]const p.Facet;
+const finest = 4;
 
 /// Ein Chunk in Würfeln; gleichförmige Abschnitte ohne eigenen Speicher
 const Column = struct {
     same: [tall / 16]u16,
     data: [tall / 16]?*[4096]u16,
+    parts: []const Part = &.{},
 
     fn make(gpa: Allocator, cube: *const regions.Chunk) !*Column {
         const q = try gpa.create(Column);
+        q.parts = &.{};
         for (&q.same, &q.data, 0..) |*s, *d, y| {
             const v = cube[y * 4096 ..][0..4096];
             s.* = v[0];
@@ -70,6 +105,7 @@ const Column = struct {
     }
     fn destroy(q: *Column, gpa: Allocator) void {
         for (q.data) |d| if (d) |x| gpa.destroy(x);
+        gpa.free(q.parts);
         gpa.destroy(q);
     }
     fn at(q: *const Column, x: usize, y: usize, z: usize) u16 {
@@ -82,6 +118,9 @@ const Tile = struct { level: u32, x: i32, z: i32 };
 const Square = struct {
     lo: [2]i32,
     hi: [2]i32,
+    fn holds(s: Square, q: Square) bool {
+        return s.lo[0] <= q.lo[0] and s.lo[1] <= q.lo[1] and s.hi[0] >= q.hi[0] and s.hi[1] >= q.hi[1];
+    }
     fn has(s: Square, x: i32, z: i32) bool {
         return x >= s.lo[0] and z >= s.lo[1] and x < s.hi[0] and z < s.hi[1];
     }
@@ -89,21 +128,28 @@ const Square = struct {
 /// Kantenlänge eines Fernabschnitts in Würfeln; hoch ist er wie die Welt
 const wide = 32;
 /// Welche Quadrate um eine Stelle welche Stufe zeigen; [0] ist der Ausschnitt, [k + 1] Ring k.
-/// Jedes liegt so, dass außen ganze Fernabschnitte anschließen.
-fn squares(x: i32, z: i32) [rings + 1]Square {
+/// Jedes liegt so, dass außen ganze Fernabschnitte anschließen. Der Ausschnitt folgt der Kamera
+/// sofort, ein Ring erst, wenn sie ein Stück neben seiner Mitte ist: so bleiben die meisten
+/// Schritte klein.
+fn squares(reach: *const [rings]i32, old: ?[rings + 1]Square, x: i32, z: i32) [rings + 1]Square {
     var out: [rings + 1]Square = undefined;
     for (&out, 0..) |*s, k| {
-        const half = if (k == 0) @as(i32, window[0] / 2) else @as(i32, reach) << @intCast(k - 1);
-        const step = @as(i32, wide) << @intCast(k);
+        const half = if (k == 0) half0() else reach[k - 1];
+        const step = @as(i32, wide) << @intCast(@min(k, rings - 1));
         const b = [2]i32{ (x - half) & ~(step - 1), (z - half) & ~(step - 1) };
         s.* = .{ .lo = b, .hi = .{ b[0] + 2 * half, b[1] + 2 * half } };
+        if (k == 0 or old == null) continue;
+        const q = old.?[k];
+        const play = @max(step, @divFloor(half, 10));
+        const near = @abs(q.lo[0] + half - x) <= play and @abs(q.lo[1] + half - z) <= play;
+        if (near and q.hi[0] - q.lo[0] == 2 * half and q.holds(out[k - 1])) s.* = q;
     }
     return out;
 }
 
 const Far = struct { tile: Tile, block: ?*p.Distant };
 /// Offene Seiten eines gezeigten Fernabschnitts und ob dort überhaupt etwas ist
-const Shown = struct { open: u8, any: bool };
+const Shown = struct { open: u8, fine: u8, any: bool, triangles: u32 = 0 }; // `fine`: Stufe der Formen darin
 
 pub const Plan = struct {
     arena: std.heap.ArenaAllocator,
@@ -132,6 +178,16 @@ pub const Stream = struct {
     sources: *const regions.Sources,
     far: regions.Pyramid,
     ids: []u32,
+    shapes: []const Shape, // vereinfachte Zellen, die keine Würfel sind
+    shape_of: []const u16, // je Blockzustand; 0: Würfel oder nichts
+    reach: [rings]i32 = @splat(0), // halbe Kantenlängen der Ringe
+    point: f32 = 1, // Größe eines Bildpunkts in Blöcken je Block Entfernung
+    pixels: f32 = 1.4, // größter Würfel im Bild, den wir wollen
+    used: f32 = 0, // und den, für den der Platz reicht
+    most: f32 = 0, // so viele Dreiecke haben Platz
+    total: f32 = 0, // und so viele sind da
+    squeeze: f32 = 1, // kleiner, wenn der Speicher doch einmal nicht gereicht hat
+    density: f32 = 7.5, // Dreiecke je Würfelsäule, geschätzt, dann gezählt
     scratch: [20]*regions.Scratch,
     free_scratch: std.atomic.Value(u32) = .init((1 << 20) - 1),
     columns: std.AutoHashMapUnmanaged([2]i32, *Column) = .empty,
@@ -142,15 +198,19 @@ pub const Stream = struct {
 
     pub fn open(gpa: Allocator, ctx: *p.Context, dir: []const u8, texture: u32) !*Stream {
         const s = try gpa.create(Stream);
-        s.* = .{ .gpa = gpa, .ctx = ctx, .pack = try .open(gpa, dir), .area = try .open(gpa, dir), .names = try regions.nameList(gpa, dir), .sources = @ptrCast((try regions.load(gpa, dir, "chunks.bin")).ptr), .far = try .open(dir), .ids = undefined, .scratch = undefined };
+        s.* = .{ .gpa = gpa, .ctx = ctx, .pack = try .open(gpa, dir), .area = try .open(gpa, dir), .names = try regions.nameList(gpa, dir), .sources = @ptrCast((try regions.load(gpa, dir, "chunks.bin")).ptr), .far = try .open(dir), .ids = undefined, .shapes = undefined, .shape_of = undefined, .scratch = undefined };
         for (&s.scratch) |*x| x.* = try .create(gpa);
+        if (s.far.first != s.pack.looks.len) return error.BadFile; // andere Stoffe als beim Vorbereiten
+        try s.pack.extend(gpa, s.far.pairs);
         try worldm.daylight(gpa, ctx);
-        try check(p.pyr_set_fog(ctx, 0.00012, 127, 60)); // Meeresspiegel: 63 + 64
+        try check(p.pyr_set_fog(ctx, 0.00042, 127, 90)); // Meeresspiegel: 63 + 64
         for (s.pack.materials, 1..) |m, i| {
             // Wasser: die Farbe tiefen Wassers statt der des Blocks
             try check(p.pyr_set_material(ctx, @intCast(i), &.{ .color = if (m.kind == 1) .{ 0.012, 0.05, 0.07 } else average(&s.pack.images[m.faces[1]][0]), .emission = m.glow, .kind = m.kind }));
         }
+        try s.simplify();
         if (texture != 0) try textures(gpa, ctx, dir, s.pack.images, s.pack.materials, texture);
+        try s.measure();
         s.ids = try gpa.alloc(u32, s.pack.cells.len + 1);
         s.ids[0] = 0;
         for (s.pack.cells, s.ids[1..]) |v, *id| try check(p.pyr_create_cell(ctx, &v, id));
@@ -190,9 +250,18 @@ pub const Stream = struct {
         if (!there) @memset(&mem[0], 0);
         const states = s.pack.states;
         if (!j.near) {
-            regions.cubes(&mem[0], states, s.pack.water, s.pack.rock, &mem[1]);
+            regions.cubes(&mem[0], states, s.pack.water, s.pack.rock, null, &mem[1]);
             if (!there) @memset(&mem[1], 0);
+            var parts: std.ArrayList(Part) = .empty;
+            if (there) for (&mem[0], &mem[1], 0..) |state, *to, i| {
+                const shape = s.shape_of[state];
+                if (shape == 0 and states[state].cover != 0 and to.* == 0) to.* = states[state].cover | p.layer;
+                if (shape == 0 or to.* == s.pack.rock) continue;
+                to.* = 0;
+                try parts.append(s.gpa, .{ .x = @intCast(i & 15), .z = @intCast(i >> 4 & 15), .y = @intCast(i >> 8), .shape = shape });
+            };
             j.column = try .make(s.gpa, &mem[1]);
+            j.column.?.parts = try parts.toOwnedSlice(s.gpa);
             return;
         }
         j.handles = try s.gpa.alloc(u32, tall * 256);
@@ -213,8 +282,11 @@ pub const Stream = struct {
 
     /// Alles, was sich ändert, wenn die Kamera bei (x, z) ist; null: nichts
     pub fn plan(s: *Stream, x: f32, z: f32) !?Plan {
-        const now = squares(@intFromFloat(@floor(x)), @intFromFloat(@floor(z)));
-        if (s.square) |q| if (std.meta.eql(q[0], now[0])) return null;
+        s.fit();
+        // Feiner als nötig darf stehen bleiben, solange Platz ist
+        const spare: u8 = if (s.total < 0.85 * s.most) 1 else 0;
+        const now = squares(&s.reach, s.square, @intFromFloat(@floor(x)), @intFromFloat(@floor(z)));
+        if (s.square) |q| if (std.meta.eql(q, now)) return null;
         const gpa = s.gpa;
         var out = Plan{ .arena = .init(gpa), .square = now };
         const a = out.arena.allocator();
@@ -262,7 +334,7 @@ pub const Stream = struct {
         out.lights = lit.items;
 
         // Fernabschnitte: neue und solche mit anderem Nachbarn zuerst, dann die überholten weg
-        const Want = struct { tile: Tile, open: u8 };
+        const Want = struct { tile: Tile, open: u8, fine: u8 };
         var want: std.ArrayList(Want) = .empty;
         defer want.deinit(gpa);
         var keep: std.AutoHashMapUnmanaged(Tile, Shown) = .empty;
@@ -280,16 +352,17 @@ pub const Stream = struct {
                     if (inner.has(xx, zz)) continue;
                     var open_: u8 = 0;
                     for ([4][2]i32{ .{ xx - step, zz }, .{ xx + step, zz }, .{ xx, zz - step }, .{ xx, zz + step } }, 0..) |n, side|
-                        if (!q.has(n[0], n[1]) or k != 0 and inner.has(n[0], n[1])) {
+                        if (k == 0 and !q.has(n[0], n[1])) {
                             open_ |= @as(u8, 1) << @intCast(side);
                         };
                     const t = Tile{ .level = @intCast(k), .x = @divExact(xx, step), .z = @divExact(zz, step) };
                     // Seiten, die nicht mehr offen sind, haben nur Flächen zu viel, die niemand sieht
-                    if (s.shown.get(t)) |old| if (open_ & ~old.open == 0) {
+                    const fine = if (k == 0) s.fineness(now[0], xx, zz) else 0;
+                    if (s.shown.get(t)) |old| if (open_ & ~old.open == 0 and old.fine >= fine and old.fine <= fine + spare) {
                         try keep.put(gpa, t, old);
                         continue;
                     };
-                    try want.append(gpa, .{ .tile = t, .open = open_ });
+                    try want.append(gpa, .{ .tile = t, .open = open_, .fine = fine });
                 }
             }
         }
@@ -298,7 +371,7 @@ pub const Stream = struct {
             list: []const Want,
             out: []?*p.Distant,
             fn run(w: *const @This(), i: usize) void {
-                w.out[i] = w.s.blockOf(w.list[i].tile, w.list[i].open) catch |e| std.debug.panic("Ferne: {s}", .{@errorName(e)});
+                w.out[i] = w.s.blockOf(w.list[i].tile, w.list[i].open, w.list[i].fine) catch |e| std.debug.panic("Ferne: {s}", .{@errorName(e)});
             }
         };
         const blocks = try gpa.alloc(?*p.Distant, want.items.len);
@@ -307,18 +380,23 @@ pub const Stream = struct {
         for (want.items, blocks) |t, b| {
             const before = if (s.shown.get(t.tile)) |e| e.any else false;
             if (b != null or before) try out.set.append(a, .{ .tile = t.tile, .block = b });
-            try keep.put(gpa, t.tile, .{ .open = t.open, .any = b != null });
+            try keep.put(gpa, t.tile, .{ .open = t.open, .fine = t.fine, .any = b != null, .triangles = if (b) |k| p.pyr_count_distant(k) else 0 });
         }
         var old = s.shown.iterator();
         while (old.next()) |e| if (e.value_ptr.any and !keep.contains(e.key_ptr.*)) try out.gone.append(a, .{ .tile = e.key_ptr.*, .block = null });
         s.shown.deinit(gpa);
         s.shown = keep;
+        var total: f32 = 0;
+        var all = keep.valueIterator();
+        while (all.next()) |e| total += @floatFromInt(e.triangles);
+        s.density = total / columnsIn(&s.reach);
+        s.total = total;
         s.square = now;
         return out;
     }
 
     /// Würfel einer ganzen Säule samt Rand, in Flächen zerlegt; null: leer
-    fn blockOf(s: *Stream, t: Tile, open_: u8) !?*p.Distant {
+    fn blockOf(s: *Stream, t: Tile, open_: u8, fine: u8) !?*p.Distant {
         const full = @as(usize, tall) >> @intCast(t.level);
         const n = wide + 2;
         const g = try s.gpa.alloc(u16, n * n * (full + 2));
@@ -328,7 +406,7 @@ pub const Stream = struct {
         for (0..4) |c| for (0..4) |a| {
             // Abschnitte -1 bis 2; die äußeren nur mit der Schicht am Rand
             const side = [2]?u3{ if (a == 0) 0 else if (a == 3) 1 else null, if (c == 0) 2 else if (c == 3) 3 else null };
-            if (side[0] != null and side[1] != null) continue;
+            if (t.level == 0 and side[0] != null and side[1] != null) continue;
             if (side[0] orelse side[1]) |q| if (open_ >> q & 1 != 0) continue;
             const x = span(a);
             const z = span(c);
@@ -353,9 +431,142 @@ pub const Stream = struct {
             @memset(g[n * (top + 2) * k ..][0..n], s.pack.rock);
         }
         var out: ?*p.Distant = null;
-        try check(p.pyr_make_distant(s.ctx, &.{ wide, @intCast(top), wide }, g.ptr, &out));
+        if (t.level != 0) {
+            const cubes = g[0 .. n * n * (top + 2)];
+            const fill = try s.gpa.alloc(u8, cubes.len);
+            defer s.gpa.free(fill);
+            for (cubes, fill) |*m, *f| {
+                f.* = @intCast((m.* >> 12) * 17);
+                m.* &= 0xfff;
+            }
+            for (0..n) |k| @memset(fill[n * (top + 2) * k ..][0..n], 255); // Fels
+            try check(p.pyr_make_distant_smooth(s.ctx, &.{ wide, @intCast(top), wide }, cubes.ptr, fill.ptr, s.pack.looks.ptr, @intCast(s.pack.looks.len), &out));
+            return out;
+        }
+        try check(p.pyr_make_distant(s.ctx, &.{ wide, @intCast(top), wide }, g.ptr, &.{ 14.0 / 16.0, 2.0 / 16.0 }, &out)); // Wasser und Schnee in ihren Zellen
+        var facets: std.ArrayList(p.Facet) = .empty;
+        defer facets.deinit(s.gpa);
+        for (0..2) |c| for (0..2) |a| {
+            const q = s.columns.get(.{ t.x * 2 + @as(i32, @intCast(a)), t.z * 2 + @as(i32, @intCast(c)) }) orelse continue;
+            for (q.parts) |k| for (s.shapes[k.shape][fine]) |f| {
+                const o = [3]f32{ @floatFromInt(a * 16 + k.x), @floatFromInt(k.y), @floatFromInt(c * 16 + k.z) };
+                const to = try facets.addOne(s.gpa);
+                to.* = f;
+                for (&to.position) |*v| for (v, o) |*w, d| {
+                    w.* += d;
+                };
+            };
+        };
+        try check(p.pyr_add_distant(s.ctx, out.?, facets.items.ptr, @intCast(facets.items.len)));
         return out;
     }
+
+    /// Neues Bild: ein Würfel soll darin höchstens `pixels` Bildpunkte groß sein. Danach stimmt
+    /// der nächste `plan`.
+    pub fn view(s: *Stream, fov_y: f32, rows: u32, pixels: f32) void {
+        s.point = 1 / p.pyr_detail_distance(fov_y, rows, 1, 1);
+        s.pixels = pixels;
+        s.used = 0;
+    }
+    /// Wie viele Dreiecke Platz haben: ein Teil bleibt frei, denn beim Nachladen liegen alte und
+    /// neue Fernabschnitte kurz nebeneinander. Nicht neben `plan` aufrufen.
+    fn measure(s: *Stream) !void {
+        var room: [2]u64 = undefined;
+        try check(p.pyr_memory(s.ctx, &room[0], &room[1]));
+        s.most = s.squeeze * std.math.clamp(s.total + (@as(f32, @floatFromInt(room[0])) - 1.9e9) / 32, 2e6, 110e6);
+    }
+    /// Legt fest, wie weit die Ringe reichen. Reicht der Platz nicht, werden die Würfel größer.
+    fn fit(s: *Stream) void {
+        var pixels = s.pixels;
+        while (true) : (pixels *= 1.03) {
+            const r = s.reaches(pixels);
+            if (columnsIn(&r) * s.density > s.most and pixels < 16) continue;
+            if (@abs(pixels / @max(s.used, 1e-3) - 1) < 0.08) return;
+            s.used = pixels;
+            s.reach = r;
+            return;
+        }
+    }
+    fn reaches(s: *const Stream, pixels: f32) [rings]i32 {
+        var out: [rings]i32 = undefined;
+        for (&out, 0..) |*r, k| {
+            const step = @as(i32, wide) << @intCast(k);
+            // bis die Würfel der nächsten Stufe klein genug sind; die Mitte liegt bis zu zwei
+            // ihrer Fernabschnitte neben der Kamera
+            const far = @as(f32, @floatFromInt(@as(u32, 2) << @intCast(k))) / (s.point * pixels);
+            const least = if (k == 0) half0() + step else out[k - 1];
+            r.* = if (k + 1 == rings) sight else @intFromFloat(@min(@as(f32, @floatFromInt(sight)), far + @as(f32, @floatFromInt(2 * step))));
+            r.* = (@max(r.*, least) + step - 1) & ~(step - 1);
+        }
+        return out;
+    }
+    fn columnsIn(reach: *const [rings]i32) f32 {
+        var sum: f32 = 0;
+        var inner: f32 = @floatFromInt(half0());
+        for (reach, 0..) |r, k| {
+            const outer: f32 = @floatFromInt(r);
+            sum += 4 * (outer * outer - inner * inner) / @as(f32, @floatFromInt(@as(u32, 1) << @intCast(2 * k)));
+            inner = outer;
+        }
+        return sum;
+    }
+    /// Stufe der Formen in dem Fernabschnitt mit der Ecke (x, z)
+    fn fineness(s: *const Stream, inner: Square, x: i32, z: i32) u8 {
+        const mid = [2]i32{ @divFloor(inner.lo[0] + inner.hi[0], 2), @divFloor(inner.lo[1] + inner.hi[1], 2) };
+        const d = @max(@abs(x + wide / 2 - mid[0]), @abs(z + wide / 2 - mid[1])) - wide;
+        const point = s.point * @as(f32, @floatFromInt(d));
+        return @intFromFloat(std.math.clamp(@ceil(-@log2(point)), 0, finest));
+    }
+
+    /// Für alles, was den Würfel nicht füllt: wenige Dreiecke in den Farben seiner Voxel
+    fn simplify(s: *Stream) !void {
+        const gpa = s.gpa;
+        const of = try gpa.alloc(u16, s.pack.states.len);
+        var list: std.ArrayList(Shape) = .empty;
+        try list.append(gpa, @splat(&.{}));
+        const known = try gpa.alloc(u16, s.pack.cells.len + 1);
+        defer gpa.free(known);
+        @memset(known, 0);
+        for (s.pack.states, of) |q, *o| {
+            o.* = 0;
+            if (q.cell == 0 or q.liquid != 0) continue;
+            // dünner Belag wird eine Schicht im Raster
+            if (q.cover != 0 and height16(&s.pack.cells[q.cell - 1]) <= 2) continue;
+            if (known[q.cell] == 0) {
+                const cell = &s.pack.cells[q.cell - 1];
+                if (q.cube != 0 and !solid(cell, s.pack.water)) continue; // Löchriges bleibt ein Würfel
+                known[q.cell] = @intCast(list.items.len);
+                const to = try list.addOne(gpa);
+                for (to, 0..) |*f, k| {
+                    var room: [128]p.Facet = undefined;
+                    const n = p.pyr_reduce_cell(cell, s.pack.looks.ptr, 1 / @as(f32, @floatFromInt(@as(u32, 1) << @intCast(k))), &room, room.len);
+                    f.* = try gpa.dupe(p.Facet, room[0..n]);
+                }
+            }
+            o.* = known[q.cell];
+        }
+        s.shape_of = of;
+        s.shapes = list.items;
+    }
+    /// Nicht ganz voll, aber aus einem Stück ohne viele Löcher
+    fn solid(v: *align(1) const [4096]u16, water: []const bool) bool {
+        var count: usize = 0;
+        var sides: usize = 0;
+        for (v, 0..) |m, i| {
+            if (m == 0 or water[m]) continue;
+            count += 1;
+            inline for (.{ 1, 16, 256 }, .{ i & 15, i >> 4 & 15, i >> 8 }) |step, k| sides += @intFromBool(k == 15 or v[i + step] == 0);
+        }
+        return count != 4096 and sides * 4 < count;
+    }
+
+    /// So viele der 16 Schichten reichen bis zum höchsten Voxel
+    fn height16(v: *align(1) const [4096]u16) usize {
+        var y: usize = 16;
+        while (y != 0) : (y -= 1) for (0..16) |z| for (0..16) |x| if (v[x + 16 * (y - 1 + 16 * z)] != 0) return y;
+        return 0;
+    }
+
     fn span(a: usize) [2]usize {
         return .{ if (a == 0) 15 else 0, if (a == 3) 1 else 16 };
     }
@@ -409,7 +620,7 @@ pub const Stream = struct {
         const a = @as(i32, @intFromFloat(@floor(x))) - s.area.x * 512 >> 1;
         const b = @as(i32, @intFromFloat(@floor(z))) - s.area.z * 512 >> 1;
         var y: i32 = tall / 2;
-        while (y > 0 and s.far.cube(1, .{ a, y - 1, b }) == 0) y -= 1;
+        while (y > 0 and s.far.solid(1, .{ a, y - 1, b }) == 0) y -= 1;
         return @floatFromInt(2 * y);
     }
 
@@ -423,6 +634,8 @@ pub const Stream = struct {
         next: ?Plan = null,
         last: ?struct { at: [2]f32, time: f64 } = null, // Ort der Kamera beim letzten Aufruf
         speed: [2]f32 = .{ 0, 0 }, // geglättet, Blöcke je Sekunde
+        image: ?struct { fov_y: f32, height: u32, pixels: f32 } = null, // neue Bildgröße
+        tight: bool = false, // Speicher war voll
         waiting: bool = false, // übergeben, aber noch nicht alles gebaut
 
         fn run(l: *Loader) void {
@@ -442,8 +655,13 @@ pub const Stream = struct {
             l.last = .{ .at = .{ x, z }, .time = start };
             // Während der eine Plan gebaut wird, entsteht schon der nächste
             if (l.thread == null and l.next == null) {
+                if (l.image) |q| l.s.view(q.fov_y, q.height, q.pixels);
+                l.image = null;
                 // Bis alles da ist, ist die Kamera weiter: dorthin zielen
                 for (&l.at, [2]f32{ x, z }, l.speed) |*a, b, v| a.* = b + std.math.clamp(v * 2, -ahead, ahead);
+                if (l.tight) l.s.squeeze *= 0.85;
+                l.tight = false;
+                try l.s.measure();
                 l.done.store(false, .monotonic);
                 l.thread = try std.Thread.spawn(.{}, run, .{l});
             }
@@ -459,14 +677,26 @@ pub const Stream = struct {
             const left = end - clock();
             if (left <= 0) return false;
             var st: p.CommitStats = undefined;
-            try check(p.pyr_commit_within(l.s.ctx, @floatCast(left), 0, &st));
+            if (!try l.commit(left, 0, &st)) return false;
             l.waiting = st.waiting != 0;
             return !l.waiting;
+        }
+        /// false: der Speicher hat nicht gereicht. Dann bleibt es beim alten Bild, und der nächste
+        /// Plan nimmt gröbere Würfel.
+        fn commit(l: *Loader, ms: f64, first: c_int, st: *p.CommitStats) !bool {
+            const e = p.pyr_commit_within(l.s.ctx, @floatCast(ms), first, st);
+            if (e == 4 and l.s.squeeze > 0.2) { // PYR_MEMORY
+                l.tight = true;
+                l.waiting = false;
+                return false;
+            }
+            try check(e);
+            return true;
         }
         /// Zeigt eine Änderung sofort, auch mitten im Nachladen
         pub fn show(l: *Loader, ms: f64) !void {
             var st: p.CommitStats = undefined;
-            try check(p.pyr_commit_within(l.s.ctx, @floatCast(ms), 1, &st));
+            if (!try l.commit(ms, 1, &st)) return;
             l.waiting = l.waiting or st.waiting != 0;
         }
         pub fn stop(l: *Loader) void {

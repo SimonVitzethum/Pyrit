@@ -3,6 +3,10 @@
 const std = @import("std");
 const gpu = @import("gpu.zig");
 const worldm = @import("world.zig");
+const detail = @import("detail.zig");
+pub const Look = detail.Look;
+pub const Facet = detail.Facet;
+pub const layer = @import("mesher.zig").layer;
 const renderer = @import("renderer.zig");
 const dag = @import("dag.zig");
 const texture = @import("texture.zig");
@@ -98,6 +102,15 @@ pub export fn pyr_destroy(ctx: ?*Context) void {
     gpa.destroy(c);
 }
 
+pub export fn pyr_memory(c: *Context, free: *u64, total: *u64) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    var x: [2]usize = undefined;
+    c.g.check(c.g.cu.cuMemGetInfo_v2(&x[0], &x[1])) catch |e| return code(e);
+    free.* = x[0];
+    total.* = x[1];
+    return 0;
+}
 pub export fn pyr_resize(c: *Context, width: u32, height: u32) c_int {
     return result(resize(c, width, height));
 }
@@ -198,9 +211,34 @@ pub export fn pyr_set_cells(c: *Context, origin: *const [3]i32, size: *const [3]
 pub export fn pyr_set_window(c: *Context, origin: *const [3]i32) c_int {
     return result(c.world.move(origin.*));
 }
-pub export fn pyr_make_distant(c: *const Context, size: *const [3]u32, cubes: [*]const u16, out: *?*worldm.Block) c_int {
-    out.* = c.world.makeBlock(size.*, cubes) catch |e| return code(e);
+pub export fn pyr_make_distant(c: *const Context, size: *const [3]u32, cubes: [*]const u16, heights: *const [2]f32, out: *?*worldm.Block) c_int {
+    out.* = c.world.makeBlock(size.*, cubes, heights.*) catch |e| return code(e);
     return 0;
+}
+pub export fn pyr_make_distant_smooth(c: *const Context, size: *const [3]u32, cubes: [*]const u16, fill: [*]const u8, looks: [*]const Look, look_count: u32, out: *?*worldm.Block) c_int {
+    out.* = c.world.makeSmooth(size.*, cubes, fill, looks[0..look_count]) catch |e| return code(e);
+    return 0;
+}
+pub export fn pyr_add_distant(c: *const Context, block: *worldm.Block, facets: [*]const Facet, count: u32) c_int {
+    return result(c.world.addToBlock(block, facets[0..count]));
+}
+pub export fn pyr_detail_distance(fov_y: f32, height: u32, size: f32, points: f32) f32 {
+    return detail.distance(fov_y, height, size, points);
+}
+pub export fn pyr_reduce_cubes(size: *const [3]u32, cubes: [*]const u16, fill: [*]const u8, looks: [*]const Look, out_cubes: [*]u16, out_fill: [*]u8) void {
+    const n = @as(usize, size[0]) * size[1] * size[2];
+    const m = @as(usize, size[0] / 2) * (size[1] / 2) * (size[2] / 2);
+    detail.reduceCubes(size.*, cubes[0..n], fill[0..n], looks, out_cubes[0..m], out_fill[0..m]);
+}
+pub export fn pyr_keep_thin(size: *const [3]u32, fill: [*]const u8, out: [*]u8) void {
+    const n = @as(usize, size[0]) * size[1] * size[2];
+    detail.keepThin(size.*, fill[0..n], out[0..n]);
+}
+pub export fn pyr_reduce_cell(voxels: *align(1) const [4096]u16, looks: [*]const Look, pixel: f32, facets: [*]Facet, room: u32) u32 {
+    return @intCast(detail.reduceCell(gpa, voxels, looks, pixel, facets[0..room]) catch 0);
+}
+pub export fn pyr_count_distant(block: *const worldm.Block) u32 {
+    return @intCast(block.mesh.len());
 }
 pub export fn pyr_free_distant(c: *const Context, block: ?*worldm.Block) void {
     if (block) |b| c.world.freeBlock(b);
@@ -373,6 +411,7 @@ pub export fn pyr_image_pointer(c: *Context) u64 {
 }
 
 test {
+    _ = @import("detail.zig");
     _ = dag;
     _ = @import("mesher.zig");
     _ = @import("texture.zig");

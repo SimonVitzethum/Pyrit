@@ -21,6 +21,8 @@ test "Strukturen" {
     try same(c.PyrVoxel, p.Voxel);
     try same(c.PyrLight, p.Light);
     try same(c.PyrHit, p.Hit);
+    try same(c.PyrLook, p.Look);
+    try same(c.PyrFacet, p.Facet);
     try same(c.PyrCamera, p.Camera);
     try same(c.PyrSettings, p.Settings);
     try same(c.PyrRenderStats, p.RenderStats);

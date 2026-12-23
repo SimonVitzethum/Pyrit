@@ -39,7 +39,7 @@ class Pack:
         im = im.crop((0, 0, im.width, im.width))  # erstes Bild einer Animation
         return np.asarray(im.resize((T, T), Image.NEAREST if im.width < T else Image.BOX), np.float32) / 255
 
-    def texture(s, name, tint):
+    def texture(s, name, tint, full=False):
         """(Farbe rgba, Oberfläche rgba) in 0..1"""
         c = s.png(name)
         if c is None: c = np.ones((T, T, 4), np.float32) * [1, 0, 1, 1]
@@ -56,7 +56,9 @@ class Pack:
             c[..., :3] *= (0.4 + 0.6 * n[..., 2:3])  # Verdeckung
         if m is not None: f[..., 2] = 1 - m[..., 0]; f[..., 3] = np.maximum(m[..., 1], .02)
         hole = c[..., 3] < .1
-        if hole.any() and not hole.all(): c[hole, :3] = c[~hole, :3].mean(0)
+        # In den Zellen sind Löcher schon Luft. Ein voller Würfel für die Ferne braucht sie im Bild:
+        # durch sie sieht man ins Dunkle
+        if hole.any() and not hole.all(): c[hole, :3] = c[~hole, :3].mean(0) * (.36 if full else 1)
         # Höhe: die des Packs ist sehr flach, hier dreimal so tief
         h = 1 - (1 - n[..., 3]) * 3 if n is not None else np.ones((T, T))
         return c, f, h.clip(0, 1)
@@ -100,10 +102,10 @@ class Shapes:
     def __init__(s, pack):
         s.pack, s.materials, s.textures, s.images, s.cells, s.done = pack, {}, {}, [], {}, {}
 
-    def tex(s, name, tint):
-        k = (name, tuple(np.round(tint, 3)))
+    def tex(s, name, tint, full=False):
+        k = (name, tuple(np.round(tint, 3))) + ("voll",) * full
         if k not in s.textures:
-            s.textures[k] = len(s.images); s.images.append(s.pack.texture(name, tint))
+            s.textures[k] = len(s.images); s.images.append(s.pack.texture(name, tint, full))
         return s.textures[k]
 
     def material(s, side, top, bottom, kind=0, glow=0.0):
@@ -111,6 +113,15 @@ class Shapes:
         if k not in s.materials:
             s.materials[k] = len(s.materials) + 1
         return s.materials[k]
+
+    def far(s, m):
+        """Derselbe Stoff für einen vollen Würfel"""
+        if m == 0: return 0
+        *ids, kind, glow = list(s.materials)[m - 1]
+        if kind == 1: return m
+        names = list(s.textures)
+        holes = lambda i: (s.images[i][0][..., 3] < .1).any() and len(names[i]) == 2
+        return s.material(*[s.tex(names[i][0], np.array(names[i][1]), True) if holes(i) else i for i in ids], kind, glow)
 
     def voxels(s, name, props):
         """(16, 16, 16) Stoffe, Achsen z y x"""
@@ -195,7 +206,8 @@ if __name__ == "__main__":
         full = s.cell(name, (("above", 1),)) if name in ("water", "lava") else cell
         liquid = name in ("water", "lava", "bubble_column", "seagrass", "tall_seagrass", "kelp", "kelp_plant")
         light = GLOW[name] / 4 if name in GLOW and name != "magma_block" and dict(props).get("lit", "true") == "true" else 0
-        states.append((cell, full, *cube(s.voxels(name, dict(props)), name), int(liquid), 0, light, (.4, .8, 1) if "soul" in name or "sea" in name else (1, .72, .42)))
+        whole, cover = cube(s.voxels(name, dict(props)), name)
+        states.append((cell, full, s.far(whole), s.far(cover), int(liquid), 0, light, (.4, .8, 1) if "soul" in name or "sea" in name else (1, .72, .42)))
         if name == "deepslate" or name == "stone" and "rock" not in vars(): rock = states[-1][2]
     used, own = len(s.images), len(s.materials)
     rest = sorted(n[len("assets/minecraft/textures/"):-4] for n in s.pack.have if n.startswith("assets/minecraft/textures/block/") and n.endswith(".png") and n[:-4] + "_s.png" in s.pack.have)

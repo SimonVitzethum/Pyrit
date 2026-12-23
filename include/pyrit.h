@@ -36,6 +36,10 @@ enum {
     PYR_METAL = 2             /* tinted mirror */
 };
 
+/* Mean appearance of a material where it is too small for its texture; linear, 0..1 */
+typedef struct { float side[3], top[3]; uint32_t kind; float emission; } PyrLook;
+/* A triangle with a colour of its own; material != 0 is used instead of it */
+typedef struct { float position[3][3], color[3]; uint32_t material; } PyrFacet;
 typedef struct { int32_t x, y, z; uint32_t material; } PyrVoxel;   /* material 0 = air */
 typedef struct { float position[3], intensity, color[3]; } PyrLight; /* reach: 14 units */
 
@@ -84,6 +88,8 @@ const char *pyr_error(void);
 int pyr_create(const PyrInfo *info, PyrContext **out);
 void pyr_destroy(PyrContext *ctx);
 int pyr_resize(PyrContext *ctx, uint32_t width, uint32_t height);
+/* Graphics memory in bytes, as the driver reports it. A triangle takes about 30. */
+int pyr_memory(PyrContext *ctx, uint64_t *free, uint64_t *total);
 
 /* index 1..4095 */
 int pyr_set_material(PyrContext *ctx, uint32_t index, const PyrMaterial *material);
@@ -119,17 +125,48 @@ int pyr_set_cells(PyrContext *ctx, const int32_t origin[3], const int32_t size[3
  * multiples of 16, may be negative; all coordinates stay absolute. What leaves the window is
  * forgotten, what enters it is empty and wants to be filled. Give all lights again, too. */
 int pyr_set_window(PyrContext *ctx, const int32_t origin[3]);
-/* The land beyond the window, in blocks of coarse cubes. cubes: size[0]*size[1]*size[2]
+/* What lies beyond the window, in blocks of coarse cubes. cubes: size[0]*size[1]*size[2]
  * materials (up to 512 along an axis) with a rim of one cube around them,
  * x + (size[0]+2)*(y + (size[1]+2)*z); the rim only hides faces, so make it 0 towards another
- * level. pyr_make_distant may run in other threads beside everything but pyr_set_material. */
+ * level. A material | PYR_LAYER is a thin opaque layer on the floor of its cube.
+ * heights: of transparent cubes with nothing above them, and of layers, in cubes, up to 1.
+ * pyr_make_distant may run in other threads beside everything but pyr_set_material. */
 typedef struct PyrDistant PyrDistant;
-int pyr_make_distant(const PyrContext *ctx, const uint32_t size[3], const uint16_t *cubes, PyrDistant **out);
+#define PYR_LAYER 0x8000
+int pyr_make_distant(const PyrContext *ctx, const uint32_t size[3], const uint16_t *cubes, const float heights[2],
+                     PyrDistant **out);
+/* The same as a smooth surface instead of steps, meant for cubes of a pixel or two. fill: how
+ * much of each cube is taken, 255 = all; the surface runs where it is one half, between the
+ * centres of the cubes. Here the rim is needed on all sides, also towards another level.
+ * looks: indexed by material. Every triangle gets the mean colour of the cubes around it; what
+ * glows or is transparent keeps its material. */
+int pyr_make_distant_smooth(const PyrContext *ctx, const uint32_t size[3], const uint16_t *cubes, const uint8_t *fill,
+                            const PyrLook *looks, uint32_t look_count, PyrDistant **out);
+/* Adds opaque triangles to a block before it is set, in cubes from its first corner. */
+int pyr_add_distant(const PyrContext *ctx, PyrDistant *block, const PyrFacet *facets, uint32_t count);
+uint32_t pyr_count_distant(const PyrDistant *block); /* triangles */
 void pyr_free_distant(const PyrContext *ctx, PyrDistant *block); /* only if never set */
 /* Shows a block with its first corner at at[] * 2^level and edges of 2^level units per cube,
  * level 0..10, and takes it over. The same level and corner again replaces it, NULL removes it.
  * Where it overlaps the window, both are visible. */
 int pyr_set_distant(PyrContext *ctx, uint32_t level, const int32_t at[3], PyrDistant *block);
+
+/* Choosing detail by what the image can show. These need no context and run in any thread.
+ * pyr_detail_distance: how far away something of the given size covers so many pixels of an
+ * image that is height pixels high. Cubes of size s look the same as finer ones from
+ * pyr_detail_distance(fov_y, height, s, 1) on. */
+float pyr_detail_distance(float fov_y, uint32_t height, float size, float pixels);
+/* Joins 2x2x2 cubes into one. size: of the input, even, without a rim, x + size[0]*(y + size[1]*z).
+ * The result has the material seen most from above and the mean fill. */
+void pyr_reduce_cubes(const uint32_t size[3], const uint16_t *cubes, const uint8_t *fill, const PyrLook *looks,
+                      uint16_t *out_cubes, uint8_t *out_fill);
+/* Raises the fill of thin things that stand alone, such as poles and walls, so that
+ * pyr_make_distant_smooth keeps them. For the final use of a level, not for reducing it further. */
+void pyr_keep_thin(const uint32_t size[3], const uint8_t *fill, uint8_t *out);
+/* A cell as at most room (12 or more) triangles, in units from its corner, for a distance at which a pixel
+ * covers pixel units. Solid shapes get coarser, of many loose parts some remain that cover
+ * the same area. Transparent voxels are left out. Returns the number of triangles. */
+uint32_t pyr_reduce_cell(const uint16_t voxels[4096], const PyrLook *looks, float pixel, PyrFacet *facets, uint32_t room);
 /* Writes single voxels anywhere, independent of cells. */
 int pyr_set_voxels(PyrContext *ctx, const PyrVoxel *voxels, size_t count);
 int pyr_get_voxel(PyrContext *ctx, int32_t x, int32_t y, int32_t z, uint32_t *material);

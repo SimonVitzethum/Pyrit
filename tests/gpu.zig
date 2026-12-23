@@ -216,7 +216,7 @@ fn window() !void {
                 g.* = if (inner) block(q[0], q[1], q[2]) else 0;
             }
             var far: ?*p.Distant = null;
-            ok(p.pyr_make_distant(ctx, &.{ 16, 16, 16 }, &grid, &far));
+            ok(p.pyr_make_distant(ctx, &.{ 16, 16, 16 }, &grid, &.{ 1, 1 }, &far));
             ok(p.pyr_set_distant(ctx, level, &.{ s[0] * 16, s[1] * 16, s[2] * 16 }, far));
         };
         ok(p.pyr_commit(ctx, null));

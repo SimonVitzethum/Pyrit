@@ -31,7 +31,7 @@ fn now() f64 {
     return @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).toNanoseconds())) / 1e6;
 }
 
-const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null, at: f32 = 0.75, view: ?[5]f32 = null, move: f32 = 0, region: i32 = 0, spin: bool = false, dump: ?[]const u8 = null, shapes: ?[]const u8 = null, minecraft: ?[]const u8 = null, texture: u32 = 512 };
+const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null, at: f32 = 0.75, view: ?[5]f32 = null, move: f32 = 0, region: i32 = 0, spin: bool = false, dump: ?[]const u8 = null, shapes: ?[]const u8 = null, minecraft: ?[]const u8 = null, texture: u32 = 512, pixels: f32 = 1.4 };
 
 fn parse(args: []const [:0]const u8) !Options {
     var o = Options{};
@@ -72,6 +72,15 @@ fn parse(args: []const [:0]const u8) !Options {
             o.minecraft = args[i];
         } else if (std.mem.eql(u8, a, "--texture")) {
             o.texture = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--sight")) {
+            minecraft.sight = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--window")) {
+            const n = try std.fmt.parseInt(u32, args[i], 10);
+            if (n < 64 or n % 32 != 0) return error.Usage;
+            minecraft.window[0] = n;
+            minecraft.window[2] = n;
+        } else if (std.mem.eql(u8, a, "--pixels")) {
+            o.pixels = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, a, "--export")) {
             o.dump = args[i];
         } else if (std.mem.eql(u8, a, "--move")) {
@@ -122,7 +131,7 @@ fn prepare(gpa: std.mem.Allocator, args: []const [:0]const u8) !bool {
         try regions.scan(gpa, args[3], try std.fmt.parseInt(i32, args[4], 10), try std.fmt.parseInt(i32, args[5], 10), args[2]);
     } else if (args.len == 3 and std.mem.eql(u8, args[1], "--bake")) {
         const pack = try minecraft.Pack.open(gpa, args[2]);
-        try regions.bake(gpa, args[2], pack.states, pack.water, pack.rock);
+        try regions.bake(gpa, args[2], pack.states, pack.water, pack.rock, pack.looks);
     } else return false;
     return true;
 }
@@ -131,18 +140,21 @@ var loader: minecraft.Stream.Loader = undefined;
 /// Öffnet eine Minecraft-Welt dort, wo der Flug beginnt
 fn over(gpa: std.mem.Allocator, ctx: *p.Context, dir: []const u8, o: Options) !worldm.World {
     const s = try minecraft.Stream.open(gpa, ctx, dir, o.texture);
+    s.view(overland_fov, o.height, o.pixels);
     var w = worldm.World{ .gpa = gpa, .ctx = ctx, .corner = try gpa.alloc(i16, 0), .stream = s, .block = s.ids[1] };
     loader = .{ .s = s };
     const eye = if (o.view) |v| [3]f32{ v[0], 0, v[2] } else overland(&w, if (o.bench) 0 else o.at * 1000).eye;
     var t = now();
     var first = (try s.plan(eye[0], eye[2])).?;
     defer first.deinit();
+    print("Würfel bis {d:.2} Bildpunkte, Ringe bis {any}, {d:.1} Dreiecke je Säule\n", .{ s.used, s.reach, s.density });
     print("Gelesen und zerlegt in {d:.0} ms", .{now() - t});
     t = now();
     _ = try s.apply(&first, std.math.inf(f64));
     print(", übergeben in {d:.0} ms\n", .{now() - t});
     return w;
 }
+const overland_fov = 2 * std.math.atan(@as(f32, 0.62));
 /// Flug geradeaus über das Land, `d` Blöcke nach dem Start
 fn overland(w: *const worldm.World, d: f32) p.Camera {
     const mid = w.stream.?.middle();
@@ -151,7 +163,7 @@ fn overland(w: *const worldm.World, d: f32) p.Camera {
     const z = mid[1] + dir[2] * (d - 500);
     var y: f32 = 0;
     for (0..225) |i| y += w.height(x + (@as(f32, @floatFromInt(i % 15)) - 7) * 10, z + (@as(f32, @floatFromInt(i / 15)) - 7) * 10);
-    return .{ .eye = .{ x, y / 225 + 40, z }, .forward = worldm.norm(.{ dir[0], -0.16, dir[2] }), .up = .{ 0, 1, 0 }, .fov_y = 2 * std.math.atan(@as(f32, 0.62)) };
+    return .{ .eye = .{ x, y / 225 + 40, z }, .forward = worldm.norm(.{ dir[0], -0.16, dir[2] }), .up = .{ 0, 1, 0 }, .fov_y = overland_fov };
 }
 
 fn mb(x: u64) f64 {
@@ -208,7 +220,7 @@ fn bench(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options) 
     } else try tour(gpa, ctx, w, o, "Rundflug");
     const mid: [2]f32 = if (w.stream) |s| blk: {
         const q = s.square.?[0];
-        break :blk .{ @floatFromInt(q.lo[0] + minecraft.window[0] / 2), @floatFromInt(q.lo[1] + minecraft.window[2] / 2) };
+        break :blk .{ @floatFromInt(@divExact(q.lo[0] + q.hi[0], 2)), @floatFromInt(@divExact(q.lo[1] + q.hi[1], 2)) };
     } else .{ @floatFromInt(w.width / 2), @floatFromInt(w.depth / 2) };
     var prng = std.Random.DefaultPrng.init(5);
     const r = prng.random();
@@ -357,6 +369,7 @@ fn interactive(ctx: *p.Context, world: *worldm.World) !void {
             width = W.width;
             height = W.height;
             try check(p.pyr_resize(ctx, width, height));
+            if (world.stream) |x| loader.image = .{ .fov_y = 1.1, .height = height, .pixels = x.pixels };
             try win.resizeBuffers(width, height);
         }
         const t = now();

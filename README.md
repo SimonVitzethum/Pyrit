@@ -20,7 +20,8 @@ No graphics API: Pyrit talks to CUDA and OptiX in the driver and hands back an i
   mipmaps. Height shows as relief that shades itself, rough surfaces blur what they mirror.
 - **Endless worlds.** The voxel world is a window that moves with the camera
   (`pyr_set_window`); beyond it, coarse blocks in up to 11 levels of detail
-  (`pyr_make_distant`, `pyr_set_distant`). `pyr_commit_within` takes over changes in slices of a
+  (`pyr_make_distant`, `pyr_make_distant_smooth`, `pyr_set_distant`). `pyr_detail_distance`,
+  `pyr_reduce_cubes` and `pyr_reduce_cell` tell from the picture size what may be coarser and make it so. `pyr_commit_within` takes over changes in slices of a
   few milliseconds between frames.
 - **HashDAG storage.** Equal parts of the world are stored once. The demo world,
   8192 x 2048 x 8192 voxels, takes 54 MB.
@@ -87,32 +88,34 @@ The image passes, a quarter of the frame, trace no rays. While tracing, the shad
 
 The demo flies through a saved world (overworld, 384 blocks high) with a view distance of 512
 chunks, 8192 blocks in every direction. 384 x 384 x 384 blocks around the camera are block models
-as voxels, with holes in leaves, torches and lava as lights; beyond them follow five rings of
-cubes with edges of 1, 2, 4, 8 and 16 blocks. Regions are read while flying.
+as voxels, with holes in leaves, torches and lava as lights. Beyond them follow rings of cubes with
+edges of 1, 2, 4, 8 and 16 blocks; plants, fences and the like are reduced to a few triangles that
+cover the same area. How far a ring reaches follows from the picture: a cube should not be larger
+than `--pixels` (1.4) in it. If the triangles for that do not fit into GPU memory, cubes grow.
 
 ```sh
 pyrit-demo --scan data world/region x z           # 32 x 32 regions from region (x, z)
 python bench/minecraft/world.py data client.jar pack.zip     # models and LabPBR textures
-pyrit-demo --bake data                            # coarse levels, 77 s and 1.4 GB
-pyrit-demo --minecraft data --texture 1024
+pyrit-demo --bake data                            # coarse levels, 80 s and 2.7 GB
+pyrit-demo --minecraft data --texture 512         # --sight 8192 --pixels 1.4 --window 384
 ```
 
-Measured in a played world, 1920 x 1080, 40 blocks per second at a pace of 160 frames per
-second, 19 million triangles. 65 % of the chunks existed; the rest is mirrored from
-neighbours. 1181 textures of a 64 pixel pack, colour and surface, enlarged to the size given.
+Seam between voxels and cubes, 192 blocks away: against a window of 768 blocks two views differ by
+0.3 and 0.9 of 255 on average. Seam between cubes and smooth surface: 0.13 against cubes all the way.
 
-| textures | picture, mean | p99 | with loading, mean | p99 | frames above 6.25 ms | block changed in flight |
-|---|---|---|---|---|---|---|
-| none | 3.16 ms (316 FPS) | 3.58 ms | 5.24 ms | 6.37 ms | 21 of 1600 | 0.81 ms |
-| 512² | 3.50 ms (285 FPS) | 4.02 ms | 5.33 ms | 6.18 ms | 13 of 1600 | 0.80 ms |
-| 1024² | 3.50 ms (286 FPS) | 3.97 ms | 5.34 ms | 6.32 ms | 17 of 1600 | 0.81 ms |
+Measured in a played world, 1920 x 1080, GPU limited to 80 W (the other tables: 115 W), 40 blocks
+per second at a pace of 160 frames per second. 65 % of the chunks existed; the rest is mirrored from
+neighbours.
 
-Loading fills what a frame leaves of its 6.25 ms, so "with loading" is meant to be near that. In
-100 s of flight with 1024² textures 259 of 16000 frames took longer, the longest 30 ms; with a
-block changed every 20 frames 620 of 16000, the longest 36 ms. Loading just keeps up with 40
-blocks per second: in some runs up to 10 of 80 changes 40 blocks ahead of the camera fell outside the window and
-were ignored. A ball of 268 000 voxels removed takes 9 ms, 20 to 26 ms at worst. Textures of 2048² do not
-fit into 8 GB (1024²: 6.4 GB in use). Start-up takes 8 s, the first one with new textures 4 s (512²) or 10 s (1024²) more.
+| textures | largest far cube | triangles | picture, mean | p99 | with loading, mean | p99 | frames above 6.25 ms |
+|---|---|---|---|---|---|---|---|
+| none | 1.8 pixels | 97 M | 3.24 ms (309 FPS) | 3.80 ms | 5.64 ms | 7.20 ms | 68 of 1600 |
+| 512², 100 s | 1.8 pixels | 97 M | 3.09 ms (323 FPS) | 3.83 ms | 5.34 ms | 7.87 ms | 828 of 16000 |
+| 1024² | 3.2 pixels | 43 M | 3.44 ms (291 FPS) | 3.94 ms | 5.23 ms | 6.96 ms | 31 of 1600 |
+
+Loading does not keep up with 40 blocks per second for long: after 100 s most of the changes made
+40 blocks ahead of the camera fell outside the window and were ignored. Single frames took up to
+365 ms. Up to 6.9 of 8 GB are in use.
 
 ### Against other renderers, look
 
@@ -223,7 +226,7 @@ Running out of memory must not take the desktop down with it:
 ## Limits
 
 - The window with single voxels is at most 1024³ units (16384³ voxels). Coarse blocks beyond it
-  are cubes of one colour or texture and cannot be edited; the application makes them.
+  cannot be edited; the application makes them.
 - Moving meshes have no motion vectors, so their light lags for a few frames.
 - The real-time image is an approximation: about 1.5 % darker than the path traced reference
   on average, indirect light differs by 12 % RMSE per pixel in the test scene.

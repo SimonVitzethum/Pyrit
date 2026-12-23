@@ -72,7 +72,13 @@ pub const Driver = struct {
     cuMemFree_v2: *const fn (CUdeviceptr) callconv(.c) CUresult,
     cuMemcpyHtoD_v2: *const fn (CUdeviceptr, *const anyopaque, usize) callconv(.c) CUresult,
     cuMemcpyDtoH_v2: *const fn (*anyopaque, CUdeviceptr, usize) callconv(.c) CUresult,
-    cuMemcpyDtoD_v2: *const fn (CUdeviceptr, CUdeviceptr, usize) callconv(.c) CUresult,
+    cuMemAddressReserve: *const fn (*CUdeviceptr, usize, usize, CUdeviceptr, u64) callconv(.c) CUresult,
+    cuMemAddressFree: *const fn (CUdeviceptr, usize) callconv(.c) CUresult,
+    cuMemCreate: *const fn (*u64, usize, *const Allocation, u64) callconv(.c) CUresult,
+    cuMemRelease: *const fn (u64) callconv(.c) CUresult,
+    cuMemMap: *const fn (CUdeviceptr, usize, usize, u64, u64) callconv(.c) CUresult,
+    cuMemUnmap: *const fn (CUdeviceptr, usize) callconv(.c) CUresult,
+    cuMemSetAccess: *const fn (CUdeviceptr, usize, *const Access, usize) callconv(.c) CUresult,
     cuMemsetD8_v2: *const fn (CUdeviceptr, u8, usize) callconv(.c) CUresult,
     cuStreamCreate: *const fn (*CUstream, c_uint) callconv(.c) CUresult,
     cuStreamDestroy_v2: *const fn (CUstream) callconv(.c) CUresult,
@@ -111,3 +117,9 @@ pub const Driver = struct {
         return std.mem.span(s.?);
     }
 };
+
+/// CUmemAllocationProp: fester Speicher auf der Grafikkarte
+pub const Allocation = extern struct { type: c_int = 1, handles: c_int = 0, location: Location, meta: ?*anyopaque = null, flags: [8]u8 = @splat(0) };
+/// CUmemAccessDesc
+pub const Access = extern struct { location: Location, flags: c_int = 3 };
+pub const Location = extern struct { type: c_int = 1, id: c_int };

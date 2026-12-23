@@ -148,7 +148,6 @@ pub const Gpu = struct {
     upload: Buffer = .{},
     compacted: Ptr = 0,
     slabs: std.ArrayList(Slab) = .empty,
-    slab_hint: usize = 0,
     accel_bytes: usize = 0,
     unchecked: usize = headroom, // seit der letzten Abfrage belegte Bytes
     /// nur für Tests: so viele Belegungen gelingen noch
@@ -547,7 +546,7 @@ pub const Gpu = struct {
                 g.free(&s.ptr);
                 s.ranges.free.deinit(gpa);
                 s.* = .{};
-            } else g.slab_hint = @min(g.slab_hint, a.slab - 1);
+            }
         }
         a.* = .{};
     }
@@ -563,7 +562,7 @@ pub const Gpu = struct {
         }
         const n = units(bytes);
         var empty: ?usize = null;
-        var i = g.slab_hint;
+        var i: usize = 0; // immer von vorn, damit hinten ganze Stücke frei werden
         while (true) : (i += 1) {
             if (i == g.slabs.items.len) {
                 i = empty orelse i;
@@ -580,9 +579,9 @@ pub const Gpu = struct {
                 empty = empty orelse i;
                 continue;
             }
+            if (s.ranges.used + n > Slab.size / Slab.unit) continue;
             const r = s.ranges.take(n);
             if (@as(usize, r.start + r.len) * Slab.unit <= Slab.size) {
-                g.slab_hint = i;
                 g.accel_bytes += bytes;
                 return .{ .memory = s.ptr + @as(u64, r.start) * Slab.unit, .bytes = bytes, .slab = @intCast(i + 1) };
             }
@@ -591,8 +590,8 @@ pub const Gpu = struct {
     }
 };
 
-/// Wachsender GPU-Puffer. `reserve` verwirft den Inhalt und gibt den alten
-/// Speicher vor dem neuen Belegen frei; `grow` behält den Inhalt.
+/// GPU-Puffer; `reserve` verwirft den Inhalt und gibt den alten Speicher vor dem neuen Belegen
+/// frei.
 pub const Buffer = struct {
     ptr: Ptr = 0,
     capacity: usize = 0,
@@ -610,16 +609,60 @@ pub const Buffer = struct {
         b.deinit(g);
         b.* = try allocate(g, bytes);
     }
-    pub fn grow(b: *Buffer, g: *Gpu, bytes: usize) Error!void {
-        if (bytes <= b.capacity) return;
-        var new = try allocate(g, bytes);
-        errdefer new.deinit(g);
-        if (b.ptr != 0) try g.check(g.cu.cuMemcpyDtoD_v2(new.ptr, b.ptr, b.capacity));
-        b.deinit(g);
-        b.* = new;
-    }
     pub fn deinit(b: *Buffer, g: *Gpu) void {
         g.free(&b.ptr);
         b.capacity = 0;
+    }
+};
+
+/// Puffer, der wächst und seinen Inhalt behält: der Adressbereich steht von Anfang an fest,
+/// Speicher kommt hinten dazu. Nichts wird kopiert und nichts liegt vorübergehend doppelt.
+pub const Growing = struct {
+    ptr: Ptr = 0,
+    capacity: usize = 0,
+    most: usize, // Größe des Adressbereichs
+    parts: [512]u16 = undefined, // Größen der angehängten Stücke in `unit`
+    count: usize = 0,
+
+    const unit = 2 << 20;
+
+    pub fn grow(b: *Growing, g: *Gpu, bytes: usize) Error!void {
+        if (bytes <= b.capacity) return;
+        if (bytes > b.most or b.count == b.parts.len) return g.noMemory(bytes - b.capacity);
+        if (b.ptr == 0) try g.check(g.cu.cuMemAddressReserve(&b.ptr, b.most, 0, 0, 0));
+        const need = std.mem.alignForward(usize, bytes - b.capacity, unit);
+        const roomy = std.mem.alignForward(usize, need + std.math.clamp(b.capacity / 2, 0, 32 << 20), unit);
+        const left = b.most - b.capacity;
+        if (roomy <= left) if (b.append(g, roomy)) |_| return else |_| {}; // knapp: ohne Reserve
+        try b.append(g, need);
+    }
+    fn append(b: *Growing, g: *Gpu, bytes: usize) Error!void {
+        if (g.fail_in) |*n| {
+            if (n.* == 0) return g.noMemory(bytes);
+            n.* -= 1;
+        }
+        try g.room(bytes);
+        const here = cuda.Location{ .id = g.device };
+        var memory: u64 = 0;
+        const r = g.cu.cuMemCreate(&memory, bytes, &.{ .location = here }, 0);
+        if (r == cuda.error_out_of_memory) return g.noMemory(bytes);
+        try g.check(r);
+        defer _ = g.cu.cuMemRelease(memory); // lebt weiter, solange es eingeblendet ist
+        const at = b.ptr + b.capacity;
+        try g.check(g.cu.cuMemMap(at, bytes, 0, memory, 0));
+        errdefer _ = g.cu.cuMemUnmap(at, bytes);
+        try g.check(g.cu.cuMemSetAccess(at, bytes, &.{ .location = here }, 1));
+        b.parts[b.count] = @intCast(bytes / unit);
+        b.count += 1;
+        b.capacity += bytes;
+    }
+    pub fn deinit(b: *Growing, g: *Gpu) void {
+        var at = b.ptr;
+        for (b.parts[0..b.count]) |n| {
+            _ = g.cu.cuMemUnmap(at, @as(usize, n) * unit);
+            at += @as(u64, n) * unit;
+        }
+        if (b.ptr != 0) _ = g.cu.cuMemAddressFree(b.ptr, b.most);
+        b.* = .{ .most = b.most };
     }
 };
