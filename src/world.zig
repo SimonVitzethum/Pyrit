@@ -18,6 +18,7 @@
 const std = @import("std");
 const optix = @import("optix.zig");
 const mesher = @import("mesher.zig");
+const caustic = @import("caustic.zig");
 const detail = @import("detail.zig");
 const gpu = @import("gpu.zig");
 const dagm = @import("dag.zig");
@@ -146,7 +147,7 @@ pub const max_level = 10;
 /// Vorgegebenes Netz einer Zelle in [0, 1]^3; `mesh.smooth` liegt schon auf der GPU
 const Shape = struct { mesh: mesher.Mesh, clear: bool, handle: u32, hash: u64 };
 
-const FreeMesh = struct { geometry: Geometry, mask: u32, instances: u32 = 0, moving: bool = false, corners: gpu.Ptr = 0, count: u32 = 0, box: [2][3]f32 = .{ @splat(0), @splat(0) } };
+const FreeMesh = struct { geometry: Geometry, mask: u32, instances: u32 = 0, moving: bool = false, corners: gpu.Ptr = 0, count: u32 = 0, box: [2][3]f32 = .{ @splat(0), @splat(0) }, lenses: []const caustic.Body = &.{} };
 /// Liegt so auch auf der GPU: mit `corners` (Dreiecke der vorigen Haltung) bildet `matrix` sie in die
 /// Welt des vorigen Bildes ab, ohne den jetzigen Ort in der Welt.
 const Motion = extern struct { matrix: [12]f32, corners: gpu.Ptr, before: u32, pad: u32 = 0 };
@@ -220,6 +221,8 @@ pub const World = struct {
 
     meshes: std.ArrayList(?FreeMesh) = .empty,
     placed: std.AutoHashMapUnmanaged(u32, u32) = .empty, // Instanzplatz -> Netz
+    lenses: std.ArrayList(caustic.Lens) = .empty, // Glas, das Licht bündelt, wo es steht
+    lenses_stale: bool = false,
     shapes: std.ArrayList(Shape) = .empty,
 
     left: std.ArrayList(u32) = .empty, // Knoten verlassener Abschnitte, noch nicht abgezählt
@@ -299,10 +302,12 @@ pub const World = struct {
         for (w.meshes.items) |*m| if (m.*) |*x| {
             w.g.freeAccel(&x.geometry.accel);
             w.g.free(&x.corners);
+            gpa.free(x.lenses);
         };
         var far = w.distant.valueIterator();
         while (far.next()) |d| for (&d.geometry) |*x| w.g.freeAccel(&x.accel);
         w.distant.deinit(gpa);
+        w.lenses.deinit(gpa);
         for (w.distant_queue.items[w.distant_done..]) |q| w.freeBlock(q.block);
         for (w.retired.items) |*x| w.g.freeAccel(&x.accel);
         w.g.freeAccel(&w.next);
@@ -940,6 +945,7 @@ pub const World = struct {
                 high = @max(high, @as(@Vector(3, f32), v));
             };
             w.meshes.items[i].?.box = .{ low, high };
+            if (mask & glass_mask != 0) w.meshes.items[i].?.lenses = try caustic.bodies(w.gpa, w.mesh.triangles.items);
         }
         return @intCast(i);
     }
@@ -955,6 +961,7 @@ pub const World = struct {
         if (m.instances != 0) return invalid("Netz {d} hat noch {d} Instanzen", .{ i, m.instances });
         try w.retired.append(w.gpa, m.geometry); // die alte Szene zeigt noch darauf
         w.g.free(&m.corners);
+        w.gpa.free(m.lenses);
         w.meshes.items[i] = null;
     }
 
@@ -972,6 +979,7 @@ pub const World = struct {
         w.instances.items[r.start] = .{ .transform = transform.*, .instanceId = m.geometry.attributes.start, .sbtOffset = m.geometry.hit, .visibilityMask = m.mask, .traversableHandle = m.geometry.accel.handle };
         m.instances += 1;
         w.live += 1;
+        w.lenses_stale = w.lenses_stale or m.lenses.len != 0;
         return r.start;
     }
 
@@ -980,14 +988,29 @@ pub const World = struct {
         try checkTransform(transform);
         const s = &w.instances.items[i];
         s.transform = transform.*;
+        w.lenses_stale = w.lenses_stale or (try w.getMesh(mesh)).lenses.len != 0;
         s.instanceId = (try w.getMesh(mesh)).geometry.attributes.start;
         try w.instances_dirty.append(w.gpa, .{ .start = i, .len = 1 });
         w.stray +|= 1;
     }
 
+    /// Trägt zusammen, was Licht bündelt; nur nach Änderungen
+    pub fn gatherLenses(w: *World) Error!void {
+        if (!w.lenses_stale) return;
+        w.lenses.clearRetainingCapacity();
+        var it = w.placed.iterator();
+        while (it.next()) |e| {
+            const m = if (w.meshes.items[e.value_ptr.*]) |*x| x else continue;
+            for (m.lenses, 0..) |b, k| try w.lenses.append(w.gpa, .of(b, &w.instances.items[e.key_ptr.*].transform, @as(u64, e.key_ptr.*) << 32 | k));
+        }
+        w.lenses_stale = false;
+    }
+
     pub fn removeInstance(w: *World, i: u32) Error!void {
         const e = w.placed.fetchRemove(i) orelse return invalid("unbekannte Instanz {d}", .{i});
-        (try w.getMesh(e.value)).instances -= 1;
+        const m = try w.getMesh(e.value);
+        m.instances -= 1;
+        w.lenses_stale = w.lenses_stale or m.lenses.len != 0;
         w.live -= 1;
         try w.giveSlots(.{ .start = i, .len = 1 });
     }

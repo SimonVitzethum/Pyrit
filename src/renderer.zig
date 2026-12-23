@@ -13,6 +13,7 @@ const gpu = @import("gpu.zig");
 const noise = @import("noise.zig");
 const texture = @import("texture.zig");
 const dustm = @import("dust.zig");
+const caustic = @import("caustic.zig");
 const World = @import("world.zig").World;
 const Gpu = gpu.Gpu;
 
@@ -61,6 +62,7 @@ pub const Renderer = struct {
     sky: gpu.Ptr = 0,
     sky_low: gpu.Ptr = 0,
     dust: dustm.Dust = .{},
+    lenses: caustic.Caustics = .{},
     settle: u32 = 0, // so viele Bilder lang lernt der Lichtcache noch schnell um
     fresh: bool = true, // keine brauchbare Historie
     scene_changed: bool = false,
@@ -91,6 +93,7 @@ pub const Renderer = struct {
     pub fn deinit(r: *Renderer) void {
         r.freeImages();
         r.dust.deinit(r.g);
+        r.lenses.deinit(r.g);
         for ([_]*gpu.Ptr{ &r.palette, &r.noise, &r.meter, &r.cache, &r.sky, &r.sky_low }) |p| r.g.free(p);
     }
 
@@ -286,6 +289,14 @@ pub const Renderer = struct {
         return x;
     }
 
+    /// Zwei Achsen quer zur Sonne
+    fn sunAxes(p: *gpu.Params) void {
+        const s: V3 = p.sun[0..3].*;
+        const a = if (@abs(s[1]) < 0.9) V3{ s[2], 0, -s[0] } else V3{ 0, -s[2], s[1] };
+        p.sun_a = vec4(a / @as(V3, @splat(@sqrt(dot(a, a)))));
+        p.sun_b = vec4(cross(s, p.sun_a[0..3].*));
+    }
+
     /// Trägt ein Bild auf; `finish` wartet darauf.
     pub fn begin(r: *Renderer, world: *const World, c: *const Camera, s: *const Settings) !void {
         _ = try r.finish();
@@ -305,6 +316,9 @@ pub const Renderer = struct {
                 const area: [2]u32 = switch (program) {
                     .shrink, .blur => .{ q.glow_width, q.glow_height },
                     .meter => .{ 1, 1 },
+                    .cast => .{ caustic.lattice, caustic.lattice },
+                    .splat => .{ caustic.lattice - 1, caustic.lattice - 1 },
+                    .settle => .{ caustic.edge, caustic.edge },
                     .dust, .veil, .project => .{ dustm.row, (q.dust_count + dustm.row - 1) / dustm.row },
                     .collect => .{ q.dust_wide, (q.height + 31) / 32 },
                     else => .{ q.width, q.height },
@@ -313,6 +327,8 @@ pub const Renderer = struct {
                 at.* += 1;
             }
         }.f;
+        sunAxes(&p);
+        if (try r.lenses.prepare(r.g, &p, world.lenses.items, r.scene_changed)) for ([_]gpu.Program{ .cast, .splat, .settle }) |x| add(&passes, &n, x, p);
         if (r.dust.count != 0) {
             try r.dust.prepare(r.g, &p);
             if (p.veil != 0) add(&passes, &n, .veil, p);

@@ -171,11 +171,6 @@ pub const Dust = struct {
             d.pixels = pixels;
         }
         p.dust_front = d.front;
-        const s: V3 = p.sun[0..3].*;
-        const a = unit(if (@abs(s[1]) < 0.9) .{ s[2], 0, -s[0] } else .{ 0, -s[2], s[1] });
-        const b = V3{ s[1] * a[2] - s[2] * a[1], s[2] * a[0] - s[0] * a[2], s[0] * a[1] - s[1] * a[0] };
-        p.sun_a[0..3].* = a;
-        p.sun_b[0..3].* = b;
         try d.gather(p);
         p.veil = 0;
         for (d.sorted.items) |*x| if (x.size >= smallest and x.opacity > 0) {
@@ -241,8 +236,5 @@ pub const Dust = struct {
         }.more);
         p.glow_count = @intCast(@min(n, p.glows.len));
         for (sums[0..p.glow_count], p.glows[0..p.glow_count]) |s, *o| o.* = .{ .position = s.at / @as(V3, @splat(s.power)), .radius2 = s.square / s.power, .color = s.color };
-    }
-    fn unit(v: V3) V3 {
-        return v / @as(V3, @splat(@sqrt(@reduce(.Add, v * v))));
     }
 };

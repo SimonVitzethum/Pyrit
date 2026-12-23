@@ -64,7 +64,7 @@ fn mismatch(cam: p.Camera) f64 {
 
 pub fn main() !void {
     if (std.c.getenv("NUR")) |_| { // schneller Durchlauf für die Arbeit an Glas und Teilchen
-        for ([_]*const fn () anyerror!void{ glass, particles, aura }) |f| {
+        for ([_]*const fn () anyerror!void{ glass, particles, aura, caustic }) |f| {
             var one: ?*p.Context = null;
             ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &one));
             ctx = one.?;
@@ -119,6 +119,11 @@ pub fn main() !void {
     ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &c));
     ctx = c.?;
     try aura();
+    p.pyr_destroy(ctx);
+
+    ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &c));
+    ctx = c.?;
+    try caustic();
     p.pyr_destroy(ctx);
     if (failed) std.process.exit(1);
 }
@@ -691,6 +696,10 @@ fn textures() void {
     report("Texturen auf allen sechs Seiten", wrong == 0 and seen > 10000, "{d} von {d} Pixeln falsch", .{ wrong, seen });
 }
 
+fn dot(a: V3, b: V3) f32 {
+    return @reduce(.Add, a * b);
+}
+
 fn sphere(list: *std.ArrayList([3]f32), t: ?*const [12]f32) !void {
     const nu = 40;
     const nv = 20;
@@ -1139,6 +1148,127 @@ fn glass() !void {
         ok(p.pyr_destroy_mesh(ctx, mesh[0]));
     }
     report("Glas unter Wasser", differs[0] < w * h / 500 and differs[1] > w * h / 200, "wie Wasser {d}, wie Glas {d} Pixel anders", .{ differs[0], differs[1] });
+}
+
+/// Eine Glaskugel bündelt die Sonne auf dem Boden so, wie Photonen auf der CPU es sagen
+fn caustic() !void {
+    const gpa = std.heap.c_allocator;
+    ok(p.pyr_set_material(ctx, 1, &.{ .color = .{ 0.2, 0.2, 0.2 } }));
+    ok(p.pyr_set_material(ctx, 2, &.{ .color = .{ 1, 1, 1 }, .kind = 3 }));
+    ok(p.pyr_set_environment(ctx, 64, @ptrCast(&@as([64 * 64][4]f32, @splat(.{ 0, 0, 0, 1 })))));
+    var ground: u32 = 0;
+    ok(p.pyr_create_cell(ctx, &@as([4096]u16, @splat(1)), &ground));
+    ok(p.pyr_set_cells(ctx, &.{ 20, 4, 20 }, &.{ 24, 1, 24 }, &@as([24 * 24]u32, @splat(ground))));
+    const sun = norm(.{ 0.4, 1, 0.2 });
+    const middle = V3{ 32, 6.6, 32 };
+    const cam = look(.{ 28, 7.2, 27 }, .{ 31.4, 5, 31.7 });
+    const n = 128;
+    const at = struct {
+        fn f(i: usize, j: usize) [3]f32 {
+            const a = @as(f32, @floatFromInt(i % (2 * n))) / n * std.math.pi;
+            const b = @as(f32, @floatFromInt(j)) / n * std.math.pi;
+            const r: f32 = if (j == 0 or j == n) 0 else @sin(b);
+            return .{ r * @cos(a), @cos(b), r * @sin(a) };
+        }
+    }.f;
+    var corners: std.ArrayList([3]f32) = .empty;
+    defer corners.deinit(gpa);
+    for (0..n) |j| for (0..2 * n) |i| for ([6][2]usize{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 0 }, .{ 1, 1 }, .{ 0, 1 } }) |k| try corners.append(gpa, at(i + k[0], j + k[1]));
+    const mats = try gpa.alloc(u16, corners.items.len / 3);
+    defer gpa.free(mats);
+    @memset(mats, 2);
+    var mesh: u32 = 0;
+    var id: u32 = 0;
+    // so hell ist der Boden im Bild bei so viel Sonne
+    const steps = 46;
+    var tone: [steps]f32 = undefined;
+    const shot = struct {
+        fn f(c: p.Camera, light: V3, frames: usize) void {
+            ok(p.pyr_set_sun(ctx, &.{ 0.4, 1, 0.2 }, &@as([3]f32, light)));
+            ok(p.pyr_commit(ctx, null));
+            for (0..frames) |i| ok(p.pyr_render(ctx, &c, &.{ .flags = if (i == 0) 2 else 0, .glow = 0 }, null));
+            ok(p.pyr_read_image(ctx, @ptrCast(&img), @sizeOf(@TypeOf(img))));
+        }
+    }.f;
+    for (&tone, 0..) |*o, i| {
+        shot(cam, @splat(0.5 * std.math.pow(f32, 1.25, @as(f32, @floatFromInt(i)) - 28)), 3);
+        o.* = @floatFromInt(img[h / 2 * w + w / 2][1]);
+    }
+    ok(p.pyr_create_mesh(ctx, corners.items.ptr, @intCast(corners.items.len), null, corners.items.ptr, @intCast(mats.len), mats.ptr, &mesh));
+    ok(p.pyr_add_instance(ctx, mesh, &.{ 1, 0, 0, middle[0], 0, 1, 0, middle[1], 0, 0, 1, middle[2] }, &id));
+    shot(cam, @splat(0.5), 80);
+    // Photonen: gleichmäßig über den Querschnitt, bis auf den Boden
+    const cells = 200;
+    const texel = 0.02;
+    const map = try gpa.alloc(f32, cells * cells);
+    defer gpa.free(map);
+    @memset(map, 0);
+    var prng = std.Random.DefaultPrng.init(3);
+    const r = prng.random();
+    const u = norm(cross(sun, .{ 0, 0, 1 }));
+    const v = cross(sun, u);
+    const photons = 6_000_000;
+    const corner = V3{ 31.36 - 2, 5, 31.68 - 2 };
+    for (0..photons) |_| {
+        const a = r.float(f32) * 2 - 1;
+        const b = r.float(f32) * 2 - 1;
+        if (a * a + b * b >= 1) continue;
+        const k = 0.0047 * @sqrt(r.float(f32));
+        const e = r.float(f32) * std.math.tau;
+        const d = -norm(sun + u * @as(V3, @splat(k * @cos(e))) + v * @as(V3, @splat(k * @sin(e))));
+        const q1 = u * @as(V3, @splat(a)) + v * @as(V3, @splat(b)) - d * @as(V3, @splat(@sqrt(1 - a * a - b * b)));
+        const c1 = -dot(d, q1);
+        const t1 = @sqrt(1 - (1 - c1 * c1) / 2.25);
+        const in = d * @as(V3, @splat(1.0 / 1.5)) + q1 * @as(V3, @splat(c1 / 1.5 - t1));
+        const q2 = q1 + in * @as(V3, @splat(-2 * dot(q1, in)));
+        const c2 = dot(in, q2);
+        const t2 = @sqrt(@max(0, 1 - (1 - c2 * c2) * 2.25));
+        const out = in * @as(V3, @splat(1.5)) + q2 * @as(V3, @splat(t2 - 1.5 * c2));
+        if (out[1] > -0.01) continue;
+        const f1 = 0.04 + 0.96 * std.math.pow(f32, 1 - c1, 5);
+        const f2 = 0.04 + 0.96 * std.math.pow(f32, 1 - t2, 5);
+        const p2 = middle + q2;
+        const ground_ = (p2 + out * @as(V3, @splat((p2[1] - 5) / -out[1])) - corner) / @as(V3, @splat(texel));
+        if (ground_[0] < 0 or ground_[2] < 0 or ground_[0] >= cells or ground_[2] >= cells) continue;
+        map[@as(usize, @intFromFloat(ground_[2])) * cells + @as(usize, @intFromFloat(ground_[0]))] += (1 - f1) * (1 - f2);
+    }
+    // je Photon 4 / photons Fläche quer zur Sonne; auf dem Boden ist sie um den Kosinus größer
+    for (map) |*x| x.* *= 4.0 / @as(f32, photons) / sun[1] / (texel * texel);
+    const f = norm(cam.forward);
+    const right = norm(cross(f, cam.up));
+    const up = cross(right, f);
+    const t = @tan(cam.fov_y / 2);
+    var sums: [3]f64 = @splat(0); // Bild, CPU, Unterschied
+    var most: [2]f32 = @splat(0);
+    var pixels: usize = 0;
+    for (0..h) |y| for (0..w) |x| {
+        const a = ((@as(f32, @floatFromInt(x)) + 0.5) / w * 2 - 1) * t * w / h;
+        const b = (1 - (@as(f32, @floatFromInt(y)) + 0.5) / h * 2) * t;
+        const d = norm(f + right * @as(V3, @splat(a)) + up * @as(V3, @splat(b)));
+        if (d[1] > -0.05) continue;
+        const o = @as(V3, cam.eye) - middle;
+        const m = dot(o, d);
+        if (m * m - dot(o, o) + 1.05 > 0) continue; // die Kugel davor
+        const g = @as(V3, cam.eye) + d * @as(V3, @splat((cam.eye[1] - 5) / -d[1]));
+        const s = (g - corner) / @as(V3, @splat(texel));
+        const z = (g - V3{ 31.36, 5, 31.68 }) * V3{ 1, 0, 1 };
+        if (dot(z, z) > 0.8 * 0.8) continue; // im Schatten der Kugel, wo kein Licht daneben vorbeikommt
+        var want: f32 = 0;
+        for (0..3) |j| for (0..3) |i| {
+            want += map[(@as(usize, @intFromFloat(s[2])) + j - 1) * cells + @as(usize, @intFromFloat(s[0])) + i - 1] / 9;
+        };
+        const value: f32 = @floatFromInt(img[y * w + x][1]);
+        var i: usize = 1;
+        while (i + 1 < steps and tone[i] < value) i += 1;
+        const share = std.math.clamp((value - tone[i - 1]) / @max(tone[i] - tone[i - 1], 1e-3), 0, 1);
+        const got = std.math.pow(f32, 1.25, @as(f32, @floatFromInt(i - 1)) + share - 28);
+        sums[0] += got;
+        sums[1] += want;
+        sums[2] += @abs(got - want);
+        most = .{ @max(most[0], got), @max(most[1], want) };
+        pixels += 1;
+    };
+    report("Glaskugel bündelt die Sonne wie Photonen auf der CPU", pixels > 400 and @abs(sums[0] / sums[1] - 1) < 0.1 and sums[2] / sums[1] < 0.2, "{d} Pixel, Licht {d:.3} statt {d:.3}, Unterschied {d:.1} %, hellster {d:.1} statt {d:.1}", .{ pixels, sums[0] / @as(f64, @floatFromInt(pixels)), sums[1] / @as(f64, @floatFromInt(pixels)), 100 * sums[2] / sums[1], most[0], most[1] });
 }
 
 /// Teilchen: richtig groß am richtigen Ort, nahe vor fernen, hinter Wänden verdeckt, im Licht wie die Welt;

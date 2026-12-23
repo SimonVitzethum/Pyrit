@@ -449,6 +449,7 @@ fn render(c: *Context, camera: *const Camera, settings: *const Settings, stats: 
     try checkCommitted(c);
     try c.g.push();
     defer c.g.pop();
+    try c.world.gatherLenses();
     try c.r.begin(&c.world, camera, settings);
     const s = try c.r.finish();
     if (stats) |x| x.* = s;
@@ -460,6 +461,7 @@ fn begin(c: *Context, camera: *const Camera, settings: *const Settings) !void {
     try checkCommitted(c);
     try c.g.push();
     defer c.g.pop();
+    try c.world.gatherLenses();
     try c.r.begin(&c.world, camera, settings);
 }
 pub export fn pyr_finish_render(c: *Context, stats: ?*RenderStats) c_int {

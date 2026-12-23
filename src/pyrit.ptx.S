@@ -109,6 +109,37 @@
 #define P_SUNA 704
 #define P_SUNB 720
 #define P_GLOWS 736
+#define P_LENS 864
+// ---------------- light gathered by bodies of glass (caustic.zig). Around each a map across the sun, 6 radii wide,
+// holds how much sunlight arrives there and how deep; `cast` sends a lattice of rays through the body, `splat`
+// lays each mesh of it on the map as densely as it was squeezed, `settle` averages over the disc of the sun
+#define LATTICE 384
+#define LENSMAP 512
+#define LENSTEXEL 0.01171875
+// share of the straight way through a body at X that its map replaces
+#define INLENS(W, X, Y, Z) { .reg .u64 a_, h_;  .reg .u32 n_;  .reg .f32 x_, y_, z_, r_, w_;  .reg .pred q_; \
+    mov.f32 W, 0.0;  CP(h_, P_LENS)  setp.eq.u64 q_, h_, 0;  @q_ bra ILEND;  ld.global.u32 n_, [h_];  add.u64 a_, h_, 64; \
+  ILNEXT: setp.eq.u32 q_, n_, 0;  @q_ bra ILEND;  sub.u32 n_, n_, 1;  ld.global.v4.f32 {x_, y_, z_, r_}, [a_];  ld.global.f32 w_, [a_+16];  add.u64 a_, a_, 32; \
+    sub.f32 x_, x_, X;  sub.f32 y_, y_, Y;  sub.f32 z_, z_, Z;  mul.f32 x_, x_, x_;  fma.rn.f32 x_, y_, y_, x_;  fma.rn.f32 x_, z_, z_, x_;  mul.f32 r_, r_, r_;  mul.f32 r_, r_, 1.02; \
+    setp.gt.f32 q_, x_, r_;  @q_ bra ILNEXT;  max.f32 W, W, w_;  bra ILNEXT; \
+  ILEND: }
+// sunlight that bodies of glass send to (X, Y, Z), as a multiple of the open sun
+#define LENSLIGHT(CR, CG, CB, X, Y, Z) { .reg .u64 a_, h_, m_, t_;  .reg .u32 n_, i_, x_, y_, c_, q0, q1;  .reg .f32 px_, py_, pz_, r_, w_, u_, v_, d_, e_, fu_, fv_, k_, s0, s1, s2, lr_, lg_, lb_, ld_;  .reg .pred q_; \
+    mov.f32 CR, 0.0;  mov.f32 CG, 0.0;  mov.f32 CB, 0.0;  CP(h_, P_LENS)  setp.eq.u64 q_, h_, 0;  @q_ bra LLEND;  ld.global.u32 n_, [h_];  mov.u32 i_, 0; \
+  LLNEXT: setp.ge.u32 q_, i_, n_;  @q_ bra LLEND;  mad.wide.u32 a_, i_, 32, h_;  mad.wide.u32 m_, i_, 2097152, 0;  add.u32 i_, i_, 1; \
+    ld.global.v4.f32 {px_, py_, pz_, r_}, [a_+64];  ld.global.f32 w_, [a_+80];  setp.eq.f32 q_, w_, 0.0;  @q_ bra LLNEXT; \
+    sub.f32 px_, X, px_;  sub.f32 py_, Y, py_;  sub.f32 pz_, Z, pz_;  rcp.approx.f32 r_, r_; \
+    CV3(s0, s1, s2, P_SUNA)  DOT(u_, px_, py_, pz_, s0, s1, s2)  mul.f32 u_, u_, r_;  abs.f32 e_, u_;  setp.gt.f32 q_, e_, 2.97;  @q_ bra LLNEXT; \
+    CV3(s0, s1, s2, P_SUNB)  DOT(v_, px_, py_, pz_, s0, s1, s2)  mul.f32 v_, v_, r_;  abs.f32 d_, v_;  max.f32 e_, e_, d_;  setp.gt.f32 q_, e_, 2.97;  @q_ bra LLNEXT; \
+    sub.f32 e_, 2.97, e_;  mul.f32 e_, e_, 3.0;  min.f32 e_, e_, 1.0;  mul.f32 w_, w_, e_;                          /* fades out towards the rim */ \
+    CV3(s0, s1, s2, P_SUN)  DOT(d_, px_, py_, pz_, s0, s1, s2)  mul.f32 d_, d_, r_; \
+    ld.global.u64 t_, [h_+16];  add.u64 m_, m_, t_;  div.approx.f32 u_, u_, LENSTEXEL;  add.f32 u_, u_, 255.5;  div.approx.f32 v_, v_, LENSTEXEL;  add.f32 v_, v_, 255.5; \
+    cvt.rmi.f32.f32 fu_, u_;  cvt.rzi.u32.f32 x_, fu_;  sub.f32 fu_, u_, fu_;  cvt.rmi.f32.f32 fv_, v_;  cvt.rzi.u32.f32 y_, fv_;  sub.f32 fv_, v_, fv_;  mov.u32 c_, 0; \
+  LLTAP: and.b32 q0, c_, 1;  shr.u32 q1, c_, 1;  setp.eq.u32 q_, q0, 0;  sub.f32 k_, 1.0, fu_;  selp.f32 k_, k_, fu_, q_;  setp.eq.u32 q_, q1, 0;  sub.f32 e_, 1.0, fv_;  selp.f32 e_, e_, fv_, q_;  mul.f32 k_, k_, e_; \
+    add.u32 q0, q0, x_;  add.u32 q1, q1, y_;  mad.lo.u32 q0, q1, LENSMAP, q0;  mad.wide.u32 a_, q0, 8, m_;  ld.global.v2.u32 {q0, q1}, [a_];  UNHALF2(lr_, lg_, q0)  UNHALF2(lb_, ld_, q1) \
+    sub.f32 e_, ld_, d_;  abs.f32 e_, e_;  fma.rn.f32 e_, e_, -8.0, 2.0;  max.f32 e_, e_, 0.0;  min.f32 e_, e_, 1.0;  mul.f32 k_, k_, e_;  mul.f32 k_, k_, w_; \
+    fma.rn.f32 CR, lr_, k_, CR;  fma.rn.f32 CG, lg_, k_, CG;  fma.rn.f32 CB, lb_, k_, CB;  add.u32 c_, c_, 1;  setp.lt.u32 q_, c_, 4;  @q_ bra LLTAP;  bra LLNEXT; \
+  LLEND: }
 // what moves at each pixel, instance + 1: CUR in this picture, OLD in the last; WAS: where that point was
 #define MOVERPIX(CUR, OLD, WAS) { .reg .u32 f_, n_, m_;  CP(CUR, P_MPIX)  CU(f_, P_FRAME)  and.b32 f_, f_, 1;  CU(n_, P_W)  CU(m_, P_H)  mul.lo.u32 n_, n_, m_; \
     mad.wide.u32 WAS, n_, 8, CUR;  mul.lo.u32 m_, n_, f_;  sub.u32 n_, n_, m_;  mad.wide.u32 OLD, n_, 4, CUR;  mad.wide.u32 CUR, m_, 4, CUR; }
@@ -804,7 +835,7 @@ FINE:
     setp.eq.u32 p, within, 0;  @p bra ENTERS;
     // where the next body begins at this very place there is no surface at all
     { .reg .u32 h_;  .reg .f32 x_, y_, z_, e_;
-      neg.f32 e_, eps;  fma.rn.f32 x_, dx, e_, ox;  fma.rn.f32 y_, dy, e_, oy;  fma.rn.f32 z_, dz, e_, oz;  mul.f32 e_, eps, 2.2;
+      mul.f32 e_, eps, -0.15;  fma.rn.f32 x_, dx, e_, ox;  fma.rn.f32 y_, dy, e_, oy;  fma.rn.f32 z_, dz, e_, oz;  mul.f32 e_, eps, 0.3;
       TRAVERSE(x_, y_, z_, dx, dy, dz, e_, 29, mask0)  call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 p, h_, 0;  @p bra FREE;
       { .reg .u32 m_;  and.b32 m_, mask0, 10;  TRAVERSE(x_, y_, z_, dx, dy, dz, e_, 29, m_) }  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 p, h_, 0;  @p bra STRAIGHT;
       // solid ground touches the glass: it is seen directly, without a gap of air that would mirror
@@ -1080,30 +1111,33 @@ NOSUN:
       setp.eq.u32 p, leaves, 1;  @p neg.f32 nx, nx;  @p neg.f32 ny, ny;  @p neg.f32 nz, nz;
       MATERIAL
       setp.gt.f32 p, aw, -2.5;  @p bra TINTED;
+      INLENS(r0, ox, oy, oz)  sub.f32 r0, 1.0, r0;  mul.f32 out_, out_, r0;  setp.eq.f32 p, out_, 0.0;  @p bra TINTED;
       neg.f32 r4, aw;  add.f32 r4, r4, -2.5;                          // the index; what the surface lets through
       sub.f32 r0, r4, 1.0;  add.f32 r1, r4, 1.0;  div.approx.f32 r0, r0, r1;  mul.f32 r0, r0, r0;
       DOT(r1, dx, dy, dz, snx, sny, snz)  abs.f32 r1, r1;  min.f32 r1, r1, 1.0;  sub.f32 r1, 1.0, r1;  mul.f32 r2, r1, r1;  mul.f32 r2, r2, r2;  mul.f32 r2, r2, r1;
       mul.f32 r1, r0, 50.0;  min.f32 r1, r1, 1.0;  sub.f32 r1, r1, r0;  mul.f32 r1, r1, r2;  add.f32 r0, r0, r1;  sub.f32 r0, 1.0, r0;
       // where one body ends and the next begins at the same place, both are one
+      setp.eq.u32 p, in_, 0;  setp.eq.and.u32 p, leaves, 0, p;  @p bra TINTIN;
       { .reg .u32 h_, w_;  .reg .f32 x_, y_, z_, e_;
-        abs.f32 r1, ox;  abs.f32 r2, oz;  max.f32 r1, r1, r2;  fma.rn.f32 e_, r1, 6e-7, 2e-3;  neg.f32 r1, e_;  mul.f32 e_, e_, 2.2;
+        abs.f32 r1, ox;  abs.f32 r2, oz;  max.f32 r1, r1, r2;  fma.rn.f32 e_, r1, 6e-7, 2e-3;  mul.f32 r1, e_, -0.15;  mul.f32 e_, e_, 0.3;
         fma.rn.f32 x_, dx, r1, ox;  fma.rn.f32 y_, dy, r1, oy;  fma.rn.f32 z_, dz, r1, oz;
         setp.eq.u32 p, leaves, 1;  selp.u32 w_, 29, 45, p;
         TRAVERSE(x_, y_, z_, dx, dy, dz, e_, w_, 8)  call (h_), _optix_hitobject_is_hit, ();  mov.f32 r3, th;  setp.ne.u32 p, h_, 0;  @p bra TINTIT; }
       setp.eq.u32 p, leaves, 1;  @p bra TINTOUT;
+    TINTIN:
       mul.f32 tr_, tr_, r0;  mul.f32 tg_, tg_, r0;  mul.f32 tb_, tb_, r0;
       mov.f32 ix_, snx;  mov.f32 iy_, sny;  mov.f32 iz_, snz;  mov.u32 in_, 1;  bra TINTON;
     TINTOUT:
       // light goes straight through where both faces are parallel; elsewhere it is bent away, the more the denser the glass
       mul.f32 out_, out_, r0;  setp.eq.u32 p, in_, 0;  @p bra TINTIT;
       DOT(r1, ix_, iy_, iz_, snx, sny, snz)  max.f32 r1, r1, 1e-4;  min.f32 r1, r1, 1.0;  lg2.approx.f32 r1, r1;
-      sub.f32 r2, r4, 1.0;  mul.f32 r2, r2, 12.0;  mul.f32 r1, r1, r2;  ex2.approx.f32 r1, r1;  mul.f32 out_, out_, r1;
+      sub.f32 r2, r4, 1.0;  mul.f32 r2, r2, 12.0;  mul.f32 r1, r1, r2;  ex2.approx.f32 r1, r1;  mul.f32 out_, out_, r1;  mov.u32 in_, 0;
     TINTIT:
       max.f32 r0, ar, 1e-4;  lg2.approx.f32 r0, r0;  mul.f32 r0, r0, r3;  ex2.approx.f32 r0, r0;  mul.f32 tr_, tr_, r0;
       max.f32 r0, ag, 1e-4;  lg2.approx.f32 r0, r0;  mul.f32 r0, r0, r3;  ex2.approx.f32 r0, r0;  mul.f32 tg_, tg_, r0;
       max.f32 r0, ab, 1e-4;  lg2.approx.f32 r0, r0;  mul.f32 r0, r0, r3;  ex2.approx.f32 r0, r0;  mul.f32 tb_, tb_, r0;
     TINTON:
-      abs.f32 r0, ox;  abs.f32 r1, oz;  max.f32 r0, r0, r1;  fma.rn.f32 r0, r0, 6e-7, 2e-3;
+      abs.f32 r0, ox;  abs.f32 r1, oz;  max.f32 r0, r0, r1;  fma.rn.f32 r0, r0, 1.5e-7, 4e-4;
       fma.rn.f32 ox, dx, r0, ox;  fma.rn.f32 oy, dy, r0, oy;  fma.rn.f32 oz, dz, r0, oz;
       add.u32 n_, n_, 1;  setp.lt.u32 p, n_, 12;  @p bra TINT;
     TINTED:
@@ -1115,6 +1149,11 @@ NOSUN:
       mul.f32 r0, sns, scb;  mul.f32 r0, r0, ab;  fma.rn.f32 eb, r0, tb_, eb;
     }
 UNTINTED:
+    setp.eq.f32 p, sns, 0.0;  @p bra NOLENS;
+    LENSLIGHT(r0, r1, r2, ox, oy, oz)
+    mul.f32 r3, sns, scr;  mul.f32 r3, r3, ar;  fma.rn.f32 er, r3, r0, er;  mul.f32 r3, sns, scg;  mul.f32 r3, r3, ag;  fma.rn.f32 eg, r3, r1, eg;
+    mul.f32 r3, sns, scb;  mul.f32 r3, r3, ab;  fma.rn.f32 eb, r3, r2, eb;
+NOLENS:
 #endif
     // waves gather the sun on the ground, particles take from it: as the difference to the light the filter adds later
     setp.eq.f32 p, sv0, 0.0;  @p bra UNVEILED;
@@ -1573,6 +1612,98 @@ NAMELESS:
     st.global.v4.f32 [a+16], {sr, sg, sb, r4};
     mul.f32 r0, r0, glow;  mul.f32 r1, r1, glow;  mul.f32 r2, r2, glow;
     st.global.v4.f32 [a+32], {r0, r1, r2, r4};
+    ret;
+}
+
+// ---------------- one ray of the lattice through a body of glass, from the sun to the ground behind it.
+// Leaves place (across and along the sun, in radii), what is left of the light, and by which kind of faces it went
+ENTRY(cast)
+{
+#ifdef GLASS
+    .reg .u32 px, py, trimat, mat, num, mover, mprim, coarse, leaves, within, faces, sig, tu, look;
+    .reg .u64 as, am, a, h, to;
+    .reg .f32 ox, oy, oz, dx, dy, dz, nx, ny, nz, snx, sny, snz, th, ar, ag, ab, aw, r0, r1, r2, r3, mvu, mvv, sx, sy, sz;
+    .reg .f32 cx, cy, cz, R, ax, ay, az, bx, by, bz, wx, wy, wz, tr, tg, tb, gsr, gsg, gsb, eta, eps, f0_, u, v;
+    .reg .pred hit, p, vis;
+    INDEX(px, py)
+    CP(as, P_AS)  mov.u64 am, 0;  CP(h, P_LENS)  ld.global.u64 to, [h+32];  mad.lo.u32 tu, py, LATTICE, px;  mad.wide.u32 to, tu, 32, to;
+    mov.u32 tu, 0;  st.global.u32 [to+12], tu;
+    ld.global.u32 tu, [h+4];  mad.wide.u32 a, tu, 32, h;  ld.global.v4.f32 {cx, cy, cz, R}, [a+64];
+    CV3(ax, ay, az, P_SUNA)  CV3(bx, by, bz, P_SUNB)  CV3(wx, wy, wz, P_SUN)
+    ld.global.v4.f32 {r0, r1, r2, r3}, [h+48];                         // point on the disc of the sun, place within a mesh
+    fma.rn.f32 sx, ax, r0, wx;  fma.rn.f32 sx, bx, r1, sx;  fma.rn.f32 sy, ay, r0, wy;  fma.rn.f32 sy, by, r1, sy;  fma.rn.f32 sz, az, r0, wz;  fma.rn.f32 sz, bz, r1, sz;  NORMALIZE(sx, sy, sz)
+    cvt.rn.f32.u32 u, px;  add.f32 u, u, r2;  fma.rn.f32 u, u, 0.005319149, -1.02;  cvt.rn.f32.u32 v, py;  add.f32 v, v, r3;  fma.rn.f32 v, v, 0.005319149, -1.02;
+    mul.f32 r0, u, u;  fma.rn.f32 r0, v, v, r0;  sub.f32 r0, 1.05, r0;  setp.lt.f32 p, r0, 0.0;  @p ret;  sqrt.approx.f32 r0, r0;
+    mul.f32 u, u, R;  mul.f32 v, v, R;  mul.f32 r0, r0, R;
+    fma.rn.f32 ox, ax, u, cx;  fma.rn.f32 ox, bx, v, ox;  fma.rn.f32 ox, sx, r0, ox;  fma.rn.f32 oy, ay, u, cy;  fma.rn.f32 oy, by, v, oy;  fma.rn.f32 oy, sy, r0, oy;
+    fma.rn.f32 oz, az, u, cz;  fma.rn.f32 oz, bz, v, oz;  fma.rn.f32 oz, sz, r0, oz;
+    // does the sun get here at all, and not through a body with a map of its own?
+    SHADOW(ox, oy, oz, sx, sy, sz, 1e5)  @!vis ret;
+    TRAVERSE(ox, oy, oz, sx, sy, sz, 1e5, 1, 8)  call (tu), _optix_hitobject_is_hit, ();  setp.eq.u32 p, tu, 0;  @p bra OPEN;
+    call (r0), _optix_hitobject_get_ray_tmax, ();  fma.rn.f32 r1, sx, r0, ox;  fma.rn.f32 r2, sy, r0, oy;  fma.rn.f32 r3, sz, r0, oz;  INLENS(r0, r1, r2, r3)  setp.gt.f32 p, r0, 0.0;  @p ret;
+OPEN:
+    neg.f32 dx, sx;  neg.f32 dy, sy;  neg.f32 dz, sz;  mov.f32 tr, 1.0;  mov.f32 tg, 1.0;  mov.f32 tb, 1.0;  mov.u32 within, 0;  mov.u32 faces, 0;  mov.u32 sig, 1;  mov.u32 look, 9;
+    CLOSEST(9)
+    @!hit ret;
+    sub.f32 r0, ox, cx;  sub.f32 r1, oy, cy;  sub.f32 r2, oz, cz;  DOT(r3, r0, r1, r2, r0, r1, r2)  mul.f32 r0, R, R;  mul.f32 r0, r0, 1.02;  setp.gt.f32 p, r3, r0;  @p ret;
+    bra HITIT;
+NEXT:
+    CLOSEST(look)
+    @!hit ret;
+HITIT:
+    setp.eq.u32 p, leaves, 1;  @p neg.f32 nx, nx;  @p neg.f32 ny, ny;  @p neg.f32 nz, nz;
+    MATERIAL
+    setp.eq.u32 p, leaves, 1;  @p neg.f32 nx, nx;  @p neg.f32 ny, ny;  @p neg.f32 nz, nz;
+    setp.eq.u32 p, within, 0;  @p bra AIR;
+    mul.f32 r0, gsr, th;  mul.f32 r1, gsg, th;  mul.f32 r2, gsb, th;  ex2.approx.f32 r0, r0;  ex2.approx.f32 r1, r1;  ex2.approx.f32 r2, r2;
+    mul.f32 tr, tr, r0;  mul.f32 tg, tg, r1;  mul.f32 tb, tb, r2;
+AIR:
+    setp.gt.f32 p, aw, -2.5;  @p bra LAND;
+    setp.ne.u32 p, coarse, 0;  @p ret;
+    add.u32 faces, faces, 1;  setp.gt.u32 p, faces, 14;  @p ret;
+    abs.f32 r0, ox;  abs.f32 r1, oz;  max.f32 r0, r0, r1;  fma.rn.f32 eps, r0, 6e-7, 2e-3;
+    neg.f32 eta, aw;  add.f32 eta, eta, -2.5;  sub.f32 r0, eta, 1.0;  add.f32 r1, eta, 1.0;  div.approx.f32 f0_, r0, r1;  mul.f32 f0_, f0_, f0_;
+    setp.ne.u32 p, leaves, within;  @p bra ON;
+    setp.eq.u32 p, within, 0;  @p bra INTO;
+    // where the next body begins at this very place there is no surface at all; solid ground is lit as it is
+    { .reg .u32 h_;  .reg .f32 x_, y_, z_, e_;
+      mul.f32 e_, eps, -0.15;  fma.rn.f32 x_, dx, e_, ox;  fma.rn.f32 y_, dy, e_, oy;  fma.rn.f32 z_, dz, e_, oz;  mul.f32 e_, eps, 0.3;
+      TRAVERSE(x_, y_, z_, dx, dy, dz, e_, 29, 9)  call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 p, h_, 0;  @p bra FREE;
+      TRAVERSE(x_, y_, z_, dx, dy, dz, e_, 29, 8)  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 p, h_, 0;  @p bra ON;
+      mov.f32 ox, x_;  mov.f32 oy, y_;  mov.f32 oz, z_;  mov.u32 look, 1;  bra NEXT;
+    FREE: }
+    { .reg .f32 c, k, g, o;
+      DOT(c, dx, dy, dz, snx, sny, snz)  neg.f32 c, c;  max.f32 c, c, 1e-3;  min.f32 c, c, 1.0;
+      mul.f32 k, c, c;  sub.f32 k, 1.0, k;  mul.f32 k, k, eta;  mul.f32 k, k, eta;  sub.f32 k, 1.0, k;
+      setp.gt.f32 p, k, 0.0;  @p bra OUT;
+      add.f32 k, c, c;  fma.rn.f32 dx, snx, k, dx;  fma.rn.f32 dy, sny, k, dy;  fma.rn.f32 dz, snz, k, dz;  NORMALIZE(dx, dy, dz)
+      fma.rn.f32 ox, nx, eps, ox;  fma.rn.f32 oy, ny, eps, oy;  fma.rn.f32 oz, nz, eps, oz;  shl.b32 sig, sig, 2;  or.b32 sig, sig, 2;  bra NEXT;
+    OUT:
+      sqrt.approx.f32 o, k;  mul.f32 c, c, eta;  sub.f32 k, c, o;
+      mul.f32 dx, dx, eta;  mul.f32 dy, dy, eta;  mul.f32 dz, dz, eta;  fma.rn.f32 dx, snx, k, dx;  fma.rn.f32 dy, sny, k, dy;  fma.rn.f32 dz, snz, k, dz;  NORMALIZE(dx, dy, dz)
+      sub.f32 k, 1.0, o;  mul.f32 g, k, k;  mul.f32 g, g, g;  mul.f32 k, g, k;  mul.f32 g, f0_, 50.0;  min.f32 g, g, 1.0;  sub.f32 g, g, f0_;  fma.rn.f32 k, g, k, f0_;
+      sub.f32 k, 1.0, k;  mul.f32 tr, tr, k;  mul.f32 tg, tg, k;  mul.f32 tb, tb, k; }
+    mov.u32 within, 0;  shl.b32 sig, sig, 2;  or.b32 sig, sig, 3;  bra ON;
+INTO:
+    max.f32 r0, ar, 1e-4;  lg2.approx.f32 gsr, r0;  max.f32 r0, ag, 1e-4;  lg2.approx.f32 gsg, r0;  max.f32 r0, ab, 1e-4;  lg2.approx.f32 gsb, r0;
+    rcp.approx.f32 eta, eta;
+    { .reg .f32 c, k, g;
+      DOT(c, dx, dy, dz, snx, sny, snz)  neg.f32 c, c;  max.f32 c, c, 1e-3;  min.f32 c, c, 1.0;
+      sub.f32 k, 1.0, c;  mul.f32 g, k, k;  mul.f32 g, g, g;  mul.f32 k, g, k;  mul.f32 g, f0_, 50.0;  min.f32 g, g, 1.0;  sub.f32 g, g, f0_;  fma.rn.f32 k, g, k, f0_;
+      sub.f32 k, 1.0, k;  mul.f32 tr, tr, k;  mul.f32 tg, tg, k;  mul.f32 tb, tb, k;
+      mul.f32 k, c, c;  sub.f32 k, 1.0, k;  mul.f32 k, k, eta;  mul.f32 k, k, eta;  sub.f32 k, 1.0, k;  max.f32 k, k, 0.0;  sqrt.approx.f32 k, k;  mul.f32 g, c, eta;  sub.f32 k, g, k;
+      mul.f32 dx, dx, eta;  mul.f32 dy, dy, eta;  mul.f32 dz, dz, eta;  fma.rn.f32 dx, snx, k, dx;  fma.rn.f32 dy, sny, k, dy;  fma.rn.f32 dz, snz, k, dz;  NORMALIZE(dx, dy, dz) }
+    mov.u32 within, 1;  shl.b32 sig, sig, 2;  or.b32 sig, sig, 1;
+ON: fma.rn.f32 ox, dx, eps, ox;  fma.rn.f32 oy, dy, eps, oy;  fma.rn.f32 oz, dz, eps, oz;
+    bra NEXT;
+LAND:
+    setp.eq.u32 p, sig, 1;  @p ret;
+    DOT(r0, nx, ny, nz, wx, wy, wz)  setp.lt.f32 p, r0, 0.01;  @p ret;                  // the light is told by the slope towards the sun
+    rcp.approx.f32 r3, R;  sub.f32 ox, ox, cx;  sub.f32 oy, oy, cy;  sub.f32 oz, oz, cz;
+    DOT(r0, ox, oy, oz, ax, ay, az)  mul.f32 r0, r0, r3;  DOT(r1, ox, oy, oz, bx, by, bz)  mul.f32 r1, r1, r3;  DOT(r2, ox, oy, oz, wx, wy, wz)  mul.f32 r2, r2, r3;
+    abs.f32 u, r0;  abs.f32 v, r1;  max.f32 u, u, v;  setp.gt.f32 p, u, 3.5;  @p ret;
+    mov.b32 r3, sig;  st.global.v4.f32 [to], {r0, r1, r2, r3};  st.global.v4.f32 [to+16], {tr, tg, tb, r3};
+#endif
     ret;
 }
 
@@ -2175,6 +2306,63 @@ DONE:
     ret;
 }
 
+// a mesh of the lattice of light: spread evenly over where its corners have come to
+ENTRY(splat)
+{
+    .reg .u32 px, py, i, j, n, m, x, y, s0, s1, s2, s3, tu;
+    .reg .u64 a, h, to;
+    .reg .f32 ax, ay, az, bx, by, bz, cx, cy, cz, ex, ey, ez, ar, ag, ab, br, bg, bb, k, l, f, fn, fm, s, t, u, v, w, fu, fv, r0;
+    .reg .pred p;
+    INDEX(px, py)
+    CP(h, P_LENS)  ld.global.u64 a, [h+32];  ld.global.u64 to, [h+24];  mad.lo.u32 i, py, LATTICE, px;  mad.wide.u32 a, i, 32, a;
+    ld.global.u32 s0, [a+12];  ld.global.u32 s1, [a+44];  ld.global.u32 s2, [a+12288+12];  ld.global.u32 s3, [a+12288+44];
+    setp.eq.u32 p, s0, 0;  setp.ne.or.u32 p, s0, s1, p;  setp.ne.or.u32 p, s0, s2, p;  setp.ne.or.u32 p, s0, s3, p;  @p ret;
+    ld.global.v4.f32 {ax, ay, az, r0}, [a];  ld.global.v4.f32 {bx, by, bz, r0}, [a+32];  ld.global.v4.f32 {cx, cy, cz, r0}, [a+12288];  ld.global.v4.f32 {ex, ey, ez, r0}, [a+12288+32];
+    ld.global.v4.f32 {ar, ag, ab, r0}, [a+16];  ld.global.v4.f32 {br, bg, bb, r0}, [a+48];  add.f32 ar, ar, br;  add.f32 ag, ag, bg;  add.f32 ab, ab, bb;
+    ld.global.v4.f32 {br, bg, bb, r0}, [a+12288+16];  add.f32 ar, ar, br;  add.f32 ag, ag, bg;  add.f32 ab, ab, bb;
+    ld.global.v4.f32 {br, bg, bb, r0}, [a+12288+48];  add.f32 ar, ar, br;  add.f32 ag, ag, bg;  add.f32 ab, ab, bb;
+    // the mesh as A, and three differences: P = A + s B + t C + s t E
+    sub.f32 ex, ex, bx;  sub.f32 ex, ex, cx;  add.f32 ex, ex, ax;  sub.f32 ey, ey, by;  sub.f32 ey, ey, cy;  add.f32 ey, ey, ay;  sub.f32 ez, ez, bz;  sub.f32 ez, ez, cz;  add.f32 ez, ez, az;
+    sub.f32 bx, bx, ax;  sub.f32 by, by, ay;  sub.f32 bz, bz, az;  sub.f32 cx, cx, ax;  sub.f32 cy, cy, ay;  sub.f32 cz, cz, az;
+    // so many points that none is further than a texel from the next
+    mul.f32 k, bx, bx;  fma.rn.f32 k, by, by, k;  add.f32 u, bx, ex;  add.f32 v, by, ey;  mul.f32 l, u, u;  fma.rn.f32 l, v, v, l;  max.f32 k, k, l;  sqrt.approx.f32 k, k;  div.approx.f32 k, k, LENSTEXEL;  cvt.rpi.f32.f32 fn, k;  max.f32 fn, fn, 1.0;
+    mul.f32 k, cx, cx;  fma.rn.f32 k, cy, cy, k;  add.f32 u, cx, ex;  add.f32 v, cy, ey;  mul.f32 l, u, u;  fma.rn.f32 l, v, v, l;  max.f32 k, k, l;  sqrt.approx.f32 k, k;  div.approx.f32 k, k, LENSTEXEL;  cvt.rpi.f32.f32 fm, k;  max.f32 fm, fm, 1.0;
+    mul.f32 k, fn, fm;  setp.gt.f32 p, k, 2048.0;  @p ret;                               // torn apart: next to nothing on much ground
+    cvt.rzi.u32.f32 n, fn;  cvt.rzi.u32.f32 m, fm;  rcp.approx.f32 fn, fn;  rcp.approx.f32 fm, fm;
+    mul.f32 f, fn, fm;  mul.f32 f, f, 0.05150750;                                       // (2 / 376 / texel)^2 / 4
+    mul.f32 ar, ar, f;  mul.f32 ag, ag, f;  mul.f32 ab, ab, f;
+    mov.u32 j, 0;
+ROW: cvt.rn.f32.u32 t, j;  add.f32 t, t, 0.5;  mul.f32 t, t, fm;  mov.u32 i, 0;
+DOTS: cvt.rn.f32.u32 s, i;  add.f32 s, s, 0.5;  mul.f32 s, s, fn;  mul.f32 k, s, t;
+    fma.rn.f32 u, bx, s, ax;  fma.rn.f32 u, cx, t, u;  fma.rn.f32 u, ex, k, u;  fma.rn.f32 v, by, s, ay;  fma.rn.f32 v, cy, t, v;  fma.rn.f32 v, ey, k, v;  fma.rn.f32 w, bz, s, az;  fma.rn.f32 w, cz, t, w;  fma.rn.f32 w, ez, k, w;
+    div.approx.f32 u, u, LENSTEXEL;  add.f32 u, u, 255.5;  div.approx.f32 v, v, LENSTEXEL;  add.f32 v, v, 255.5;
+    setp.lt.f32 p, u, 0.0;  setp.lt.or.f32 p, v, 0.0, p;  setp.ge.or.f32 p, u, 511.0, p;  setp.ge.or.f32 p, v, 511.0, p;  @p bra MISSED;
+    cvt.rmi.f32.f32 fu, u;  cvt.rzi.u32.f32 x, fu;  sub.f32 fu, u, fu;  cvt.rmi.f32.f32 fv, v;  cvt.rzi.u32.f32 y, fv;  sub.f32 fv, v, fv;
+    mad.lo.u32 x, y, LENSMAP, x;  mad.wide.u32 a, x, 16, to;
+#define PUT(OFF, WU, WV) mul.f32 k, WU, WV;  mul.f32 l, ar, k;  red.global.add.f32 [a+OFF], l;  mul.f32 u, ag, k;  red.global.add.f32 [a+OFF+4], u;  add.f32 l, l, u;  mul.f32 u, ab, k;  red.global.add.f32 [a+OFF+8], u;  add.f32 l, l, u;  mul.f32 l, l, w;  red.global.add.f32 [a+OFF+12], l;
+    sub.f32 s, 1.0, fu;  sub.f32 r0, 1.0, fv;
+    PUT(0, s, r0)  PUT(16, fu, r0)  PUT(8192, s, fv)  PUT(8208, fu, fv)
+MISSED:
+    add.u32 i, i, 1;  setp.lt.u32 p, i, n;  @p bra DOTS;
+    add.u32 j, j, 1;  setp.lt.u32 p, j, m;  @p bra ROW;
+    ret;
+}
+ENTRY(settle)
+{
+    .reg .u32 px, py, i, q0, q1;
+    .reg .u64 a, h, to;
+    .reg .f32 r, g, b, d, l, o0, o1, o2, od, ol, k, w;
+    .reg .pred p;
+    INDEX(px, py)
+    CP(h, P_LENS)  ld.global.u64 a, [h+24];  ld.global.u64 to, [h+16];  ld.global.u32 i, [h+4];  ld.global.f32 k, [h+40];
+    mad.wide.u32 to, i, 2097152, to;  mad.lo.u32 i, py, LENSMAP, px;  mad.wide.u32 a, i, 16, a;  mad.wide.u32 to, i, 8, to;
+    ld.global.v4.f32 {r, g, b, d}, [a];  ld.global.v2.u32 {q0, q1}, [to];  UNHALF2(o0, o1, q0)  UNHALF2(o2, od, q1)
+    add.f32 l, r, g;  add.f32 l, l, b;  add.f32 ol, o0, o1;  add.f32 ol, ol, o2;  sub.f32 w, 1.0, k;
+    mul.f32 ol, ol, w;  mul.f32 d, d, k;  fma.rn.f32 d, od, ol, d;  fma.rn.f32 l, l, k, ol;  setp.gt.f32 p, l, 1e-7;  max.f32 l, l, 1e-7;  div.approx.f32 d, d, l;  selp.f32 d, d, od, p;
+    sub.f32 r, r, o0;  fma.rn.f32 r, r, k, o0;  sub.f32 g, g, o1;  fma.rn.f32 g, g, k, o1;  sub.f32 b, b, o2;  fma.rn.f32 b, b, k, o2;
+    HALF2(q0, r, g)  HALF2(q1, b, d)  st.global.v2.u32 [to], {q0, q1};
+    ret;
+}
 ENTRY(blend)
 {
     .reg .u32 px, py, pw, ph, pix, tu, tile, wide, words, off, n, i, w0, w1, sprite;
