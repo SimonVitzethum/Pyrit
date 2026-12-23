@@ -26,14 +26,20 @@ typedef struct {
 } PyrInfo;
 
 typedef struct {
-    float color[3];           /* linear albedo; for PYR_WATER the colour of deep water */
+    float color[3];           /* linear albedo; for PYR_WATER the colour of deep water,
+                                 for PYR_GLASS what is left of white light after one unit */
     float emission;           /* PYR_MATTE: visible glow (light itself: pyr_set_lights) */
-    uint32_t kind;            /* PYR_WATER must be set before any cell or mesh uses it */
+    uint32_t kind;            /* PYR_WATER and PYR_GLASS must be set before any cell or mesh uses it */
+    float ior;                /* PYR_GLASS: index of refraction, 1..4; 0 = 1.5 (ice 1.31, diamond 2.42) */
 } PyrMaterial;
 enum {
     PYR_MATTE = 0,
     PYR_WATER = 1,            /* clear: mirror image, refraction, moving waves on top faces */
-    PYR_METAL = 2             /* tinted mirror */
+    PYR_METAL = 2,            /* tinted mirror */
+    PYR_GLASS = 3             /* solid clear body: bends light on the way in and out, mirrors it inside
+                                 at flat angles, colours it by the length of the way and so also the
+                                 sunlight behind it. Meshes: closed, corners counterclockwise from
+                                 outside, best with normals. Not for spheres and segments, not in movers */
 };
 
 /* Mean appearance of a material where it is too small for its texture; linear, 0..1 */

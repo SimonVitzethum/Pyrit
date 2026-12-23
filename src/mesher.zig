@@ -119,11 +119,11 @@ pub fn surface(m: *Mesh, gpa: Allocator, solid: *const Grid, hides: *const Cover
                 var h: usize = 1;
                 while (k + h < edge and rows[k + h] & run == run) h += 1;
                 for (rows[k..][0..h]) |*r| r.* &= ~run;
-                var q: [4][3]f32 = undefined;
+                var q: [4][3]f32 = undefined; // von außen gegen den Uhrzeiger
                 for (&q, 0..) |*p, z| {
                     p[a] = origin[a] + scale * @as(f32, @floatFromInt(i + dir));
-                    p[b] = origin[b] + scale * @as(f32, @floatFromInt(j + @as(usize, if (z == 1 or z == 2) w else 0)));
-                    p[c] = origin[c] + scale * @as(f32, @floatFromInt(k + if (z >= 2) h else 0));
+                    p[b] = origin[b] + scale * @as(f32, @floatFromInt(j + @as(usize, if (z == 2 or z == 3 - 2 * dir) w else 0)));
+                    p[c] = origin[c] + scale * @as(f32, @floatFromInt(k + if (z == 2 or z == 1 + 2 * dir) h else 0));
                 }
                 try m.add(gpa, .{ q[0], q[1], q[2] }, 0);
                 try m.add(gpa, .{ q[0], q[2], q[3] }, 0);
@@ -134,9 +134,9 @@ pub fn surface(m: *Mesh, gpa: Allocator, solid: *const Grid, hides: *const Cover
 
 /// Flächen eines Rasters aus `size` Materialien (0 = Luft) samt Rand, nach Material
 /// zusammengefasst: die des durchsichtigen oder die des übrigen. Durchsichtiges verdeckt nur
-/// Durchsichtiges und steht im obersten Würfel nur bis zur Höhe `heights[0]`. Materialien mit
+/// Durchsichtiges; was `flat` ist, steht im obersten Würfel nur bis zur Höhe `heights[0]`. Materialien mit
 /// `layer` sind dünne Schichten am Boden ihres Würfels, `heights[1]` hoch.
-pub fn blocks(m: *Mesh, gpa: Allocator, size: [3]u32, grid: []const u16, clear: []const bool, water: bool, heights: [2]f32) !void {
+pub fn blocks(m: *Mesh, gpa: Allocator, size: [3]u32, grid: []const u16, clear: []const bool, flat: []const bool, water: bool, heights: [2]f32) !void {
     const step = [3]usize{ 1, size[0] + 2, @as(usize, size[0] + 2) * (size[1] + 2) };
     const n = @max(size[0], size[1], size[2]);
     const mask = try gpa.alloc(u16, @as(usize, n) * n);
@@ -182,8 +182,8 @@ pub fn blocks(m: *Mesh, gpa: Allocator, size: [3]u32, grid: []const u16, clear: 
                     var q: [4][3]f32 = undefined;
                     for (&q, 0..) |*p, z| {
                         p[a] = @floatFromInt(i + dir);
-                        p[b] = @floatFromInt(j + @as(usize, if (z == 1 or z == 2) w else 0));
-                        p[c] = @floatFromInt(k + if (z >= 2) h else 0);
+                        p[b] = @floatFromInt(j + @as(usize, if (z == 2 or z == 3 - 2 * dir) w else 0));
+                        p[c] = @floatFromInt(k + if (z == 2 or z == 1 + 2 * dir) h else 0);
                     }
                     if (thin and (a != 1 or dir == 1)) {
                         const floor: f32 = @floatFromInt(if (a == 1) i else if (b == 1) j else k);
@@ -191,7 +191,7 @@ pub fn blocks(m: *Mesh, gpa: Allocator, size: [3]u32, grid: []const u16, clear: 
                             if (p[1] > floor) p[1] = floor + heights[1];
                         }
                     }
-                    if (water and heights[0] != 1) {
+                    if (flat[x & ~layer] and heights[0] != 1) {
                         // die Zelle über dem oberen Rand der Fläche
                         var up = [3]usize{ 0, 0, 0 };
                         up[a] = i;
@@ -407,17 +407,17 @@ test "Raster: dünne Schicht und abgesenkte Oberfläche" {
     // Schicht auf Fels: Oberseite und vier Seiten, der Boden ist verdeckt
     grid[middle] = 1 | layer;
     grid[middle - 3] = 1;
-    try blocks(&m, gpa, .{ 1, 1, 1 }, &grid, &clear, false, .{ 1, 0.125 });
+    try blocks(&m, gpa, .{ 1, 1, 1 }, &grid, &clear, &clear, false, .{ 1, 0.125 });
     try std.testing.expectEqual(10, m.len());
     try std.testing.expectEqual(0.125, top(&m));
     for (m.attributes.items) |a| try std.testing.expectEqual(1, a.material);
     // Wasser unter Luft steht tiefer, unter Wasser bis oben
     grid[middle] = 2;
     m.clear();
-    try blocks(&m, gpa, .{ 1, 1, 1 }, &grid, &clear, true, .{ 0.875, 1 });
+    try blocks(&m, gpa, .{ 1, 1, 1 }, &grid, &clear, &clear, true, .{ 0.875, 1 });
     try std.testing.expectEqual(0.875, top(&m));
     grid[middle + 3] = 2;
     m.clear();
-    try blocks(&m, gpa, .{ 1, 1, 1 }, &grid, &clear, true, .{ 0.875, 1 });
+    try blocks(&m, gpa, .{ 1, 1, 1 }, &grid, &clear, &clear, true, .{ 0.875, 1 });
     try std.testing.expectEqual(1, top(&m));
 }

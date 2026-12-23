@@ -48,10 +48,19 @@ def shapes(path):
             b = t.nodes.new("ShaderNodeBsdfPrincipled")
             b.inputs["Metallic"].default_value, b.inputs["Roughness"].default_value = 1, 0
             c = b.inputs["Base Color"]
+        elif w[at + 3] == 3:  # Glas: je Einheit bleibt so viel übrig
+            b = t.nodes.new("ShaderNodeBsdfGlass")
+            b.inputs["Roughness"].default_value, b.inputs["IOR"].default_value = 0, 1.5
+            c = b.inputs["Color"]
+            v = t.nodes.new("ShaderNodeVolumeAbsorption")
+            lost = -np.log(np.maximum(f[at:at + 3], 1e-4))
+            v.inputs["Density"].default_value = float(lost.max())
+            v.inputs["Color"].default_value = (*map(float, 1 - lost / lost.max()), 1)
+            t.links.new(v.outputs[0], end.inputs[1])
         else:
             b = t.nodes.new("ShaderNodeBsdfDiffuse")
             c = b.inputs[0]
-        c.default_value = (*map(float, f[at:at + 3]), 1)
+        c.default_value = (1, 1, 1, 1) if w[at + 3] == 3 else (*map(float, f[at:at + 3]), 1)
         t.links.new(b.outputs[0], end.inputs[0])
         look.append(m)
         at += 4

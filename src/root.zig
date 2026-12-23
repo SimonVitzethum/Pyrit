@@ -21,7 +21,7 @@ const dag = @import("dag.zig");
 const texture = @import("texture.zig");
 
 pub const Info = extern struct { cells: [3]u32, width: u32, height: u32 };
-pub const Material = extern struct { color: [3]f32, emission: f32 = 0, kind: u32 = 0 };
+pub const Material = extern struct { color: [3]f32, emission: f32 = 0, kind: u32 = 0, ior: f32 = 0 };
 pub const Voxel = worldm.Voxel;
 pub const Light = worldm.Light;
 pub const Hit = worldm.Hit;
@@ -136,12 +136,15 @@ fn resize(c: *Context, width: u32, height: u32) !void {
 
 pub export fn pyr_set_material(c: *Context, index: u32, m: *const Material) c_int {
     if (index < 1 or index > dag.max_material) return bad("Material liegt nicht in 1..4095");
-    if (m.kind > 2) return bad("unbekannte Materialart");
+    if (m.kind > 3) return bad("unbekannte Materialart");
+    const index_ = if (m.ior == 0) 1.5 else m.ior;
+    if (m.kind == 3 and !(index_ >= 1 and index_ <= 4)) return bad("Brechungsindex liegt nicht in 1..4");
     if (!(m.emission >= 0)) return bad("Leuchtstärke ist negativ");
-    c.world.setClear(index, m.kind == 1) catch |e| return code(e);
+    c.world.setClear(index, m.kind == 1 or m.kind == 3, m.kind == 1) catch |e| return code(e);
     const w: f32 = switch (m.kind) {
         1 => -1,
         2 => -2,
+        3 => -2 - @max(index_, 1.0001) - 0.5,
         else => m.emission,
     };
     c.r.settle = renderer.settle_frames;
@@ -150,6 +153,7 @@ pub export fn pyr_set_material(c: *Context, index: u32, m: *const Material) c_in
 fn setMaterial(c: *Context, index: u32, v: [4]f32) !void {
     try c.g.push();
     defer c.g.pop();
+    if (v[3] < -2.5) try c.g.enable(4);
     try c.g.write(c.r.palette + index * 16, std.mem.asBytes(&v));
 }
 

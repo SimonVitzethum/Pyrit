@@ -94,6 +94,11 @@ pub fn main() !void {
     try moving();
     try reference();
     p.pyr_destroy(ctx);
+
+    ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &c));
+    ctx = c.?;
+    try glass();
+    p.pyr_destroy(ctx);
     if (failed) std.process.exit(1);
 }
 
@@ -960,6 +965,133 @@ fn moving() !void {
         seen += @intFromBool(@abs(@as(i32, x[0]) - x[2]) > 24);
     }
     report("Bewegtes so scharf wie Stehendes", wrong < seen / 25 and seen > w * h / 50 and busy == 2, "{d} von {d} Objektpunkten anders", .{ wrong, seen });
+}
+
+/// Hülle eines Quaders, von außen gegen den Uhrzeiger
+fn cuboid(from: [3]f32, until: [3]f32) [36][3]f32 {
+    var out: [36][3]f32 = undefined;
+    var n: usize = 0;
+    for (0..3) |a| for (0..2) |side| for ([6][2]u1{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 0 }, .{ 1, 1 }, .{ 0, 1 } }, 0..) |c, i| {
+        var q: [3]f32 = undefined;
+        q[a] = if (side == 1) until[a] else from[a];
+        q[(a + 1) % 3] = if (c[0] == 1) until[(a + 1) % 3] else from[(a + 1) % 3];
+        q[(a + 2) % 3] = if (c[1] == 1) until[(a + 2) % 3] else from[(a + 2) % 3];
+        out[if (side == 1) n else n - i + ([6]usize{ 0, 2, 1, 3, 5, 4 })[i]] = q;
+        n += 1;
+    };
+    return out;
+}
+
+/// Glas: ohne Brechung unsichtbar, eine Scheibe versetzt das Bild wie das Brechungsgesetz sagt, Blöcke Seite an
+/// Seite sind ein Körper, und das Licht dahinter ist gefärbt
+fn glass() !void {
+    for (1..4) |i| ok(p.pyr_set_material(ctx, @intCast(i), &.{ .color = .{ @floatFromInt(@intFromBool(i % 3 == 1)), @floatFromInt(@intFromBool(i % 3 == 2)), @floatFromInt(@intFromBool(i % 3 == 0)) }, .emission = 4 }));
+    ok(p.pyr_set_material(ctx, 8, &.{ .color = .{ 0.6, 0.6, 0.6 } }));
+    ok(p.pyr_set_material(ctx, 5, &.{ .color = .{ 1, 1, 1 }, .kind = 3, .ior = 1 }));
+    ok(p.pyr_set_material(ctx, 6, &.{ .color = .{ 1, 1, 1 }, .kind = 3 }));
+    ok(p.pyr_set_material(ctx, 7, &.{ .color = .{ 0.9, 0.2, 0.2 }, .kind = 3, .ior = 1 }));
+    // bunte Wand aus Würfeln bei z = 30, davor der Körper
+    var cells: [3]u32 = undefined;
+    for (&cells, 1..) |*c, i| ok(p.pyr_create_cell(ctx, &@as([4096]u16, @splat(@intCast(i))), c));
+    var wall: [24 * 20]u32 = undefined;
+    for (&wall, 0..) |*c, i| c.* = cells[(i % 24 + i / 24 * 2 + i / 24 / 3) % 3];
+    ok(p.pyr_set_cells(ctx, &.{ 20, 4, 30 }, &.{ 24, 20, 1 }, &wall));
+    const cam = look(.{ 32.3, 14.2, 19.1 }, .{ 31.2, 13.4, 30 });
+    var plain: [w * h]u8 = undefined;
+    var with: [w * h]u8 = undefined;
+    ok(p.pyr_commit(ctx, null));
+    classes(cam, &plain);
+
+    var soup: std.ArrayList([3]f32) = .empty;
+    defer soup.deinit(std.heap.c_allocator);
+    const eye = [12]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+    const mats: [1600]u16 = @splat(5);
+    var id: [2]u32 = undefined;
+    var mesh: [2]u32 = undefined;
+    try sphere(&soup, &.{ 2, 0, 0, 32, 0, 2, 0, 14, 0, 0, 2, 25 });
+    ok(p.pyr_create_mesh(ctx, soup.items.ptr, @intCast(soup.items.len), null, null, @intCast(soup.items.len / 3), &mats, &mesh[0]));
+    ok(p.pyr_add_instance(ctx, mesh[0], &eye, &id[0]));
+    ok(p.pyr_commit(ctx, null));
+    classes(cam, &with);
+    var unseen: usize = 0;
+    for (plain, with) |a, b| unseen += @intFromBool(a != b);
+    ok(p.pyr_remove_instance(ctx, id[0]));
+    ok(p.pyr_destroy_mesh(ctx, mesh[0]));
+
+    // Scheibe von z = 24 bis 26: das Bild dahinter ist um den Weg im Glas versetzt
+    const pane = cuboid(.{ 4, 1, 24 }, .{ 60, 31, 26 });
+    ok(p.pyr_create_mesh(ctx, &pane, 36, null, null, 12, &(@as([12]u16, @splat(6))), &mesh[0]));
+    ok(p.pyr_add_instance(ctx, mesh[0], &eye, &id[0]));
+    ok(p.pyr_commit(ctx, null));
+    classes(cam, &with);
+    ok(p.pyr_remove_instance(ctx, id[0]));
+    ok(p.pyr_commit(ctx, null));
+    var bent: usize = 0;
+    var moved: usize = 0;
+    const f = norm(cam.forward);
+    const u = norm(cross(f, cam.up));
+    const v = cross(u, f);
+    const t = @tan(cam.fov_y / 2);
+    for (0..h) |y| for (0..w) |x| {
+        const a = ((@as(f32, @floatFromInt(x)) + 0.5) / w * 2 - 1) * t * w / h;
+        const b = (1 - (@as(f32, @floatFromInt(y)) + 0.5) / h * 2) * t;
+        const d = norm(f + u * @as(V3, @splat(a)) + v * @as(V3, @splat(b)));
+        const inside = V3{ d[0] / 1.5, d[1] / 1.5, @sqrt(1 - (d[0] * d[0] + d[1] * d[1]) / 2.25) };
+        const from: [3]f32 = cam.eye + d * @as(V3, @splat((24 - cam.eye[2]) / d[2])) + inside * @as(V3, @splat(2 / inside[2]));
+        var hit: p.Hit = undefined;
+        var found: c_int = 0;
+        ok(p.pyr_raycast(ctx, &from, &@as([3]f32, d), 1e4, &hit, &found));
+        if (found == 0) continue; // Himmel und Spiegelung mischen sich
+        bent += @intFromBool(with[y * w + x] != (hit.material - 1) % 3 + 1);
+        moved += @intFromBool(plain[y * w + x] != with[y * w + x]);
+    };
+    ok(p.pyr_destroy_mesh(ctx, mesh[0]));
+
+    // zwei Quader Seite an Seite und einer an ihrer Stelle, schräg gesehen
+    const near = look(.{ 27.2, 17.1, 20.4 }, .{ 32.2, 13.6, 27 });
+    var one: [w * h]u8 = undefined;
+    for ([_]usize{ 1, 2 }) |n| {
+        for (0..n) |k| {
+            const from = 30 + 4 / @as(f32, @floatFromInt(n)) * @as(f32, @floatFromInt(k));
+            const b = cuboid(.{ from, 12, 25 }, .{ from + 4 / @as(f32, @floatFromInt(n)), 15, 28 });
+            ok(p.pyr_create_mesh(ctx, &b, 36, null, null, 12, &(@as([12]u16, @splat(6))), &mesh[k]));
+            ok(p.pyr_add_instance(ctx, mesh[k], &eye, &id[k]));
+        }
+        ok(p.pyr_commit(ctx, null));
+        classes(near, if (n == 1) &one else &with);
+        for (0..n) |k| {
+            ok(p.pyr_remove_instance(ctx, id[k]));
+            ok(p.pyr_destroy_mesh(ctx, mesh[k]));
+        }
+    }
+    var seams: usize = 0;
+    for (one, with) |a, b| seams += @intFromBool(a != b);
+
+    // grauer Boden in der Sonne, darüber eine rote Scheibe ohne Brechung: je Einheit bleiben 0,9 / 0,2 / 0,2
+    ok(p.pyr_set_cells(ctx, &.{ 20, 4, 30 }, &.{ 24, 20, 1 }, &@as([24 * 20]u32, @splat(0))));
+    var ground: u32 = 0;
+    ok(p.pyr_create_cell(ctx, &@as([4096]u16, @splat(8)), &ground));
+    ok(p.pyr_set_cells(ctx, &.{ 20, 4, 20 }, &.{ 24, 1, 24 }, &@as([24 * 24]u32, @splat(ground))));
+    const over = cuboid(.{ 24, 8, 24 }, .{ 40, 9, 40 });
+    ok(p.pyr_create_mesh(ctx, &over, 36, null, null, 12, &(@as([12]u16, @splat(7))), &mesh[0]));
+    const down = look(.{ 32, 7, 31.9 }, .{ 32, 5, 32 });
+    // dasselbe Bild muss entstehen, wenn statt der Scheibe die Sonne gefärbt ist
+    var lit: [2][4]u8 = undefined;
+    for (&lit, 0..) |*o, k| {
+        ok(p.pyr_set_sun(ctx, &.{ 0.05, 1, 0 }, if (k == 1) &.{ 10, 10, 10 } else &.{ 9, 2, 2 }));
+        if (k == 1) ok(p.pyr_add_instance(ctx, mesh[0], &eye, &id[0]));
+        ok(p.pyr_commit(ctx, null));
+        for (0..32) |i| ok(p.pyr_render(ctx, &down, &.{ .bounces = 0, .flags = if (i == 0) 6 else 4, .glow = 0, .exposure = 0.2 }, null));
+        ok(p.pyr_read_image(ctx, @ptrCast(&img), @sizeOf(@TypeOf(img))));
+        o.* = img[h / 2 * w + w / 2];
+    }
+    var tint: u32 = 0;
+    for (lit[0], lit[1]) |a, b| tint = @max(tint, @abs(@as(i32, a) - b));
+    ok(p.pyr_remove_instance(ctx, id[0]));
+    ok(p.pyr_destroy_mesh(ctx, mesh[0]));
+    ok(p.pyr_set_cells(ctx, &.{ 20, 4, 20 }, &.{ 24, 1, 24 }, &@as([24 * 24]u32, @splat(0))));
+    ok(p.pyr_commit(ctx, null));
+    report("Glas bricht, stößt nahtlos an und färbt", unseen < w * h / 200 and bent < w * h / 100 and moved > w * h / 50 and seams < w * h / 200 and tint < 4 and lit[0][2] > lit[0][1] + 40, "ohne Brechung {d}, versetzt {d} (Versatz {d}), Naht {d} Pixel falsch, Farbe {any} statt {any}", .{ unseen, bent, moved, seams, lit[1], lit[0] });
 }
 
 fn reference() !void {

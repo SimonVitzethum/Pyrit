@@ -194,6 +194,7 @@ pub const World = struct {
     nodes_gpu: gpu.Buffer = .{},
     numbers: Ranges = .{},
     clear: [dagm.max_material + 1]bool = @splat(false), // durchsichtige Materialien
+    flat: [dagm.max_material + 1]bool = @splat(false), // davon Wasser: steht nicht bis zum Rand
 
     slots: Ranges = .{},
     instances: std.ArrayList(optix.Instance) = .empty,
@@ -453,9 +454,10 @@ pub const World = struct {
     }
 
     /// Ob ein Material durchsichtig ist, bestimmt die Netze; es muss vor den Voxeln feststehen.
-    pub fn setClear(w: *World, material: u32, clear: bool) Error!void {
+    pub fn setClear(w: *World, material: u32, clear: bool, flat: bool) Error!void {
+        w.flat[material] = flat;
         if (w.clear[material] == clear) return;
-        if (w.cells.count() != 0 or w.placed.count() != 0) return invalid("Wasser muss festgelegt sein, bevor es Zellen oder Netze gibt", .{});
+        if (w.cells.count() != 0 or w.placed.count() != 0) return invalid("Durchsichtiges muss festgelegt sein, bevor es Zellen oder Netze gibt", .{});
         w.clear[material] = clear;
     }
 
@@ -870,7 +872,7 @@ pub const World = struct {
             if (normals != null) try mesh.smooth.append(w.gpa, corner);
             mask |= mesh_mask[@intFromBool(w.clear[m])];
         }
-        if (mask & 3 == 3) return invalid("Wasser und anderes Material brauchen getrennte Netze", .{});
+        if (mask & 3 == 3) return invalid("Durchsichtiges und anderes Material brauchen getrennte Netze", .{});
         if (mesh.len() == 0) return invalid("Netz ohne Fläche", .{});
         return mask;
     }
@@ -889,7 +891,7 @@ pub const World = struct {
         };
         for (materials) |m| {
             if (m == 0 or m > dagm.max_material) return invalid("Material {d} liegt nicht in 1..{d}", .{ m, dagm.max_material });
-            if (w.clear[m]) return invalid("Wasser geht nur mit Dreiecken", .{}); // Strahlen treffen Kugeln nie von innen
+            if (w.clear[m]) return invalid("Durchsichtiges geht nur mit Dreiecken", .{}); // Strahlen treffen Kugeln nie von innen
             try mesh.attributes.append(w.gpa, .{ .normal = if (segments == null) mesher.normal_sphere else mesher.normal_segment, .material = m });
         }
         try mesh.points.appendSlice(w.gpa, points);
@@ -1006,7 +1008,7 @@ pub const World = struct {
         mesh.clear();
         for (facets) |f| {
             if (f.material > dagm.max_material) return invalid("Material {d} > {d}", .{ f.material, dagm.max_material });
-            if (f.material != 0 and w.clear[f.material]) return invalid("Wasser braucht ein eigenes Netz", .{});
+            if (f.material != 0 and w.clear[f.material]) return invalid("Durchsichtiges braucht ein eigenes Netz", .{});
             const n = mesh.len();
             try mesh.add(w.gpa, f.position, @intCast(f.material));
             if (mesh.len() == n or f.material != 0) continue;
@@ -2222,9 +2224,9 @@ pub const World = struct {
         const b = try w.gpa.create(Block);
         b.* = .{ .size = size };
         errdefer w.freeBlock(b);
-        try mesher.blocks(&b.mesh, w.gpa, size, cubes, &w.clear, false, heights);
+        try mesher.blocks(&b.mesh, w.gpa, size, cubes, &w.clear, &w.flat, false, heights);
         b.middle = @intCast(b.mesh.len());
-        try mesher.blocks(&b.mesh, w.gpa, size, cubes, &w.clear, true, heights);
+        try mesher.blocks(&b.mesh, w.gpa, size, cubes, &w.clear, &w.flat, true, heights);
         return b;
     }
     /// Dasselbe als glatte Fläche, siehe `mesher.net`

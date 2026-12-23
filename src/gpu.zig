@@ -113,6 +113,7 @@ pub const flag_accumulate = 2;
 pub const flag_no_seed = 4; // Historie nicht aus dem Lichtcache vorbelegen
 pub const flag_reset = 8;
 pub const flag_no_aa = 16;
+pub const flag_glass = 32; // Sonne wird von Glas gefärbt
 
 pub const Program = enum(u32) { render, filter, resolve, shrink, blur, meter, finish };
 const program_count = @typeInfo(Program).@"enum".field_names.len;
@@ -151,7 +152,7 @@ pub const Gpu = struct {
     pipeline: optix.Pipeline = null,
     sbt: optix.ShaderBindingTable = undefined,
     sbt_memory: Ptr = 0,
-    kernel: u2 = 0, // Strahlkernel: 1 mit Texturen, 2 mit Bewegtem
+    kernel: u3 = 0, // Strahlkernel: 1 mit Texturen, 2 mit Bewegtem, 4 mit Glas
     image_module: cuda.CUmodule = null,
     kernels: [program_count]cuda.CUfunction = @splat(null), // Bildfilter; [0] bleibt leer
     params: Ptr = 0,
@@ -453,10 +454,10 @@ pub const Gpu = struct {
         try g.build(ray_kernels[0]);
     }
 
-    const ray_kernels = [4][]const u8{ @embedFile("rays0_ptx"), @embedFile("rays1_ptx"), @embedFile("rays2_ptx"), @embedFile("rays3_ptx") };
-    /// Wechselt auf einen Strahlkernel, der auch `what` kann (1 Texturen, 2 Bewegtes); wer es nicht
+    const ray_kernels = [8][]const u8{ @embedFile("rays0_ptx"), @embedFile("rays1_ptx"), @embedFile("rays2_ptx"), @embedFile("rays3_ptx"), @embedFile("rays4_ptx"), @embedFile("rays5_ptx"), @embedFile("rays6_ptx"), @embedFile("rays7_ptx") };
+    /// Wechselt auf einen Strahlkernel, der auch `what` kann (1 Texturen, 2 Bewegtes, 4 Glas); wer es nicht
     /// braucht, bleibt beim schnelleren.
-    pub fn enable(g: *Gpu, what: u2) Error!void {
+    pub fn enable(g: *Gpu, what: u3) Error!void {
         const kernel = g.kernel | what;
         if (g.kernel == kernel) return;
         try g.sync();
