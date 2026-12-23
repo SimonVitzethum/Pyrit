@@ -223,6 +223,7 @@ pub const Land = struct {
     lit: ?[2]i32 = null,
     soil: []bool = &.{}, // je Zelle: darauf läuft man, also kein Laub und kein Wasser
     grounds: std.AutoHashMapUnmanaged([2]i32, *[256]i16) = .empty, // je Chunk
+    gone: []?[*]const u8 = &.{},
     changed: std.AutoArrayHashMapUnmanaged([3]i32, void) = .empty,
     ready_at: ?[3]i32 = null, // hier hat `prepare` nichts mehr zu tun
 
@@ -382,51 +383,137 @@ pub const Land = struct {
                 }
             }
         }
-        if (best) |q| return s.reveal(q, true);
+        if (best) |q| return s.reveal(&.{q}, true);
         s.ready_at = at;
         return false;
     }
 
     /// Setzt einen Block; zu sehen nach `show` und `pyr_commit`
     pub fn set(s: *Land, at: [3]i32, cell: u16) !void {
-        if (at[1] < 0 or at[1] >= tall) return;
-        (try s.chunk(.{ at[0] >> 4, at[2] >> 4 }))[@intCast((at[0] & 15) + 16 * ((at[2] & 15) + 16 * at[1]))] = cell;
-        if (s.grounds.fetchRemove(.{ at[0] >> 4, at[2] >> 4 })) |e| s.gpa.destroy(e.value);
-        var z: i32 = -1;
-        while (z <= 1) : (z += 1) {
-            var y: i32 = -1;
-            while (y <= 1) : (y += 1) {
-                var x: i32 = -1;
-                while (x <= 1) : (x += 1) {
-                    const q = [3]i32{ (at[0] >> 4) + x, (at[1] >> 4) + y, (at[2] >> 4) + z };
-                    // berührt: der Block oder einer daneben liegt darin
-                    const touched = for (at, q) |a, b| {
-                        if (a + 1 < b * 16 or a - 1 >= b * 16 + 16) break false;
-                    } else true;
-                    if (touched) try s.changed.put(s.gpa, q, {});
+        try s.change(at, at, cell, struct {
+            fn f(k: u16, _: [3]i32, _: u16) u16 {
+                return k;
+            }
+        }.f);
+    }
+    /// Ändert alle Blöcke von `lo` bis `hi`: `f` bekommt Stelle und Zelle und gibt die neue
+    pub fn change(s: *Land, lo: [3]i32, hi: [3]i32, context: anytype, comptime f: fn (@TypeOf(context), [3]i32, u16) u16) !void {
+        const y0 = @max(lo[1], 0);
+        const y1 = @min(hi[1], tall - 1);
+        if (y0 > y1) return;
+        var cz = lo[2] >> 4;
+        while (cz <= hi[2] >> 4) : (cz += 1) {
+            var cx = lo[0] >> 4;
+            while (cx <= hi[0] >> 4) : (cx += 1) {
+                const all = try s.chunk(.{ cx, cz });
+                if (s.grounds.fetchRemove(.{ cx, cz })) |e| s.gpa.destroy(e.value);
+                var y = y0;
+                while (y <= y1) : (y += 1) {
+                    var z = @max(lo[2], cz * 16);
+                    while (z <= @min(hi[2], cz * 16 + 15)) : (z += 1) {
+                        var x = @max(lo[0], cx * 16);
+                        while (x <= @min(hi[0], cx * 16 + 15)) : (x += 1) {
+                            const k = &all[@intCast((x & 15) + 16 * ((z & 15) + 16 * y))];
+                            k.* = f(context, .{ x, y, z }, k.*);
+                        }
+                    }
                 }
             }
         }
+        // berührt: Abschnitte, in denen etwas davon oder gleich daneben liegt
+        var z = lo[2] - 1 >> 4;
+        while (z <= hi[2] + 1 >> 4) : (z += 1) {
+            var y = @max(0, lo[1] - 1) >> 4;
+            while (y <= @min(tall - 1, hi[1] + 1) >> 4) : (y += 1) {
+                var x = lo[0] - 1 >> 4;
+                while (x <= hi[0] + 1 >> 4) : (x += 1) try s.changed.put(s.gpa, .{ x, y, z }, {});
+            }
+        }
     }
-    /// Übergibt, was `set` geändert hat
+    /// Übergibt, was `set` und `change` geändert haben
     pub fn show(s: *Land) !void {
-        for (s.changed.keys()) |q| _ = try s.reveal(q, false);
+        _ = try s.reveal(s.changed.keys(), false);
         s.changed.clearRetainingCapacity();
     }
-    /// Übergibt einen Abschnitt so, wie er wirklich ist
-    fn reveal(s: *Land, q: [3]i32, quiet: bool) !bool {
-        const lo = [3]i32{ s.area.x * 32, 0, s.area.z * 32 };
-        const at = [3]u32{ @bitCast(q[0] -% lo[0]), @bitCast(q[1]), @bitCast(q[2] -% lo[2]) };
-        if (at[0] >= edge * 32 or at[1] >= tall / 16 or at[2] >= edge * 32) return false;
+
+    const Pack = struct {
+        around: [9]*const regions.Chunk = undefined,
+        state: enum { outside, same, new, failed } = .outside,
+        data: ?[]align(8) u8 = null,
+    };
+    const Packing = struct {
+        s: *const Land,
+        at: []const [3]i32,
+        out: []Pack,
+        fn run(c_: Packing, i: usize) void {
+            if (c_.out[i].state == .outside) return;
+            c_.s.pack1(c_.at[i], &c_.out[i]) catch {
+                c_.out[i].state = .failed;
+            };
+        }
+    };
+    /// Übergibt Abschnitte so, wie sie wirklich sind; true, wenn es an einem etwas ändert
+    fn reveal(s: *Land, list: []const [3]i32, quiet: bool) !bool {
+        const out = try s.gpa.alloc(Pack, list.len);
+        defer s.gpa.free(out);
+        @memset(out, .{});
+        for (list, out) |q, *o| {
+            if (s.place3(q) == null) continue;
+            for (&o.around, 0..) |*a, i| a.* = try s.chunk(.{ q[0] + @as(i32, @intCast(i % 3)) - 1, q[2] + @as(i32, @intCast(i / 3)) - 1 });
+            o.state = .same;
+        }
+        regions.parallel(list.len, if (list.len < 24) 1 else 10, Packing{ .s = s, .at = list, .out = out }, Packing.run);
+        var at: std.ArrayList([3]u32) = .empty;
+        defer at.deinit(s.gpa);
+        var packs: std.ArrayList(?[*]const u8) = .empty;
+        defer packs.deinit(s.gpa);
+        var old: std.ArrayList([]align(8) u8) = .empty;
+        defer {
+            for (old.items) |d| s.gpa.free(d);
+            old.deinit(s.gpa);
+        }
+        for (list, out) |q, o| switch (o.state) {
+            .outside => {},
+            .failed => return error.OutOfMemory,
+            .same => if (!s.shown.contains(q)) try s.shown.put(s.gpa, q, null),
+            .new => {
+                try at.append(s.gpa, s.place3(q).?);
+                try packs.append(s.gpa, if (o.data) |d| d.ptr else null);
+                if (try s.shown.fetchPut(s.gpa, q, o.data)) |e| if (e.value) |d| try old.append(s.gpa, d);
+            },
+        };
+        if (at.items.len == 0) return false;
+        try check(p.pyr_set_sections(s.ctx, at.items.ptr, packs.items.ptr, @intCast(at.items.len), @intFromBool(quiet)));
+        return true;
+    }
+    fn place3(s: *const Land, q: [3]i32) ?[3]u32 {
+        const at = [3]u32{ @bitCast(q[0] -% s.area.x * 32), @bitCast(q[1]), @bitCast(q[2] -% s.area.z * 32) };
+        return if (at[0] >= edge * 32 or at[1] >= tall / 16 or at[2] >= edge * 32) null else at;
+    }
+    fn pack1(s: *const Land, q: [3]i32, out: *Pack) !void {
+        // mit einem Rand von einem Block
+        var pad: [18 * 18 * 18]u16 = @splat(0);
+        for (0..18) |j| {
+            const y = q[1] * 16 + @as(i32, @intCast(j)) - 1;
+            if (y < 0 or y >= tall) continue;
+            for (0..18) |k| {
+                const row = 256 * @as(usize, @intCast(y)) + 16 * ((k + 15) & 15);
+                const side = 3 * ((k + 15) / 16);
+                const to = pad[18 * (k + 18 * j) ..][0..18];
+                to[0] = out.around[side][row + 15];
+                @memcpy(to[1..17], out.around[side + 1][row..][0..16]);
+                to[17] = out.around[side + 2][row];
+            }
+        }
         var v: p.Section = undefined;
         for (&v, 0..) |*o, i| {
-            const b = [3]i32{ q[0] * 16 + @as(i32, @intCast(i & 15)), q[1] * 16 + @as(i32, @intCast(i >> 4 & 15)), q[2] * 16 + @as(i32, @intCast(i >> 8)) };
-            const k = try s.get(b);
+            const a = 1 + (i & 15) + 18 * (1 + (i >> 8) + 18 * (1 + (i >> 4 & 15)));
+            const k = pad[a];
             o.* = k;
             if (k == 0) continue;
             const wet = s.t.parts[k] == 2;
-            const hidden = for ([6][3]i32{ .{ -1, 0, 0 }, .{ 1, 0, 0 }, .{ 0, -1, 0 }, .{ 0, 1, 0 }, .{ 0, 0, -1 }, .{ 0, 0, 1 } }) |d| {
-                const m = try s.get(.{ b[0] + d[0], b[1] + d[1], b[2] + d[2] });
+            const hidden = for ([6]usize{ a - 1, a + 1, a - 18, a + 18, a - 324, a + 324 }) |b| {
+                const m = pad[b];
                 if (!s.t.solid[m] and !(wet and s.t.parts[m] & 2 != 0)) break false;
             } else true;
             if (hidden) o.* = if (wet) k | p.inner else p.unseen;
@@ -435,22 +522,38 @@ pub const Land = struct {
         const n = p.pyr_pack_section(s.t.parts.ptr, @intCast(s.t.parts.len - 1), &v, &room);
         // meist ist es genau das, was schon da ist
         if (s.ctx.world.field.?.packAt(q)) |d| {
-            if (n != 0 and std.mem.eql(u8, d[0..n], room[0..n])) {
-                if (!s.shown.contains(q)) try s.shown.put(s.gpa, q, null);
-                return false;
-            }
-        } else if (n == 0) {
-            try s.shown.put(s.gpa, q, null);
-            return false;
+            if (n != 0 and std.mem.eql(u8, d[0..n], room[0..n])) return;
+        } else if (n == 0) return;
+        if (n != 0) {
+            const d = try s.gpa.alignedAlloc(u8, .@"8", n);
+            @memcpy(d, room[0..n]);
+            out.data = d;
         }
-        const data: ?[]align(8) u8 = if (n == 0) null else try s.gpa.alignedAlloc(u8, .@"8", n);
-        if (data) |d| @memcpy(d, room[0..n]);
-        const old = try s.shown.fetchPut(s.gpa, q, data);
-        try check(p.pyr_set_sections(s.ctx, &.{at}, &.{if (data) |d| d.ptr else null}, 1, @intFromBool(quiet)));
-        if (old) |o| if (o.value) |d| s.gpa.free(d);
-        return true;
+        out.state = .new;
     }
 
+    /// Zum Messen: das Land um eine Stelle nimmt `vanish` weg, `appear` bringt es zurück, das `k`-te Mal `n` Abschnitte
+    const plot = 20;
+    fn place(s: *const Land, mid: [2]i32, i: usize) [3]u32 {
+        const n = 2 * plot;
+        const column = i / (tall / 16);
+        return .{ @intCast((mid[0] >> 4) - s.area.x * 32 - plot + @as(i32, @intCast(column % n))), @intCast(i % (tall / 16)), @intCast((mid[1] >> 4) - s.area.z * 32 - plot + @as(i32, @intCast(column / n))) };
+    }
+    pub fn vanish(s: *Land, mid: [2]i32) !void {
+        s.gone = try s.gpa.alloc(?[*]const u8, 4 * plot * plot * tall / 16);
+        for (s.gone, 0..) |*g, i| {
+            const at = s.place(mid, i);
+            g.* = if (s.ctx.world.field.?.packAt(.{ @as(i32, @intCast(at[0])) + s.area.x * 32, @intCast(at[1]), @as(i32, @intCast(at[2])) + s.area.z * 32 })) |d| d else null;
+            try check(p.pyr_set_sections(s.ctx, &.{at}, &.{null}, 1, 0));
+        }
+    }
+    pub fn appear(s: *Land, mid: [2]i32, k: u32, n: u32) !void {
+        var at: [1024][3]u32 = undefined;
+        const from = @min(s.gone.len, k * n);
+        const until = @min(s.gone.len, from + n);
+        for (at[0 .. until - from], from..) |*a, i| a.* = s.place(mid, i);
+        try check(p.pyr_set_sections(s.ctx, &at, s.gone[from..until].ptr, @intCast(until - from), 0));
+    }
     /// Erster getroffener Voxel: Block, in dem er liegt, und der davor
     pub fn pick(s: *Land, eye: [3]f32, forward: [3]f32, most: f32) !?[2][3]i32 {
         var t: f32 = 0;

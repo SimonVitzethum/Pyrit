@@ -131,17 +131,21 @@ fn classes(cam: p.Camera, out: *[w * h]u8) void {
     for (out, 0..) |*x, i| x.* = @intCast(classify(i));
 }
 
-/// Dieselbe Landschaft einmal als Netz und einmal als Feld: beide Bilder müssen gleich sein
+/// Dieselbe Landschaft als Netz, als Feld und als Feld mit Dreiecken davor: die Bilder müssen gleich
+/// sein, nach einer großen Änderung auch sofort und wieder, wenn alles nachgezogen ist
 fn field() !void {
     const gpa = std.heap.c_allocator;
     const cells = [3]i32{ 64, 48, 64 };
     const pictures = try gpa.create([4][w * h]u8);
     defer gpa.destroy(pictures);
-    var off: [2]f64 = undefined;
+    var off: [3][4]f64 = @splat(@splat(0));
     var there: f64 = 0;
-    for (0..2) |as_field| {
+    for (0..3) |mode| {
+        const as_field = @min(mode, 1);
+        var kept = std.heap.ArenaAllocator.init(gpa); // Pyrit liest die Abschnitte später noch
+        defer kept.deinit();
         var c: ?*p.Context = null;
-        ok(p.pyr_create(&.{ .cells = if (as_field == 1) .{ 16, 16, 16 } else @bitCast(cells), .width = w, .height = h }, &c));
+        ok(p.pyr_create(&.{ .cells = if (mode == 1) .{ 16, 16, 16 } else @bitCast(cells), .width = w, .height = h }, &c));
         ctx = c.?;
         defer p.pyr_destroy(ctx);
         ok(p.pyr_set_sun(ctx, &.{ 0, 1, 0 }, &.{ 0, 0, 0 }));
@@ -190,35 +194,43 @@ fn field() !void {
                     const s = [3]u32{ @intCast(q % 4), @intCast(q / 4 % 3), @intCast(q / 12) };
                     var v: p.Section = undefined;
                     for (&v, 0..) |*m, i| m.* = at(s[0] * 16 + (i & 15), s[1] * 16 + (i >> 4 & 15), s[2] * 16 + (i >> 8), change == 1);
-                    var room: [p.section_bytes]u8 align(8) = undefined;
-                    const n = p.pyr_pack_section(&parts, 11, &v, &room);
-                    ok(p.pyr_set_sections(ctx, &.{s}, &.{if (n == 0) null else &room}, 1, 0));
+                    const room = try kept.allocator().alignedAlloc(u8, .@"8", p.section_bytes);
+                    const n = p.pyr_pack_section(&parts, 11, &v, room.ptr);
+                    ok(p.pyr_set_sections(ctx, &.{s}, &.{if (n == 0) null else room.ptr}, 1, 0));
                 }
             }
             ok(p.pyr_commit(ctx, null));
             const mid = V3{ 32, 0, 32 };
-            for ([2]p.Camera{ look(mid + V3{ -28, 16, -24 }, mid), look(mid + V3{ 3, 9, 14 }, mid + V3{ 0, -3, 0 }) }, 0..) |cam, k| {
-                var now: [w * h]u8 = undefined;
-                classes(cam, &now);
-                const q = &pictures[change * 2 + k];
-                if (as_field == 0) {
-                    q.* = now;
-                    continue;
+            for (0..mode + 1) |again| {
+                if (again == 2) break;
+                if (again == 1 and mode == 2) {
+                    var done: c_int = 0;
+                    while (done == 0) ok(p.pyr_follow(ctx, &@as([3]f32, mid), 20, &done));
                 }
-                var wrong: usize = 0;
-                var some: usize = 0;
-                for (now, q) |a, b| {
-                    wrong += @intFromBool(a != b);
-                    some += @intFromBool(b != 0);
+                for ([2]p.Camera{ look(mid + V3{ -28, 16, -24 }, mid), look(mid + V3{ 3, 9, 14 }, mid + V3{ 0, -3, 0 }) }, 0..) |cam, k| {
+                    var now: [w * h]u8 = undefined;
+                    classes(cam, &now);
+                    const q = &pictures[change * 2 + k];
+                    if (as_field == 0) {
+                        q.* = now;
+                        continue;
+                    }
+                    var wrong: usize = 0;
+                    var some: usize = 0;
+                    for (now, q) |a, b| {
+                        wrong += @intFromBool(a != b);
+                        some += @intFromBool(b != 0);
+                    }
+                    off[mode][2 * change + again] = @max(off[mode][2 * change + again], @as(f64, @floatFromInt(wrong)) / (w * h));
+                    there = @as(f64, @floatFromInt(some)) / (w * h);
                 }
-                off[change] = @max(if (k == 0) 0 else off[change], @as(f64, @floatFromInt(wrong)) / (w * h));
-                there = @as(f64, @floatFromInt(some)) / (w * h);
             }
         }
         if (as_field == 1) ok(if (ctx.world.field.?.old.items.len == 0) 0 else 1);
     }
-    report("Feld wie Netz", off[0] < 0.003 and there > 0.3, "höchstens {d:.3} % der Pixel verschieden, {d:.0} % belegt", .{ off[0] * 100, there * 100 });
-    report("Feld nach Änderung", off[1] < 0.003, "höchstens {d:.3} % der Pixel verschieden", .{off[1] * 100});
+    report("Feld wie Netz", off[1][0] < 0.003 and there > 0.3, "höchstens {d:.3} % der Pixel verschieden, {d:.0} % belegt", .{ off[1][0] * 100, there * 100 });
+    report("Feld nach Änderung", off[1][2] < 0.003, "höchstens {d:.3} % der Pixel verschieden", .{off[1][2] * 100});
+    report("Feld mit Dreiecken davor", off[2][1] < 0.003 and off[2][2] < 0.003 and off[2][3] < 0.003, "höchstens {d:.3} %, gleich nach großer Änderung {d:.3} %, später {d:.3} %", .{ off[2][1] * 100, off[2][2] * 100, off[2][3] * 100 });
 }
 
 /// Wandernder Ausschnitt und Fernabschnitte

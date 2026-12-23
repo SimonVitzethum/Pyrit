@@ -277,30 +277,62 @@ pub const Field = struct {
         try f.refs_gpu.grow(f.g, @as(usize, f.bricks.end) * 2);
         try f.lists_gpu.grow(f.g, @as(usize, f.lists.end) * 2);
         try f.old.ensureUnusedCapacity(gpa, 32 * at.len);
-        for (at) |q| try f.tiles[f.tileOf(q)].packs.ensureUnusedCapacity(gpa, @intCast(@min(at.len, 512)));
-        for (at) |q| for (&f.tiles[f.tileOf(q)].rows) |*r| try r.ensureUnusedCapacity(gpa, @min(8 * at.len, 8 * 512));
+        const counts = try gpa.alloc(u32, f.tiles.len);
+        defer gpa.free(counts);
+        @memset(counts, 0);
+        for (at) |q| counts[f.tileOf(q)] += 1;
+        for (f.tiles, counts) |*t, n| if (n != 0) {
+            try t.packs.ensureUnusedCapacity(gpa, n);
+            for (&t.rows) |*r| try r.ensureUnusedCapacity(gpa, 8 * n);
+        };
+        const before = try gpa.alloc(Before, at.len);
+        defer gpa.free(before);
+        @memset(before, .later);
+        // Das Alte räumt ein einziger Gang je Kachel ab: so kostet eine große Änderung kaum mehr als eine kleine
+        for (f.tiles, counts, 0..) |*t, n, i| {
+            if (n == 0) continue;
+            var gone = std.StaticBitSet(tile_sections).empty;
+            var had = std.StaticBitSet(tile_sections).empty;
+            for (at) |q| if (f.tileOf(q) == i and t.packs.contains(keyOf(q))) gone.set(seat(keyOf(q)));
+            if (gone.count() != 0) for (&t.rows) |*rows| {
+                var k: usize = 0;
+                while (k < rows.len) {
+                    const s = seat(rows.items(.record)[k].at);
+                    if (!gone.isSet(s)) {
+                        k += 1;
+                        continue;
+                    }
+                    f.discard(rows, k);
+                    had.set(s);
+                }
+            };
+            for (at, before) |q, *x| if (f.tileOf(q) == i) {
+                const s = seat(keyOf(q));
+                x.* = if (had.isSet(s)) .shown else if (gone.isSet(s) or !t.packs.contains(keyOf(q))) .empty else .later;
+                had.unset(s); // kommt derselbe noch einmal, liegt er schon neu da
+                gone.unset(s);
+            };
+        }
 
         var b: u32 = 0;
         var l: u32 = 0;
-        for (at, packs) |q, x| {
+        for (at, packs, before) |q, x, was| {
             const t = &f.tiles[f.tileOf(q)];
             const key = keyOf(q);
             t.dirty = true;
             var p: usize = 0;
-            var there = [2]bool{ false, false };
-            const known = t.packs.contains(key);
+            var there = [2]bool{ was == .shown, false };
+            const again = was == .later and t.packs.contains(key);
             if (x) |d| t.packs.putAssumeCapacity(key, d) else _ = t.packs.remove(key);
             for (&t.rows) |*rows| {
-                var i: usize = if (known) 0 else rows.len;
+                var i: usize = if (again) 0 else rows.len;
                 while (i < rows.len) {
                     const r = rows.items(.record)[i];
                     if (r.at & 0x1fbf7e != key) {
                         i += 1;
                         continue;
                     }
-                    f.old.appendAssumeCapacity(.{ .of = .bricks, .range = .{ .start = r.first, .len = rows.items(.bricks)[i] } });
-                    f.old.appendAssumeCapacity(.{ .of = .lists, .range = .{ .start = r.list, .len = rows.items(.len)[i] } });
-                    rows.swapRemove(i);
+                    f.discard(rows, i);
                     there[0] = true;
                 }
                 const h = half(x orelse continue, &p);
@@ -350,6 +382,18 @@ pub const Field = struct {
         try f.g.write(f.lists_gpu.ptr + @as(u64, lists.start) * 2, to[2]);
     }
 
+    const tile_sections = wide[0] * wide[1] * wide[2];
+    const Before = enum { empty, shown, later };
+    /// Laufende Nummer des Abschnitts in seiner Kachel, aus `keyOf` oder dem Ort eines Eintrags
+    fn seat(key: u32) usize {
+        return (key >> 1 & 63) % wide[0] + wide[0] * ((key >> 8 & 63) % wide[1] + wide[1] * ((key >> 15 & 63) % wide[2]));
+    }
+    fn discard(f: *Field, rows: anytype, i: usize) void {
+        const r = rows.items(.record)[i];
+        f.old.appendAssumeCapacity(.{ .of = .bricks, .range = .{ .start = r.first, .len = rows.items(.bricks)[i] } });
+        f.old.appendAssumeCapacity(.{ .of = .lists, .range = .{ .start = r.list, .len = rows.items(.len)[i] } });
+        rows.swapRemove(i);
+    }
     fn tileOf(f: *const Field, q: [3]u32) usize {
         return q[0] / wide[0] + f.tiles_size[0] * (q[1] / wide[1] + f.tiles_size[1] * (q[2] / wide[2]));
     }

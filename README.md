@@ -104,6 +104,7 @@ world, so nothing flickers. Against walking to the last voxel, brightness differ
 ```sh
 pyrit-demo --scan data world/region x z           # 32 x 32 regions from region (x, z)
 python bench/minecraft/world.py data client.jar pack.zip     # models and LabPBR textures
+python bench/minecraft/entities.py data client.jar           # animals and monsters, for --beings
 pyrit-demo --bake data                            # the field, 2.5 minutes and 3.2 GB
 pyrit-demo --minecraft data --texture 512         # --near 768 --speed 40
 ```
@@ -115,10 +116,28 @@ at a pace of 160 frames per second. Loading takes 4 s, the triangles around the 
 |---|---|---|---|---|---|
 | 40 blocks/s | 5.42 ms (185 FPS) | 6.13 ms | 6.21 ms | 6.83 ms | 11.97 ms |
 | the same with 80 edits | 6.15 ms (163 FPS) | 7.15 ms | 8.36 ms | 8.80 ms | 18.93 ms |
+| 40 blocks/s with 20 000 walking animals and monsters | 7.40 ms (135 FPS) | 8.22 ms | 8.33 ms | 10.41 ms | 14.89 ms |
 | 1000 blocks/s, `--near 512` | 8.32 ms (120 FPS) | 13.82 ms | 14.82 ms | 10.38 ms | 17.71 ms |
 
 At 1000 blocks per second the triangles cannot keep up and most rays walk the field. A block edit takes
 3.2 ms (5.3 max) standing still and 10 ms in flight, a ball of 5 blocks 3.9 ms (13.8 max).
+
+Large edits cost little more than small ones: the field shows them at once, the triangles follow
+in slices. `--storm` measures them from one place, with a camera that keeps turning:
+
+| edit | change the world | commit | frame with everything, mean | p99 |
+|---|---|---|---|---|
+| crater of 4 blocks radius, every 20 frames | 1.8 ms | 2.9 ms | 6.9 ms | 13.6 ms |
+| 20 blocks | 2.2 ms | 2.5 ms | 8.4 ms | 14.6 ms |
+| 50 blocks (half a million blocks) | 6.1 ms | 5.7 ms | 10.5 ms | 23.1 ms |
+| 6 blocks, every frame | 0.5 ms | 2.2 ms | 11.8 ms | 14.6 ms |
+| raising the ground with a brush of 7, every frame | 0.7 ms | 3.1 ms | 12.1 ms | 14.8 ms |
+| new land, 200 sections every frame | 0.1 ms | 1.8 ms | 8.8 ms | 11.1 ms |
+"Change the world" includes the application's own work on its blocks.
+
+`--beings 20000` adds the animals and monsters (`bench/minecraft/entities.py data client.jar` makes them, seven
+kinds in 48 poses each). They cost 1.6 to 1.9 ms per picture, 100 000 of them up to 0.35 ms more.
+
 Every pixel traces one bounce; further ones come from the light cache.
 
 ### Against other renderers, look

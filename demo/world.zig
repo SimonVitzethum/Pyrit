@@ -619,11 +619,14 @@ pub const World = struct {
         if (w.land) |l| {
             // hier in ganzen Blöcken
             const e = @divFloor(r, 16);
-            const m: usize = @intCast(2 * e + 1);
-            for (0..m) |k| for (0..m) |j| for (0..m) |i| {
-                const d = [3]i32{ @as(i32, @intCast(i)) - e, @as(i32, @intCast(j)) - e, @as(i32, @intCast(k)) - e };
-                if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= e * e + 1) try l.set(.{ (at[0] >> 4) + d[0], (at[1] >> 4) + d[1], (at[2] >> 4) + d[2] }, 0);
-            };
+            const mid = [3]i32{ at[0] >> 4, at[1] >> 4, at[2] >> 4 };
+            const Ball = struct { mid: [3]i32, r2: i32 };
+            try l.change(.{ mid[0] - e, mid[1] - e, mid[2] - e }, .{ mid[0] + e, mid[1] + e, mid[2] + e }, Ball{ .mid = mid, .r2 = e * e + 1 }, struct {
+                fn f(b: Ball, q: [3]i32, k: u16) u16 {
+                    const d = [3]i32{ q[0] - b.mid[0], q[1] - b.mid[1], q[2] - b.mid[2] };
+                    return if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= b.r2) 0 else k;
+                }
+            }.f);
             return l.show();
         }
         var list: std.ArrayList(p.Voxel) = .empty;

@@ -118,7 +118,11 @@ const Section = struct {
     edited: bool = false, // war fertig und wurde geändert: das neue Netz lohnt sich sofort
     urgent: bool = true, // das alte Netz ist auch zu sehen falsch
     hidden: bool = false, // ausgeblendet, bis das neue Netz da ist
+    queued: bool = false, // steht in `near_queue`, sein Inhalt ist noch der alte
 };
+
+/// Bis zu so vielen Abschnitten auf einmal lohnt es, ihre Netze sofort neu zu bauen
+const most_direct = 12;
 
 /// Vorkommen einer Zelle in einem Abschnitt; `at` = x + 16 (y + 16 z)
 const Use = struct { id: u32, at: u16 };
@@ -227,6 +231,7 @@ pub const World = struct {
     near_queue: std.ArrayList([3]i32) = .empty, // Abschnitte, die ihm noch fehlen
     near_pending: bool = false,
     editing: bool = false,
+    edits: usize = 0, // so viele Abschnitte sind seit dem letzten Übernehmen sichtbar anders
     quiet: bool = false, // was gerade geändert wird, war und bleibt verborgen
     near_shown: f64 = 0, // wann zuletzt etwas davon sichtbar wurde
     near_box: [2][2]f32 = .{ .{ 1e9, -1e9 }, .{ 1e9, -1e9 } }, // x und z: darin ist alles als Dreiecke da
@@ -1169,6 +1174,10 @@ pub const World = struct {
         try f.set(at, packs);
         // was davon im Ausschnitt liegt, auch dort
         w.quiet = unseen;
+        // Wenige Abschnitte bekommen ihr Netz sofort. Bei vielen zeigt das Feld das Neue, und die
+        // Netze folgen in Scheiben: dann kostet es kaum mehr, ob ein Haus verschwindet oder ein Berg
+        if (!unseen) w.edits += at.len;
+        const late = !unseen and w.edits > most_direct;
         w.editing = true;
         defer {
             w.quiet = false;
@@ -1178,23 +1187,29 @@ pub const World = struct {
             var s: [3]i32 = undefined;
             for (&s, q, f.origin) |*a, b, o| a.* = @divExact(o, 16) + @as(i32, @intCast(b));
             if (!w.following or !w.holds(s)) continue;
-            for (w.near_queue.items) |x| {
-                if (std.mem.eql(i32, &x, &s)) break;
-            } else {
-                try w.fillSection(s);
-                w.near_pending = true;
-            }
+            const x = &w.sections[w.indexOf(s)];
+            if (late) try w.conceal(x);
+            if (x.queued) continue;
+            if (late) try w.enqueue(s) else try w.fillSection(s);
+            w.near_pending = true;
         }
     }
     /// Blendet Abschnitte aus, deren Netz nicht mehr stimmt.
     fn hideOld(w: *World) Error!void {
         for (w.dirty.items) |i| {
             const s = &w.sections[i];
-            if (!s.urgent or s.hidden or s.instances.len == 0) continue;
-            for (w.instances.items[s.instances.start..][0..s.instances.len]) |*x| x.visibilityMask = 0;
-            try w.instances_dirty.append(w.gpa, s.instances);
-            s.hidden = true;
+            if (s.urgent) try w.conceal(s);
         }
+    }
+    fn conceal(w: *World, s: *Section) Error!void {
+        if (s.hidden or s.instances.len == 0) return;
+        for (w.instances.items[s.instances.start..][0..s.instances.len]) |*x| x.visibilityMask = 0;
+        try w.instances_dirty.append(w.gpa, s.instances);
+        s.hidden = true;
+    }
+    fn enqueue(w: *World, s: [3]i32) Error!void {
+        try w.near_queue.append(w.gpa, s);
+        w.sections[w.indexOf(s)].queued = true;
     }
     fn holds(w: *const World, s: [3]i32) bool {
         for (s, w.origin, w.size) |a, o, n| if (a * 16 < o or a * 16 + 16 > o + @as(i32, @intCast(n))) return false;
@@ -1208,10 +1223,10 @@ pub const World = struct {
         var ids: [4096]u32 = undefined;
         for (cells, &ids) |k, *id| id.* = if (k == fieldm.unseen) f.filler else f.handles[k & ~@as(u16, fieldm.inner)];
         const at = [3]i32{ s[0] * 16, s[1] * 16, s[2] * 16 };
-        if (!w.editing) return w.setCells(at, .{ 16, 16, 16 }, &ids);
-        // nur der Quader, in dem sich etwas ändert: sonst entstünden alle Nachbarn mit neu
         const q = wrap(at);
         const node = w.dag.nodeAt(q[0], q[1], q[2], 2);
+        if (!w.editing and node == 0) return w.setCells(at, .{ 16, 16, 16 }, &ids);
+        // nur der Quader, in dem sich etwas ändert: sonst entstünden alle Nachbarn mit neu
         var lo = [3]usize{ 16, 16, 16 };
         var hi = [3]usize{ 0, 0, 0 };
         for (ids, 0..) |id, i| {
@@ -1268,7 +1283,7 @@ pub const World = struct {
                     const had = !all and for (s, old, w.size) |a, o, n| {
                         if (a * 16 < o or a * 16 + 16 > o + @as(i32, @intCast(n))) break false;
                     } else true;
-                    if (!had and w.holds(s) and f.packAt(s) != null) try w.near_queue.append(w.gpa, s);
+                    if (!had and w.holds(s) and f.packAt(s) != null) try w.enqueue(s);
                 };
                 // das Nächste zuletzt: von hinten geht es los
                 const Order = struct {
@@ -1287,8 +1302,12 @@ pub const World = struct {
             }
         }
         while (w.near_queue.items.len != 0 and now() < end) {
-            try w.fillSection(w.near_queue.items[w.near_queue.items.len - 1]);
+            const s = w.near_queue.items[w.near_queue.items.len - 1];
+            try w.fillSection(s);
             w.near_queue.items.len -= 1;
+            const x = &w.sections[w.indexOf(s)];
+            x.queued = false;
+            if (x.hidden and !x.dirty) try w.mark(w.indexOf(s)); // am Ende doch wie vorher
         }
         if (w.near_queue.items.len == 0 and !w.near_pending) return true;
         out.* = try w.commit(@max(end - now(), 0.2), false);
@@ -1324,7 +1343,6 @@ pub const World = struct {
             b.* = @divExact(from, 16) + @as(i32, @intCast(@min((k + 1) * n, whole)));
             if (a.* * 16 < o or b.* * 16 > o + @as(i32, @intCast(len))) return false;
         }
-        for (w.near_queue.items) |q| if (q[0] >= lo[0] and q[0] < hi[0] and q[1] >= lo[1] and q[1] < hi[1] and q[2] >= lo[2] and q[2] < hi[2]) return false;
         var z = lo[2];
         while (z < hi[2]) : (z += 1) {
             var y = lo[1];
@@ -1332,7 +1350,7 @@ pub const World = struct {
                 var x = lo[0];
                 while (x < hi[0]) : (x += 1) {
                     const s = &w.sections[w.indexOf(.{ x, y, z })];
-                    if (s.dirty and s.urgent) return false;
+                    if (s.queued or s.dirty and s.urgent) return false;
                 }
             }
         }
@@ -1468,8 +1486,9 @@ pub const World = struct {
             }
             const edited = w.dirty.items.len - n;
             const until = now() + 2;
-            if (edited <= 12) while (w.dirty.items.len > n and now() < until) try w.rebuild(until);
+            if (edited <= most_direct) while (w.dirty.items.len > n and now() < until) try w.rebuild(until);
             try w.hideOld();
+            w.edits = 0;
         } else try w.rebuild(end);
         out.stats.sections -= @intCast(w.dirty.items.len);
         if (w.dirty.items.len == 0 or direct) try w.buildDistant(end);
@@ -2311,6 +2330,7 @@ pub const World = struct {
             };
         }
         @memset(to[i..], w.hidden(middle));
+        if (s.queued) try w.conceal(s); // schon wieder veraltet
     }
 
     fn instance(x: Geometry, mask: u32, base: [3]f32, o: [3]f32) optix.Instance {

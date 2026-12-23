@@ -32,7 +32,7 @@ fn now() f64 {
     return @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).toNanoseconds())) / 1e6;
 }
 
-const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null, at: f32 = 0.75, view: ?[5]f32 = null, move: f32 = 0, region: i32 = 0, spin: bool = false, dump: ?[]const u8 = null, shapes: ?[]const u8 = null, minecraft: ?[]const u8 = null, texture: u32 = 512, speed: f32 = 40, turn: f32 = 0, beings: u32 = 0, reach: f32 = 256 };
+const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null, at: f32 = 0.75, view: ?[5]f32 = null, move: f32 = 0, region: i32 = 0, spin: bool = false, dump: ?[]const u8 = null, shapes: ?[]const u8 = null, minecraft: ?[]const u8 = null, texture: u32 = 512, speed: f32 = 40, storm: bool = false, crater: i32 = 0, turn: f32 = 0, beings: u32 = 0, reach: f32 = 256 };
 
 fn parse(args: []const [:0]const u8) !Options {
     var o = Options{};
@@ -41,6 +41,11 @@ fn parse(args: []const [:0]const u8) !Options {
         const a = args[i];
         if (std.mem.eql(u8, a, "--bench")) {
             o.bench = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--storm")) {
+            o.bench = true;
+            o.storm = true;
             continue;
         }
         if (std.mem.eql(u8, a, "--spin")) {
@@ -77,6 +82,8 @@ fn parse(args: []const [:0]const u8) !Options {
             const n = try std.fmt.parseInt(u32, args[i], 10);
             landm.Land.window[0] = n;
             landm.Land.window[2] = n;
+        } else if (std.mem.eql(u8, a, "--crater")) {
+            o.crater = try std.fmt.parseInt(i32, args[i], 10);
         } else if (std.mem.eql(u8, a, "--turn")) {
             o.turn = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, a, "--beings")) {
@@ -223,7 +230,95 @@ fn sorted(v: []f64) Stats {
     return .{ .v = v };
 }
 
+/// Je Bild eine große Änderung: `change(k)` bis es false gibt, danach laufen `after` Bilder weiter
+fn storm(gpa: std.mem.Allocator, ctx: *p.Context, eye: [3]f32, name: []const u8, frames: u32, every: u32, context: anytype, comptime change: fn (@TypeOf(context), u32) anyerror!void) !void {
+    var whole: std.ArrayList(f64) = .empty;
+    defer whole.deinit(gpa);
+    var parts: [3]std.ArrayList(f64) = @splat(.empty); // Welt ändern, übernehmen, Bild
+    defer for (&parts) |*x| x.deinit(gpa);
+    var done: c_int = 0;
+    var i: u32 = 0;
+    while (i < frames or (done == 0 and i < frames + 2000)) : (i += 1) {
+        const start = now();
+        if (i < frames and i % every == 0) {
+            try change(context, i / every);
+            const t1 = now();
+            try check(p.pyr_commit(ctx, null));
+            try parts[0].append(gpa, t1 - start);
+            try parts[1].append(gpa, now() - t1);
+        }
+        const cam = p.Camera{ .eye = eye, .forward = worldm.norm(.{ @cos(@as(f32, @floatFromInt(i)) * 0.005), -0.35, @sin(@as(f32, @floatFromInt(i)) * 0.005) }), .up = .{ 0, 1, 0 }, .fov_y = overland_fov };
+        if (herd) |*h| try h.step(eye, 1.0 / 160.0);
+        var s: p.RenderStats = undefined;
+        try check(p.pyr_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 160), &s));
+        if (herd) |*h| try h.wait();
+        try parts[2].append(gpa, s.trace_ms + s.filter_ms);
+        try check(p.pyr_follow(ctx, &eye, 1, &done));
+        if (i < frames) try whole.append(gpa, now() - start);
+    }
+    const w = sorted(whole.items);
+    const a = sorted(parts[0].items);
+    const b = sorted(parts[1].items);
+    const f = sorted(parts[2].items);
+    print("{s}: Bild mit allem Mittel {d:.2}, p99 {d:.2}, max {d:.2} ms; ändern {d:.2}/{d:.2}, übernehmen {d:.2}/{d:.2}, zeichnen {d:.2}/{d:.2} (Mittel/max); nach {d} Bildern alles vernetzt\n", .{ name, w.mean(), w.at(0.99), w.at(1), a.mean(), a.at(1), b.mean(), b.at(1), f.mean(), f.at(1), i - frames });
+}
+const Storm = struct {
+    w: *worldm.World,
+    mid: [2]f32,
+    r: i32,
+    /// Krater an zufälliger Stelle
+    fn explode(s: *const Storm, k: u32) !void {
+        var prng = std.Random.DefaultPrng.init(k + 77);
+        const r = prng.random();
+        const x = s.mid[0] + (r.float(f32) - 0.5) * 240;
+        const z = s.mid[1] + (r.float(f32) - 0.5) * 240;
+        try s.w.blast(.{ @as(i32, @intFromFloat(x)) * 16, @as(i32, @intFromFloat(s.w.height(x, z))) * 16, @as(i32, @intFromFloat(z)) * 16 }, s.r * 16);
+    }
+    /// Pinsel, der weiterwandert und den Boden hebt
+    fn raise(s: *const Storm, k: u32) !void {
+        const l = s.w.land.?;
+        const t = @as(f32, @floatFromInt(k)) * 0.03;
+        const x: i32 = @intFromFloat(s.mid[0] + 60 * @cos(t));
+        const z: i32 = @intFromFloat(s.mid[1] + 60 * @sin(t));
+        const n: usize = @intCast(2 * s.r + 1);
+        var spots: [1024][3]i32 = undefined;
+        var count: usize = 0;
+        for (0..n * n) |i| {
+            const d = [2]i32{ @as(i32, @intCast(i % n)) - s.r, @as(i32, @intCast(i / n)) - s.r };
+            if (d[0] * d[0] + d[1] * d[1] > s.r * s.r) continue;
+            spots[count] = .{ x + d[0], @intFromFloat(try l.ground(.{ x + d[0], z + d[1] })), z + d[1] };
+            count += @intFromBool(spots[count][1] > 0);
+        }
+        for (spots[0..count]) |q| try l.set(q, try l.get(.{ q[0], q[1] - 1, q[2] }));
+        try l.show();
+    }
+    /// Neues Land: Abschnitte, die eben noch fehlten, erscheinen, `r` je Bild
+    fn grow(s: *const Storm, k: u32) !void {
+        const l = s.w.land.?;
+        try l.appear(.{ @intFromFloat(s.mid[0]), @intFromFloat(s.mid[1]) }, k, @intCast(s.r));
+    }
+};
+
 fn bench(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options) !void {
+    if (o.storm) {
+        const l = w.land.?;
+        var eye = overland(w, 100).eye;
+        eye[1] += 20;
+        var done: c_int = 0;
+        while (done == 0) try check(p.pyr_follow(ctx, &eye, 200, &done));
+        try check(p.pyr_commit(ctx, null));
+        const mid = [2]f32{ eye[0], eye[2] };
+        for ([_]i32{ 4, 10, 20, 30, 50 }) |r| {
+            var name: [80]u8 = undefined;
+            try storm(gpa, ctx, eye, try std.fmt.bufPrint(&name, "Explosion, Radius {d} Blöcke, alle 20 Bilder", .{r}), 200, 20, &Storm{ .w = w, .mid = mid, .r = r }, Storm.explode);
+        }
+        try storm(gpa, ctx, eye, "Kettenreaktion, Radius 6, jedes Bild", 200, 1, &Storm{ .w = w, .mid = mid, .r = 6 }, Storm.explode);
+        try storm(gpa, ctx, eye, "Boden heben, Pinsel 7, jedes Bild", 300, 1, &Storm{ .w = w, .mid = mid, .r = 7 }, Storm.raise);
+        try l.vanish(.{ @intFromFloat(mid[0]), @intFromFloat(mid[1]) });
+        try check(p.pyr_commit(ctx, null));
+        try storm(gpa, ctx, eye, "Neues Land, 200 Abschnitte je Bild", 192, 1, &Storm{ .w = w, .mid = mid, .r = 200 }, Storm.grow);
+        return;
+    }
     if (w.land != null) {
         try journey(gpa, ctx, w, o, false);
         try journey(gpa, ctx, w, o, true);
@@ -350,6 +445,10 @@ fn picture(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
     for (0..o.frames) |i| {
         var s: p.RenderStats = undefined;
         cam.eye = goal - side * @as(V3, @splat(o.move * @as(f32, @floatFromInt(o.frames - 1 - i))));
+        if (o.crater != 0 and i + 10 == o.frames) if (w.land) |l| if (try l.pick(goal, ahead, 300)) |q| { // zehn Bilder vor Schluss
+            try w.blast(.{ q[0][0] * 16, q[0][1] * 16, q[0][2] * 16 }, o.crater * 16);
+            try check(p.pyr_commit(ctx, null));
+        };
         const yaw = o.turn * @as(f32, @floatFromInt(o.frames - 1 - i));
         cam.forward = .{ ahead[0] * @cos(yaw) - ahead[2] * @sin(yaw), ahead[1], ahead[0] * @sin(yaw) + ahead[2] * @cos(yaw) };
         if (herd) |*h| try h.step(cam.eye, 1.0 / 160.0);
