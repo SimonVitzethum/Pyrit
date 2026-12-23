@@ -1,83 +1,24 @@
-"""Ausschnitt einer Minecraft-Welt für Pyrit, mit den Texturen eines PBR-Packs (LabPBR).
+"""Stoffe und Zellen einer Minecraft-Welt für Pyrit, mit den Texturen eines PBR-Packs (LabPBR).
 
-python world.py REGION-ORDNER CLIENT.jar PACK.zip x0 z0 Chunks-x Chunks-z Ausgabe.bin
-Danach: pyrit-demo --minecraft Ausgabe.bin --texture 512
+pyrit-demo --scan ORDNER REGION-ORDNER x z   Regionen (x, z) bis (x + 31, z + 31) durchsehen
+python world.py ORDNER CLIENT.jar PACK.zip   daraus stoffe.bin
+pyrit-demo --bake ORDNER                     grobe Stufen für die Ferne
+pyrit-demo --minecraft ORDNER --texture 512
 
 Blockmodelle werden auf 16^3 Voxel gerastert, Löcher in Blättern und Pflanzen kommen aus dem
 Alphakanal. Alles vom Spiel bleibt lokal: die Ausgabe enthält Texturen Dritter.
 
-Aufbau (4 Byte breit, wenn nicht anders gesagt): x z Blöcke, Zahl der Texturen, Stoffe,
-Zellen, Lampen; Texturen: 64x64 RGBA8 Farbe, 64x64 RGBA8 Oberfläche (Normale x y, Rauheit, F0 oder ab
-230 Metall); Stoffe: Texturen Seite oben unten, Art (0 matt 1 Wasser), Leuchten f4; Zellen: 4096
-Byte Stoffe; Lampen: x y z Stärke r g b; Zellnummer + 1 je Block, u2, (y, z, x) mit y ab -64."""
-import io, json, struct, sys, zipfile, zlib
-from concurrent.futures import ProcessPoolExecutor
+Aufbau von stoffe.bin (4 Byte breit, wenn nicht anders gesagt): Zahl der Texturen, Stoffe, Zellen,
+Blockzustände, Nummer des Stoffs der Tiefe; Texturen: 64x64 RGBA8 Farbe, 64x64 RGBA8 Oberfläche
+(Normale x y, Rauheit, F0 oder ab 230 Metall); Stoffe: Texturen Seite oben unten, Art (0 matt 1
+Wasser), Leuchten f4; Zellen: 4096 Stoffe u2; je Zustand u2: Zelle + 1, dieselbe unter Wasser,
+Stoff als ganzer Würfel, Stoff als dünner Belag, flüssig, 0; dann f4: Lichtstärke r g b."""
+import io, json, sys, zipfile
 from pathlib import Path
 import numpy as np
 from PIL import Image
 
-HEIGHT = 384
 T = 64
-
-
-def nbt(b):
-    """Kleiner NBT-Leser: dict, list, Zahlen, bytes"""
-    p = 0
-    def num(f):
-        nonlocal p
-        s = struct.Struct(">" + f); v = s.unpack_from(b, p)[0]; p += s.size
-        return v
-    def text():
-        nonlocal p
-        n = num("H"); p += n
-        return b[p - n:p].decode("utf-8", "replace")
-    def value(t):
-        nonlocal p
-        if t in (1, 2, 3, 4, 5, 6): return num("bhiqfd"[t - 1])
-        if t == 8: return text()
-        if t == 9:
-            k, n = num("b"), num("i")
-            return [value(k) for _ in range(n)]
-        if t == 10:
-            d = {}
-            while (k := num("b")) != 0:
-                name = text(); d[name] = value(k)
-            return d
-        w = {7: 1, 11: 4, 12: 8}[t]
-        n = num("i") * w; p += n
-        return np.frombuffer(b, {1: "u1", 4: ">i4", 8: ">u8"}[w], n // w, p - n)
-    num("b"); text()
-    return value(10)
-
-
-def region(job):
-    """Blockzustände einer Regionsdatei: [(chunk x, chunk z, Palette, Nummern)]"""
-    path, want = job
-    f = Path(path).read_bytes()
-    out = []
-    for cx, cz in want:
-        o = struct.unpack_from(">I", f, 4 * ((cx & 31) + 32 * (cz & 31)))[0]
-        if o == 0: continue
-        at = (o >> 8) * 4096
-        n, kind = struct.unpack_from(">IB", f, at)
-        if kind != 2: raise SystemExit(f"Kompression {kind} nicht unterstützt")
-        c = nbt(zlib.decompress(f[at + 5:at + 4 + n]))
-        if not str(c.get("Status", "")).endswith("full"): continue
-        names, grid = {}, np.zeros((HEIGHT, 16, 16), np.uint16)
-        for s in c["sections"]:
-            y = (s["Y"] + 4) * 16
-            if "block_states" not in s or not 0 <= y < HEIGHT: continue
-            pal = [q[""] if isinstance(q, dict) and "" in q else q for q in s["block_states"]["palette"]]
-            pal = [(q, {}) if isinstance(q, str) else (q.get("Name") or q["id"], q.get("Properties") or q.get("properties", {})) for q in pal]  # alte und neue Schreibweise
-            ids = np.array([names.setdefault((q.split(":")[1], tuple(sorted(r.items()))), len(names)) for q, r in pal], np.uint16)
-            if "data" in s["block_states"]:
-                bits = max(4, (len(pal) - 1).bit_length())
-                w = s["block_states"]["data"].astype(np.uint64)
-                k = (w[:, None] >> (np.arange(64 // bits, dtype=np.uint64) * np.uint64(bits))) & np.uint64((1 << bits) - 1)
-                grid[y:y + 16] = ids[k.ravel()[:4096].astype(int)].reshape(16, 16, 16)
-            else: grid[y:y + 16] = ids[0]
-        out.append((cx, cz, list(names), grid))
-    return out
 
 
 class Pack:
@@ -155,7 +96,7 @@ GLOW = {"torch": 14, "wall_torch": 14, "lantern": 15, "glowstone": 15, "sea_lant
 
 class Shapes:
     def __init__(s, pack):
-        s.pack, s.materials, s.textures, s.images, s.cells, s.done, s.short = pack, {}, {}, [], {}, {}, set()
+        s.pack, s.materials, s.textures, s.images, s.cells, s.done = pack, {}, {}, [], {}, {}
 
     def tex(s, name, tint):
         k = (name, tuple(np.round(tint, 3)))
@@ -166,16 +107,12 @@ class Shapes:
     def material(s, side, top, bottom, kind=0, glow=0.0):
         k = (side, top, bottom, kind, glow)
         if k not in s.materials:
-            if len(s.materials) >= 255:  # voll: der farblich nächste
-                s.short.add(k)
-                mean = lambda q: np.concatenate([s.images[i][0][..., :3].mean((0, 1)) for i in q[:3]])
-                return s.materials[min((q for q in s.materials if q[3] == kind and (q[4] > 0) == (glow > 0)), key=lambda q: ((mean(q) - mean(k)) ** 2).sum())]
             s.materials[k] = len(s.materials) + 1
         return s.materials[k]
 
     def voxels(s, name, props):
         """(16, 16, 16) Stoffe, Achsen z y x"""
-        v = np.zeros((16, 16, 16), np.uint8)
+        v = np.zeros((16, 16, 16), np.uint16)
         one = np.ones(3)
         if name in ("air", "cave_air", "void_air", "barrier", "light", "structure_void", "moving_piston"): return v
         if name in ("water", "bubble_column", "seagrass", "tall_seagrass", "kelp", "kelp_plant") or name == "lava":
@@ -235,47 +172,40 @@ class Shapes:
         return s.done[k]
 
 
+def cube(v, name):
+    """(Stoff als ganzer Würfel, Stoff als dünner Belag), 0 = keiner"""
+    n = np.bincount(v.ravel())
+    n[0] = 0
+    if not n.any(): return 0, 0
+    m, high = int(n.argmax()), (v > 0).any(axis=(0, 2)).nonzero()[0].max()
+    if (v > 0).mean() >= .4 or name.endswith("leaves"): return m, 0
+    return 0, m if (v > 0).any(axis=1).mean() > .9 and high < 8 else 0
+
+
 if __name__ == "__main__":
-    folder, jar, pack, x0, z0, nx, nz, out = sys.argv[1:]
-    x0, z0, nx, nz = map(int, (x0, z0, nx, nz))
-    jobs = {}
-    for cx in range(x0, x0 + nx):
-        for cz in range(z0, z0 + nz): jobs.setdefault(f"{folder}/r.{cx >> 5}.{cz >> 5}.mca", []).append((cx, cz))
-    split = [(p, w[i::8]) for p, w in jobs.items() if Path(p).exists() for i in range(8) if w[i::8]]
+    folder, jar, pack = sys.argv[1:]
     s = Shapes(Pack(jar, pack))
-    grid = np.zeros((HEIGHT, nz * 16, nx * 16), np.uint16)
-    lights, count, seen = [], 0, {}
-    with ProcessPoolExecutor(6) as ex:
-        for chunks in ex.map(region, split):
-            for cx, cz, names, g in chunks:
-                count += 1
-                table = np.array([s.cell(*n) for n in names], np.uint16)
-                X, Z = (cx - x0) * 16, (cz - z0) * 16
-                for i, (n, p) in enumerate(names):
-                    seen[n] = seen.get(n, 0) + 1
-                    if n in GLOW and n != "magma_block" and dict(p).get("lit", "true") == "true":
-                        for y, z, x in np.argwhere(g == i)[::1 if n != "lava" else 7]:
-                            if n == "lava" and y < 96: continue  # Lavaseen der Tiefe leuchten nur selbst
-                            col = (.4, .8, 1) if "soul" in n or "sea" in n else (1, .72, .42)
-                            lights.append([X + x + .5, y + .7, Z + z + .5, GLOW[n] / 4, *col])
-                t = table[g]
-                for i, (n, p) in enumerate(names):  # Wasser unter Wasser reicht bis oben
-                    if n in ("water", "lava"):
-                        m = g == i; over = np.zeros_like(m); over[:-1] = m[:-1] & np.isin(g[1:], [k for k, q in enumerate(names) if q[0] in ("water", "lava", "seagrass", "kelp", "kelp_plant", "tall_seagrass")])
-                        t[over] = s.cell(n, (("above", 1),))
-                grid[:, Z:Z + 16, X:X + 16] = t
-    used = len(s.images)
+    states = []
+    for line in Path(folder, "zustaende.txt").read_text().splitlines():
+        name, *props = line.split("|")
+        name, props = name.split(":")[-1], tuple(sorted(tuple(q.split("=")) for q in props))
+        cell = s.cell(name, props)
+        full = s.cell(name, (("above", 1),)) if name in ("water", "lava") else cell
+        liquid = name in ("water", "lava", "bubble_column", "seagrass", "tall_seagrass", "kelp", "kelp_plant")
+        light = GLOW[name] / 4 if name in GLOW and name != "magma_block" and dict(props).get("lit", "true") == "true" else 0
+        states.append((cell, full, *cube(s.voxels(name, dict(props)), name), int(liquid), 0, light, (.4, .8, 1) if "soul" in name or "sea" in name else (1, .72, .42)))
+        if name == "deepslate" or name == "stone" and "rock" not in vars(): rock = states[-1][2]
+    used, own = len(s.images), len(s.materials)
     rest = sorted(n[len("assets/minecraft/textures/"):-4] for n in s.pack.have if n.startswith("assets/minecraft/textures/block/") and n.endswith(".png") and n[:-4] + "_s.png" in s.pack.have)
     rest = [n for n in rest if (n, (1.0, 1.0, 1.0)) not in s.textures]
-    own = len(s.materials)
-    while len(s.materials) < 255 and len(rest) >= 3:  # der übrige Pack liegt wie im Spiel mit im Speicher
+    while len(rest) >= 3:  # der übrige Pack liegt wie im Spiel mit im Speicher
         s.material(*[s.tex(rest.pop(), np.ones(3)) for _ in range(3)])
-    with open(out, "wb") as f:
+    assert len(s.materials) < 4096 and len(s.cells) < 65535
+    with open(Path(folder, "stoffe.bin"), "wb") as f:
         w = lambda x, t: np.asarray(x, t).tofile(f)
-        w([nx * 16, nz * 16, len(s.images), len(s.materials), len(s.cells), len(lights)], "<u4")
+        w([len(s.images), len(s.materials), len(s.cells), len(states), rock], "<u4")
         for c, m in s.images: w((c * 255 + .5).clip(0, 255), "u1"); w((m * 255 + .5).clip(0, 255), "u1")
         for a, b, c, kind, glow in s.materials: w([a, b, c, kind], "<u4"); w([glow], "<f4")
         for v in s.cells: f.write(v)
-        w(lights, "<f4")
-        grid.tofile(f)
-    print(f"{count} von {nx * nz} Chunks, {len(s.cells)} Zellen, {own} Stoffe mit {used} Texturen in der Welt, {len(s.images)} geladen, {len(lights)} Lampen, {(grid > 0).sum() / 1e6:.1f} Mio. Blöcke, {len(s.short)} Stoffe zu viel")
+        for *a, light, col in states: w(a, "<u2"); w([light, *col], "<f4")
+    print(f"{len(states)} Blockzustände, {len(s.cells)} Zellen, {own} Stoffe mit {used} Texturen in der Welt, {len(s.materials)} mit {len(s.images)} geladen")

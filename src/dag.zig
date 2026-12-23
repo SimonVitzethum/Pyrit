@@ -32,6 +32,8 @@ pub const Dag = struct {
     table: []Slot = &.{},
     used: usize = 0,
     root: u32 = 0,
+    /// Liest nebenher jemand `words`, darf der Speicher erst nach diesem Zeichen umziehen
+    reader: ?*const std.atomic.Value(bool) = null,
 
     const Slot = extern struct { offset: u32, hash: u32 };
     pub const Error = error{ OutOfMemory, Full };
@@ -80,6 +82,7 @@ pub const Dag = struct {
         const cap = @min(d.max_words, words + @max(words / 4, 1 << 16));
         const more = (cap - d.words.capacity) * 4;
         if (more >= 16 << 20 and !memory.fits(more)) return error.Full;
+        if (d.reader) |r| while (!r.load(.acquire)) std.Thread.yield() catch {};
         try d.words.ensureTotalCapacityPrecise(d.gpa, cap);
     }
 
@@ -198,14 +201,17 @@ pub const Dag = struct {
     pub const Box = struct { min: [3]u32, size: [3]u32 };
 
     /// Schreibt einen Quader von Zellen; `cells` in Reihenfolge x, y, z.
-    pub fn setCells(d: *Dag, box: Box, cells: []const u32) Error!void {
+    /// null: alles leer
+    pub fn setCells(d: *Dag, box: Box, cells: ?[]const u32) Error!void {
         d.root = try d.setIn(d.root, levels, .{ 0, 0, 0 }, box, cells);
     }
 
-    fn setIn(d: *Dag, n: u32, level: u32, org: [3]u32, box: Box, cells: []const u32) Error!u32 {
+    fn setIn(d: *Dag, n: u32, level: u32, org: [3]u32, box: Box, cells: ?[]const u32) Error!u32 {
+        if (cells == null and n == 0) return 0;
         if (level == 0) {
+            const list = cells orelse return 0;
             const r = [3]usize{ org[0] - box.min[0], org[1] - box.min[1], org[2] - box.min[2] };
-            return cells[r[0] + box.size[0] * (r[1] + box.size[1] * r[2])];
+            return list[r[0] + box.size[0] * (r[1] + box.size[1] * r[2])];
         }
         const edge = @as(u32, 1) << @intCast(2 * (level - 1));
         var children: [64]u32 = undefined;
@@ -213,12 +219,31 @@ pub const Dag = struct {
         for (&children, 0..) |*c, i| {
             const k: u32 = @intCast(i);
             const o = [3]u32{ org[0] + (k & 3) * edge, org[1] + (k >> 2 & 3) * edge, org[2] + (k >> 4) * edge };
-            const hit = for (0..3) |a| {
-                if (o[a] + edge <= box.min[a] or o[a] >= box.min[a] + box.size[a]) break false;
-            } else true;
-            if (hit) c.* = try d.setIn(c.*, level - 1, o, box, cells);
+            var hit = true;
+            var whole = cells == null;
+            for (0..3) |a| {
+                const end = box.min[a] + box.size[a];
+                if (o[a] + edge <= box.min[a] or o[a] >= end) hit = false;
+                if (o[a] < box.min[a] or o[a] + edge > end) whole = false;
+            }
+            if (hit) c.* = if (whole) 0 else try d.setIn(c.*, level - 1, o, box, cells);
         }
         return d.node(&children, 0);
+    }
+
+    /// Meldet `to` jede Zelle unter Knoten `n`, der `level` Ebenen darüber liegt, leere nicht.
+    pub fn each(d: *const Dag, n: u32, level: u32, to: anytype) void {
+        if (n == 0) return;
+        if (level == 0) return to.add(n);
+        const w = d.words.items;
+        for (w[n + 2 ..][0 .. @popCount(w[n]) + @popCount(w[n + 1])]) |c| d.each(c, level - 1, to);
+    }
+
+    /// Platz bis zu `words` Wörtern, damit beim Wachsen dorthin nichts stockt
+    pub fn prepare(d: *Dag, words: usize) void {
+        if (words > d.words.capacity) d.reserve(words - words / 5) catch return;
+        const nodes = d.used * (words / @max(1, d.words.items.len / 16)) / 16;
+        while (nodes * 2 >= d.table.len) d.grow() catch return;
     }
 
     pub const Update = struct { key: u32, cell: u32 };
@@ -270,20 +295,31 @@ pub const Dag = struct {
 
     pub const Keep = struct { cell: u32, tag: u32 = 0 };
 
-    /// Kopiert alles Erreichbare (Wurzel und `keep`) in einen neuen Speicher. Zellen mit
-    /// Kennung müssen in `keep` stehen.
-    /// Ergebnis: alter Verweis -> neuer Verweis für alle Knoten.
+    /// Neuer Speicher mit allem, was `copy` hineinbringt; alter Verweis -> neuer Verweis
+    pub const Copy = struct {
+        new: Dag,
+        map: Remap = .empty,
+        pub fn deinit(c: *Copy) void {
+            c.map.deinit(c.new.gpa);
+            c.new.deinit();
+        }
+    };
+
+    /// Bringt Wurzel und `keep` nach `to`, soweit sie dort fehlen. Zellen mit Kennung müssen in
+    /// `keep` stehen. Darf an einer Kopie von `d` neben Änderungen laufen, siehe `reader`.
+    pub fn copy(d: *const Dag, to: *Copy, keep: []const Keep) Error!void {
+        for (keep) |c| _ = try d.copyInto(&to.new, &to.map, c.cell, 0, c.tag);
+        to.new.root = try d.copyInto(&to.new, &to.map, d.root, levels, 0);
+    }
+    /// Kopiert alles Erreichbare in einen neuen Speicher.
     pub fn compact(d: *Dag, keep: []const Keep) Error!Remap {
-        var new = try Dag.init(d.gpa);
-        errdefer new.deinit();
-        new.max_words = d.max_words;
-        var map: Remap = .empty;
-        errdefer map.deinit(d.gpa);
-        for (keep) |c| _ = try d.copyInto(&new, &map, c.cell, 0, c.tag);
-        new.root = try d.copyInto(&new, &map, d.root, levels, 0);
+        var c = Copy{ .new = try .init(d.gpa) };
+        errdefer c.deinit();
+        c.new.max_words = d.max_words;
+        try d.copy(&c, keep);
         d.deinit();
-        d.* = new;
-        return map;
+        d.* = c.new;
+        return c.map;
     }
 
     fn copyInto(d: *const Dag, new: *Dag, map: *Remap, n: u32, level: u32, tag: u32) Error!u32 {

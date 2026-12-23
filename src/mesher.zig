@@ -126,38 +126,48 @@ pub fn surface(m: *Mesh, gpa: Allocator, solid: *const Grid, hides: *const Cover
     }
 }
 
-/// Flächen eines Rasters aus Materialien (0 = Luft), nach Material zusammengefasst: die des
-/// durchsichtigen oder die des übrigen. Durchsichtiges verdeckt nur Durchsichtiges.
-pub fn blocks(m: *Mesh, gpa: Allocator, grid: *const [(edge + 2) * (edge + 2) * (edge + 2)]u16, clear: []const bool, water: bool) !void {
+/// Flächen eines Rasters aus `size` Materialien (0 = Luft) samt Rand, nach Material
+/// zusammengefasst: die des durchsichtigen oder die des übrigen. Durchsichtiges verdeckt nur
+/// Durchsichtiges.
+pub fn blocks(m: *Mesh, gpa: Allocator, size: [3]u32, grid: []const u16, clear: []const bool, water: bool) !void {
+    const step = [3]usize{ 1, size[0] + 2, @as(usize, size[0] + 2) * (size[1] + 2) };
+    const n = @max(size[0], size[1], size[2]);
+    const mask = try gpa.alloc(u16, @as(usize, n) * n);
+    defer gpa.free(mask);
     for (0..3) |a| {
         const b = (a + 1) % 3;
         const c = (a + 2) % 3;
-        for (0..2) |dir| for (0..edge) |i| {
-            var mask: [edge][edge]u16 = @splat(@splat(0));
+        const wide: usize = size[b];
+        for (0..2) |dir| for (0..size[a]) |i| {
             var any = false;
-            for (&mask, 0..) |*row, k| for (row, 0..) |*q, j| {
-                const at = (i + 1) * stride[a] + (j + 1) * stride[b] + (k + 1) * stride[c];
-                const x = grid[at];
-                if (x == 0 or clear[x] != water) continue;
-                const y = grid[if (dir == 1) at + stride[a] else at - stride[a]];
-                if (y != 0 and (water or !clear[y])) continue;
-                q.* = x;
-                any = true;
-            };
+            for (0..size[c]) |k| {
+                var at = (i + 1) * step[a] + step[b] + (k + 1) * step[c];
+                for (mask[k * wide ..][0..wide]) |*q| {
+                    const x = grid[at];
+                    const y = grid[if (dir == 1) at + step[a] else at - step[a]];
+                    at += step[b];
+                    q.* = 0;
+                    if (x == 0 or clear[x] != water) continue;
+                    if (y != 0 and (water or !clear[y])) continue;
+                    q.* = x;
+                    any = true;
+                }
+            }
             if (!any) continue;
-            for (0..edge) |k| {
+            for (0..size[c]) |k| {
                 var j: usize = 0;
-                while (j < edge) {
-                    const x = mask[k][j];
+                while (j < wide) {
+                    const row = mask[k * wide ..][0..wide];
+                    const x = row[j];
                     if (x == 0) {
                         j += 1;
                         continue;
                     }
                     var w: usize = 1;
-                    while (j + w < edge and mask[k][j + w] == x) w += 1;
+                    while (j + w < wide and row[j + w] == x) w += 1;
                     var h: usize = 1;
-                    while (k + h < edge and std.mem.allEqual(u16, mask[k + h][j..][0..w], x)) h += 1;
-                    for (mask[k..][0..h]) |*r| @memset(r[j..][0..w], 0);
+                    while (k + h < size[c] and std.mem.allEqual(u16, mask[(k + h) * wide + j ..][0..w], x)) h += 1;
+                    for (0..h) |r| @memset(mask[(k + r) * wide + j ..][0..w], 0);
                     var q: [4][3]f32 = undefined;
                     for (&q, 0..) |*p, z| {
                         p[a] = @floatFromInt(i + dir);

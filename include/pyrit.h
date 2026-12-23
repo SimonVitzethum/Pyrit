@@ -77,6 +77,7 @@ typedef struct {
     uint64_t dag_bytes;       /* size of the voxel DAG */
     uint64_t gpu_bytes;       /* acceleration structures */
     float ms;                 /* wall time of the commit */
+    uint32_t waiting;         /* pyr_commit_within: sections left to build */
 } PyrCommitStats;
 
 const char *pyr_error(void);
@@ -110,11 +111,17 @@ int pyr_set_cells(PyrContext *ctx, const int32_t origin[3], const int32_t size[3
  * multiples of 16, may be negative; all coordinates stay absolute. What leaves the window is
  * forgotten, what enters it is empty and wants to be filled. Give all lights again, too. */
 int pyr_set_window(PyrContext *ctx, const int32_t origin[3]);
-/* The land beyond the window, in steps of detail: 16^3 cubes with edges of 2^level units,
- * the first at at[] * 16 * 2^level. grid: their materials with a rim of one cube,
- * x + 18*(y + 18*z); the rim only hides faces, so make it 0 towards another level.
- * NULL removes the section. level 0..10. Where it overlaps the window, both are visible. */
-int pyr_set_distant(PyrContext *ctx, uint32_t level, const int32_t at[3], const uint16_t *grid);
+/* The land beyond the window, in blocks of coarse cubes. cubes: size[0]*size[1]*size[2]
+ * materials (up to 512 along an axis) with a rim of one cube around them,
+ * x + (size[0]+2)*(y + (size[1]+2)*z); the rim only hides faces, so make it 0 towards another
+ * level. pyr_make_distant may run in other threads beside everything but pyr_set_material. */
+typedef struct PyrDistant PyrDistant;
+int pyr_make_distant(const PyrContext *ctx, const uint32_t size[3], const uint16_t *cubes, PyrDistant **out);
+void pyr_free_distant(const PyrContext *ctx, PyrDistant *block); /* only if never set */
+/* Shows a block with its first corner at at[] * 2^level and edges of 2^level units per cube,
+ * level 0..10, and takes it over. The same level and corner again replaces it, NULL removes it.
+ * Where it overlaps the window, both are visible. */
+int pyr_set_distant(PyrContext *ctx, uint32_t level, const int32_t at[3], PyrDistant *block);
 /* Writes single voxels anywhere, independent of cells. */
 int pyr_set_voxels(PyrContext *ctx, const PyrVoxel *voxels, size_t count);
 int pyr_get_voxel(PyrContext *ctx, int32_t x, int32_t y, int32_t z, uint32_t *material);
@@ -158,6 +165,10 @@ int pyr_set_fog(PyrContext *ctx, float density, float base_height, float half_he
  * (256 MB always stay free for the desktop). Nothing can be rendered then, but the
  * content is kept: remove something and commit again. */
 int pyr_commit(PyrContext *ctx, PyrCommitStats *stats);
+/* The same in slices beside rendering: works for about `ms` milliseconds, latest changes first.
+ * The old scene stays visible until stats->waiting is 0, or with show != 0 (after an edit by
+ * the player) switches to whatever is ready; sections still waiting then look as before. */
+int pyr_commit_within(PyrContext *ctx, float ms, int show, PyrCommitStats *stats);
 int pyr_render(PyrContext *ctx, const PyrCamera *camera, const PyrSettings *settings,
                PyrRenderStats *stats);                                  /* settings, stats may be NULL */
 /* Unfiltered average of `frames` independent frames, for checking the renderer. */

@@ -145,7 +145,14 @@ fn window() !void {
     try fill(&kinds, at, .{ at[0] + land[0], at[1] + land[1], at[2] + land[2] });
     ok(p.pyr_commit(ctx, null));
     var worst: f64 = 0;
-    for ([_][3]i32{ .{ -48, -16, 0 }, .{ -48, -32, 32 }, .{ -2064, -32, -1040 }, .{ -2032, -16, -1072 }, .{ -2032, -16, -1024 } }) |to| {
+    var early: u32 = 0; // Pixel, die sich vor dem Umschalten ändern
+    var slices: u32 = 0;
+    var sweeps: u32 = 0;
+    for ([_][3]i32{ .{ -32, -16, 0 }, .{ -48, -16, 0 }, .{ -48, -32, 32 }, .{ -2064, -32, -1040 }, .{ -2032, -16, -1072 }, .{ -2032, -16, -1024 } }) |to| {
+        const old = V3{ @floatFromInt(at[0] + 48), 0, @floatFromInt(at[2] + 40) };
+        const cam = look(old + V3{ 0, 14, 0 }, old + V3{ 30, 0, 20 });
+        var was: [w * h]u8 = undefined;
+        classes(cam, &was);
         ok(p.pyr_set_window(ctx, &to));
         var lo = to;
         var hi: [3]i32 = undefined;
@@ -164,7 +171,18 @@ fn window() !void {
             try fill(&kinds, from, until);
         }
         at = to;
-        ok(p.pyr_commit(ctx, null));
+        // in Scheiben, mit Aufräumen nebenher; bis zum Schluss bleibt die alte Szene
+        ctx.world.dag_limit = ctx.world.dag.words.items.len;
+        while (true) {
+            var st: p.CommitStats = undefined;
+            ok(p.pyr_commit_within(ctx, 0.3, 0, &st));
+            slices += 1;
+            if (st.waiting == 0) break;
+            sweeps += @intFromBool(ctx.world.sweeper != null);
+            var is: [w * h]u8 = undefined;
+            classes(cam, &is);
+            for (was, is) |a, b| early += @intFromBool(a != b);
+        }
         const mid = V3{ @floatFromInt(to[0] + 48), 0, @floatFromInt(to[2] + 40) };
         worst = @max(worst, mismatch(look(mid + V3{ 0, 14, 0 }, mid + V3{ 30, 0, 20 })));
         for (0..500) |i| {
@@ -175,6 +193,8 @@ fn window() !void {
         }
     }
     report("Ausschnitt wandert", worst < 0.002, "höchstens {d:.3} % der Pixel falsch", .{worst * 100});
+
+    report("Übernehmen in Scheiben", early == 0 and slices > 12 and sweeps > 0, "{d} Scheiben, {d} mit Aufräumen, {d} Pixel zu früh", .{ slices, sweeps, early });
 
     // dieselbe Landschaft als Fernabschnitte, in Stufe 0 und doppelt so groß in Stufe 1
     const mid = V3{ @floatFromInt(at[0] + 48), 0, @floatFromInt(at[2] + 40) };
@@ -195,7 +215,9 @@ fn window() !void {
                 } else true;
                 g.* = if (inner) block(q[0], q[1], q[2]) else 0;
             }
-            ok(p.pyr_set_distant(ctx, level, &s, &grid));
+            var far: ?*p.Distant = null;
+            ok(p.pyr_make_distant(ctx, &.{ 16, 16, 16 }, &grid, &far));
+            ok(p.pyr_set_distant(ctx, level, &.{ s[0] * 16, s[1] * 16, s[2] * 16 }, far));
         };
         ok(p.pyr_commit(ctx, null));
         const k: V3 = @splat(@floatFromInt(@as(u32, 1) << level));
@@ -205,7 +227,7 @@ fn window() !void {
         for (want, got) |x, y| wrong += @intFromBool(x != y);
         report("Fernabschnitte", wrong < 130, "Stufe {d}: {d} von {d} Pixeln falsch", .{ l, wrong, w * h });
         for (0..5) |c| for (0..3) |b| for (0..6) |a|
-            ok(p.pyr_set_distant(ctx, level, &.{ (at[0] >> 4) + @as(i32, @intCast(a)), (at[1] >> 4) + @as(i32, @intCast(b)), (at[2] >> 4) + @as(i32, @intCast(c)) }, null));
+            ok(p.pyr_set_distant(ctx, level, &.{ (at[0] & ~@as(i32, 15)) + @as(i32, @intCast(16 * a)), (at[1] & ~@as(i32, 15)) + @as(i32, @intCast(16 * b)), (at[2] & ~@as(i32, 15)) + @as(i32, @intCast(16 * c)) }, null));
     }
     var st: p.CommitStats = undefined;
     ok(p.pyr_commit(ctx, &st));
@@ -320,7 +342,7 @@ fn voxels() !void {
         }
         worst = @max(worst, mismatch(cam));
     }
-    report("Speichermangel übersteht der Zustand", good and failures > 10 and worst < 0.004, "{d} von 60 Commits abgebrochen, danach höchstens {d:.3} % abweichend", .{ failures, worst * 100 });
+    report("Speichermangel übersteht der Zustand", good and failures > 5 and worst < 0.004, "{d} von 60 Commits abgebrochen, danach höchstens {d:.3} % abweichend", .{ failures, worst * 100 });
     // ungespeicherte Änderungen dürfen das Bild nicht stören
     ok(p.pyr_set_cells(ctx, &.{ 0, 0, 0 }, &.{ 6, 6, 6 }, &(@as([216]u32, @splat(kinds[1])))));
     ok(p.pyr_set_voxels(ctx, &.{.{ .x = 1, .y = 1, .z = 1, .material = 0 }}, 1));

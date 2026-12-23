@@ -4,6 +4,7 @@ const std = @import("std");
 const cuda = @import("cuda.zig");
 const optix = @import("optix.zig");
 const mesher = @import("mesher.zig");
+const Ranges = @import("ranges.zig").Ranges;
 
 pub const Ptr = cuda.CUdeviceptr;
 pub const Error = error{ Gpu, NoDevice, OutOfVideoMemory };
@@ -107,8 +108,18 @@ pub const Program = enum(u32) { render, filter, resolve, shrink, blur, meter, fi
 const program_count = @typeInfo(Program).@"enum".field_names.len;
 pub const Pass = struct { program: Program, width: u32, height: u32, params: Params };
 
-/// Beschleunigungsstruktur mit eigenem Speicher
-pub const Accel = struct { handle: u64 = 0, memory: Ptr = 0, bytes: usize = 0 };
+/// Beschleunigungsstruktur; ihr Speicher ist ein Stück eines Vorrats oder (slab 0) ein eigener
+pub const Accel = struct { handle: u64 = 0, memory: Ptr = 0, bytes: usize = 0, slab: u32 = 0 };
+
+/// Die vielen kleinen Netze teilen sich große Stücke: einzelne Anforderungen beim Treiber
+/// dauern länger als ihr Bau.
+const Slab = struct {
+    ptr: Ptr = 0,
+    ranges: Ranges = .{},
+    const unit = 128; // Ausrichtung der Strukturen
+    const size = 16 << 20;
+};
+const gpa = std.heap.c_allocator;
 
 /// Nummer des Trefferprogramms; Dreiecke haben 0
 pub const hit_sphere = 1;
@@ -136,6 +147,8 @@ pub const Gpu = struct {
     scratch: Buffer = .{},
     upload: Buffer = .{},
     compacted: Ptr = 0,
+    slabs: std.ArrayList(Slab) = .empty,
+    slab_hint: usize = 0,
     accel_bytes: usize = 0,
     unchecked: usize = headroom, // seit der letzten Abfrage belegte Bytes
     /// nur für Tests: so viele Belegungen gelingen noch
@@ -200,6 +213,11 @@ pub const Gpu = struct {
         if (g.module != null) _ = g.ox.ft.optixModuleDestroy(g.module);
         if (g.optix_context != null) _ = g.ox.ft.optixDeviceContextDestroy(g.optix_context);
         for ([_]*Ptr{ &g.sbt_memory, &g.params, &g.compacted }) |p| g.free(p);
+        for (g.slabs.items) |*x| {
+            g.free(&x.ptr);
+            x.ranges.free.deinit(gpa);
+        }
+        g.slabs.deinit(gpa);
         g.scratch.deinit(g);
         g.upload.deinit(g);
         if (g.image_module != null) _ = g.cu.cuModuleUnload(g.image_module);
@@ -271,6 +289,11 @@ pub const Gpu = struct {
     }
     pub fn sync(g: *Gpu) Error!void {
         try g.check(g.cu.cuStreamSynchronize(g.stream));
+    }
+
+    /// Ist alles Aufgetragene fertig?
+    pub fn idle(g: *Gpu) bool {
+        return g.cu.cuStreamQuery(g.stream) == 0;
     }
 
     fn createPipeline(g: *Gpu) Error!void {
@@ -439,8 +462,7 @@ pub const Gpu = struct {
             try g.read(std.mem.sliceAsBytes(small[0..n]), g.compacted);
             for (small[0..n], handles[0..n], out[first..][0..n], counts[first..][0..n]) |bytes, h, *a, c| {
                 if (c == 0) continue;
-                a.* = .{ .memory = try g.alloc(bytes), .bytes = bytes };
-                g.accel_bytes += bytes;
+                a.* = try g.takeAccel(bytes);
                 try g.checkOx(ft.optixAccelCompact(g.optix_context, g.stream, h, a.memory, bytes, &a.handle), "");
             }
             try g.sync();
@@ -484,8 +506,7 @@ pub const Gpu = struct {
         try g.sync();
         var small: u64 = 0;
         try g.read(std.mem.asBytes(&small), g.compacted);
-        var a = Accel{ .memory = try g.alloc(small), .bytes = small };
-        g.accel_bytes += small;
+        var a = try g.takeAccel(small);
         errdefer g.freeAccel(&a);
         try g.checkOx(ft.optixAccelCompact(g.optix_context, g.stream, big, a.memory, small, &a.handle), "");
         try g.sync();
@@ -494,8 +515,9 @@ pub const Gpu = struct {
 
     /// Struktur über Instanzen, die bei `memory` liegen. `refit` passt die vorhandene nur
     /// an (gleiche Anzahl, keine leeren Verweise): etwa zehnmal schneller als ein Neubau.
-    /// Nach Fehlern ist `a` leer.
-    pub fn buildInstances(g: *Gpu, a: *Accel, memory: Ptr, count: usize, refit: bool) Error!void {
+    /// Nach Fehlern ist `a` leer. Ohne `wait` ist der Bau nur aufgetragen, siehe `idle`; bis
+    /// dahin bleiben `memory` und `scratch` belegt.
+    pub fn buildInstances(g: *Gpu, a: *Accel, memory: Ptr, count: usize, refit: bool, wait: bool) Error!void {
         const ft = &g.ox.ft;
         errdefer g.freeAccel(a);
         const opt = optix.AccelBuildOptions{
@@ -512,13 +534,60 @@ pub const Gpu = struct {
         }
         try g.scratch.reserve(g, if (refit) size.tempUpdateSizeInBytes else size.tempSizeInBytes);
         try g.checkOx(ft.optixAccelBuild(g.optix_context, g.stream, &opt, &in, 1, g.scratch.ptr, g.scratch.capacity, a.memory, a.bytes, &a.handle, null, 0), "");
-        try g.sync();
+        if (wait) try g.sync();
     }
 
     pub fn freeAccel(g: *Gpu, a: *Accel) void {
         g.accel_bytes -= a.bytes;
-        g.free(&a.memory);
+        if (a.slab == 0) g.free(&a.memory) else {
+            const s = &g.slabs.items[a.slab - 1];
+            // Schlägt das Merken fehl, bleibt das Stück nur ungenutzt
+            s.ranges.give(gpa, .{ .start = @intCast((a.memory - s.ptr) / Slab.unit), .len = units(a.bytes) }) catch {};
+            if (s.ranges.used == 0) {
+                g.free(&s.ptr);
+                s.ranges.free.deinit(gpa);
+                s.* = .{};
+            } else g.slab_hint = @min(g.slab_hint, a.slab - 1);
+        }
         a.* = .{};
+    }
+
+    fn units(bytes: usize) u32 {
+        return @intCast((bytes + Slab.unit - 1) / Slab.unit);
+    }
+    fn takeAccel(g: *Gpu, bytes: usize) Error!Accel {
+        if (bytes > Slab.size / 8) {
+            const p = try g.alloc(bytes);
+            g.accel_bytes += bytes;
+            return .{ .memory = p, .bytes = bytes };
+        }
+        const n = units(bytes);
+        var empty: ?usize = null;
+        var i = g.slab_hint;
+        while (true) : (i += 1) {
+            if (i == g.slabs.items.len) {
+                i = empty orelse i;
+                const p = try g.alloc(Slab.size);
+                if (i == g.slabs.items.len) g.slabs.append(gpa, .{}) catch {
+                    var q = p;
+                    g.free(&q);
+                    return g.noMemory(bytes);
+                };
+                g.slabs.items[i].ptr = p;
+            }
+            const s = &g.slabs.items[i];
+            if (s.ptr == 0) {
+                empty = empty orelse i;
+                continue;
+            }
+            const r = s.ranges.take(n);
+            if (@as(usize, r.start + r.len) * Slab.unit <= Slab.size) {
+                g.slab_hint = i;
+                g.accel_bytes += bytes;
+                return .{ .memory = s.ptr + @as(u64, r.start) * Slab.unit, .bytes = bytes, .slab = @intCast(i + 1) };
+            }
+            s.ranges.give(gpa, r) catch {}; // hing am Ende über: verkürzt nur wieder
+        }
     }
 };
 

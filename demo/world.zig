@@ -3,6 +3,7 @@
 //! teilt Pyrit selbst. Dazu freie Dreiecksnetze. Für den Renderer ist alles nur
 //! Voxel, Netz oder Licht.
 
+const minecraft = @import("minecraft.zig");
 const std = @import("std");
 const p = @import("pyrit");
 const sky = @import("sky.zig");
@@ -422,7 +423,7 @@ pub const World = struct {
     width: usize = nx, // Grundfläche in Zellen
     depth: usize = nz,
     tall: usize = ny,
-    foreign: bool = false, // Stoffe und Lampen nicht von hier
+    stream: ?*minecraft.Stream = null, // statt der eigenen Landschaft
     lights: std.ArrayList(p.Light) = .empty,
     block: u32 = 0,
 
@@ -517,6 +518,7 @@ pub const World = struct {
 
     /// Höhe von Gelände oder Wasser in Einheiten
     pub fn height(w: *const World, x: f32, z: f32) f32 {
+        if (w.stream) |q| return q.height(x, z);
         const a = std.math.clamp(x, 0, float(w.width - 1));
         const b = std.math.clamp(z, 0, float(w.depth - 1));
         const i: usize = @intFromFloat(a);
@@ -606,7 +608,7 @@ pub const World = struct {
             const d = [3]i32{ @as(i32, @intCast(i)) - r, @as(i32, @intCast(j)) - r, @as(i32, @intCast(k)) - r };
             if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > r * r) continue;
             const v = [3]i32{ at[0] + d[0], at[1] + d[1], at[2] + d[2] };
-            const inside = for (v, [3]usize{ w.width, w.tall, w.depth }) |a, s| {
+            const inside = w.stream != null or for (v, [3]usize{ w.width, w.tall, w.depth }) |a, s| {
                 if (a < 0 or a >= s * 16) break false;
             } else true;
             if (inside) try list.append(w.gpa, .{ .x = v[0], .y = v[1], .z = v[2], .material = 0 });
@@ -617,7 +619,7 @@ pub const World = struct {
 
     /// Ein Licht gilt, solange in seiner Nähe ein Leuchtvoxel steht.
     fn updateLights(w: *World) !void {
-        if (w.foreign) return;
+        if (w.stream != null) return;
         const before = w.lights.items.len;
         var i: usize = 0;
         while (i < w.lights.items.len) {

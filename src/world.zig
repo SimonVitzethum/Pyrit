@@ -20,6 +20,7 @@ const optix = @import("optix.zig");
 const mesher = @import("mesher.zig");
 const gpu = @import("gpu.zig");
 const dagm = @import("dag.zig");
+const Ranges = @import("ranges.zig").Ranges;
 const Allocator = std.mem.Allocator;
 const Gpu = gpu.Gpu;
 const Dag = dagm.Dag;
@@ -37,6 +38,21 @@ const stray_limit = 4096;
 const stray_slot = 256;
 /// Beim Übernehmen vieler Änderungen: so viele Dreiecke höchstens auf einmal
 const batch_triangles = 1 << 20;
+/// Mit begrenzter Zeit: was der Bau von Netzen kostet, gelernt an den letzten Stapeln
+const Pace = struct {
+    each: f64 = 0.1, // Millisekunden je Netz
+    fn cost(p: Pace, meshes: usize, triangles: usize) f64 {
+        return p.each * weight(meshes, triangles) + 0.2;
+    }
+    fn learn(p: *Pace, meshes: usize, triangles: usize, ms: f64) void {
+        if (meshes == 0) return;
+        const x = @max(0, ms - 0.2) / weight(meshes, triangles);
+        p.each = std.math.clamp(x, 0.03, 0.5) * 0.3 + p.each * 0.7;
+    }
+    fn weight(meshes: usize, triangles: usize) f64 {
+        return @as(f64, @floatFromInt(meshes)) + @as(f64, @floatFromInt(triangles)) / 1024;
+    }
+};
 const id_rotated = 1 << 27;
 
 pub const Light = extern struct { position: [3]f32, intensity: f32, color: [3]f32 };
@@ -44,65 +60,20 @@ const GpuLight = extern struct { position: [3]f32, intensity: f32, color: [3]f32
 pub const light_reach = 14.0;
 const LightCell = extern struct { count: u32 = 0, index: [31]u32 = @splat(0) };
 
+fn now() f64 {
+    var t: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &t);
+    return @as(f64, @floatFromInt(t.sec)) * 1e3 + @as(f64, @floatFromInt(t.nsec)) * 1e-6;
+}
+
 pub const Hit = extern struct { voxel: [3]i32, normal: [3]i32, t: f32, material: u32 };
 pub const Voxel = extern struct { x: i32, y: i32, z: i32, material: u32 };
-pub const CommitStats = extern struct { sections: u32 = 0, instances: u32 = 0, triangles: u64 = 0, dag_bytes: u64 = 0, gpu_bytes: u64 = 0, ms: f32 = 0 };
+pub const CommitStats = extern struct { sections: u32 = 0, instances: u32 = 0, triangles: u64 = 0, dag_bytes: u64 = 0, gpu_bytes: u64 = 0, ms: f32 = 0, waiting: u32 = 0 };
 
 fn invalid(comptime fmt: []const u8, args: anytype) Error {
     gpu.setMessage(fmt, args);
     return error.Invalid;
 }
-
-/// Vergibt Bereiche aus einem gedachten Feld; freie Bereiche sind sortiert und verschmolzen.
-const Ranges = struct {
-    free: std.ArrayList(Range) = .empty,
-    end: u32 = 0,
-    used: u32 = 0,
-
-    const Range = struct { start: u32 = 0, len: u32 = 0 };
-
-    fn take(r: *Ranges, len: u32) Range {
-        if (len == 0) return .{};
-        r.used += len;
-        for (r.free.items, 0..) |*f, i| if (f.len >= len) {
-            const out = Range{ .start = f.start, .len = len };
-            f.start += len;
-            f.len -= len;
-            if (f.len == 0) _ = r.free.orderedRemove(i);
-            return out;
-        };
-        r.end += len;
-        return .{ .start = r.end - len, .len = len };
-    }
-
-    fn give(r: *Ranges, gpa: Allocator, x: Range) Allocator.Error!void {
-        if (x.len == 0) return;
-        r.used -= x.len;
-        var lo: usize = 0;
-        var hi = r.free.items.len;
-        while (lo < hi) {
-            const mid = (lo + hi) / 2;
-            if (r.free.items[mid].start < x.start) lo = mid + 1 else hi = mid;
-        }
-        const f = r.free.items;
-        const left = lo > 0 and f[lo - 1].start + f[lo - 1].len == x.start;
-        const right = lo < f.len and x.start + x.len == f[lo].start;
-        if (left and right) {
-            f[lo - 1].len += x.len + f[lo].len;
-            _ = r.free.orderedRemove(lo);
-        } else if (left) {
-            f[lo - 1].len += x.len;
-        } else if (right) {
-            f[lo].start = x.start;
-            f[lo].len += x.len;
-        } else try r.free.insert(gpa, lo, x);
-        const last = r.free.getLastOrNull() orelse return;
-        if (last.start + last.len == r.end) {
-            r.end = last.start;
-            _ = r.free.pop();
-        }
-    }
-};
 
 /// Netz auf der GPU: Struktur und Bereich in der Attributtabelle
 const Geometry = struct { accel: gpu.Accel = .{}, attributes: Ranges.Range = .{}, smooth: Ranges.Range = .{}, hit: u32 = 0 };
@@ -147,6 +118,8 @@ const Use = struct { id: u32, at: u16 };
 
 /// Lage eines Fernabschnitts: 16^3 Würfel mit Kantenlänge 2^level ab `at` * 16 * 2^level
 const DistantKey = struct { level: u32, at: [3]i32 };
+/// Fertig zerlegter Fernabschnitt, noch nicht auf der GPU; ab `middle` Durchsichtiges
+pub const Block = struct { size: [3]u32, mesh: mesher.Mesh = .{}, middle: u32 = 0 };
 const Distant = struct { geometry: Pair = .{ .{}, .{} }, slots: Ranges.Range = .{}, live: u32 = 0, pending: u32 = 0 };
 pub const max_level = 10;
 
@@ -162,7 +135,7 @@ pub const World = struct {
     origin: [3]i32 = .{ 0, 0, 0 }, // erste Zelle des Ausschnitts, Vielfache von 16
     sections_size: [3]u32,
     dag: Dag,
-    cells: std.AutoHashMapUnmanaged(u32, Cell) = .empty,
+    cells: Cells = .empty,
     handles: std.ArrayList(u32) = .empty,
     unused: std.ArrayList(u32) = .empty,
     sections: []Section,
@@ -196,6 +169,9 @@ pub const World = struct {
     instances_dirty: std.ArrayList(Ranges.Range) = .empty,
     live: u32 = 0, // sichtbare Instanzen
     built: u32 = 0, // Plätze in `scene`
+    next: gpu.Accel = .{}, // Nachfolger der Szene, noch im Bau, und so viele Netze löst er ab
+    retired_next: usize = 0,
+    stale: bool = false, // Instanzen auf der GPU sind neuer als die Szene
     stray: u32 = 0, // seit dem Neubau gewanderte Plätze
     nothing: gpu.Accel, // Netz unbenutzter Plätze; leere Verweise lassen sich nicht anpassen
     instances_gpu: gpu.Buffer = .{},
@@ -205,6 +181,7 @@ pub const World = struct {
     placed: std.AutoHashMapUnmanaged(u32, u32) = .empty, // Instanzplatz -> Netz
     shapes: std.ArrayList(Shape) = .empty,
 
+    left: std.ArrayList(u32) = .empty, // Knoten verlassener Abschnitte, noch nicht abgezählt
     lights: std.ArrayList(GpuLight) = .empty,
     lights_dirty: bool = true,
     lights_gpu: gpu.Buffer = .{},
@@ -212,9 +189,12 @@ pub const World = struct {
     grid_gpu: gpu.Buffer = .{},
 
     distant: std.AutoHashMapUnmanaged(DistantKey, Distant) = .empty,
-    distant_mesh: mesher.Mesh = .{}, // noch nicht auf der GPU, dazu:
-    distant_queue: std.ArrayList(DistantKey) = .empty,
-    distant_counts: std.ArrayList(u32) = .empty, // zwei je Eintrag
+    distant_queue: std.ArrayList(struct { key: DistantKey, block: *Block }) = .empty, // noch nicht auf der GPU
+    sliced: bool = false, // zuletzt `commit` mit begrenzter Zeit
+    sweeper: ?*Sweeper = null,
+    pace: Pace = .{},
+    distant_done: usize = 0, // so viele davon sind schon gebaut
+    distant_triangles: usize = 0,
 
     mesh: mesher.Mesh = .{}, // Arbeitsspeicher
     shared_list: std.ArrayList(Use) = .empty,
@@ -265,11 +245,13 @@ pub const World = struct {
         var far = w.distant.valueIterator();
         while (far.next()) |d| for (&d.geometry) |*x| w.g.freeAccel(&x.accel);
         w.distant.deinit(gpa);
-        w.distant_mesh.deinit(gpa);
+        for (w.distant_queue.items[w.distant_done..]) |q| w.freeBlock(q.block);
         for (w.retired.items) |*x| w.g.freeAccel(&x.accel);
+        w.g.freeAccel(&w.next);
         w.g.freeAccel(&w.scene);
         for ([_]*gpu.Buffer{ &w.dag_gpu, &w.attributes_gpu, &w.smooth_gpu, &w.nodes_gpu, &w.instances_gpu, &w.lights_gpu, &w.grid_gpu }) |b| b.deinit(w.g);
         gpa.free(w.sections);
+        w.endSweep();
         w.dag.deinit();
         w.cells.deinit(gpa);
         w.placed.deinit(gpa);
@@ -279,7 +261,7 @@ pub const World = struct {
         w.attributes.free.deinit(gpa);
         w.slots.free.deinit(gpa);
         w.numbers.free.deinit(gpa);
-        inline for (.{ "nodes", "nodes_dirty", "handles", "unused", "dirty", "instances", "instances_dirty", "meshes", "shapes", "lights", "retired", "shared_list", "small_list", "distant_queue", "distant_counts" }) |f| @field(w, f).deinit(gpa);
+        inline for (.{ "left", "nodes", "nodes_dirty", "handles", "unused", "dirty", "instances", "instances_dirty", "meshes", "shapes", "lights", "retired", "shared_list", "small_list", "distant_queue" }) |f| @field(w, f).deinit(gpa);
         w.* = undefined;
     }
 
@@ -475,14 +457,14 @@ pub const World = struct {
                 from[a] = @max(lo[a], edge);
                 hi[a] = from[a];
             } else continue;
-            try w.clearSections(from, until);
+            try w.leave(from, until);
         }
         w.origin = to;
         w.lights_dirty = true;
     }
 
-    fn clearSections(w: *World, from: [3]i32, until: [3]i32) Error!void {
-        const nothing: [4096]u32 = @splat(0);
+    /// Leert ganze Abschnitte. Ihre Zellen zählt `settle` später ab.
+    fn leave(w: *World, from: [3]i32, until: [3]i32) Error!void {
         var z = from[2];
         while (z < until[2]) : (z += 16) {
             var y = from[1];
@@ -490,11 +472,21 @@ pub const World = struct {
                 var x = from[0];
                 while (x < until[0]) : (x += 16) {
                     const q = wrap(.{ x, y, z });
-                    if (w.dag.nodeAt(q[0], q[1], q[2], 2) == 0) continue;
+                    const n = w.dag.nodeAt(q[0], q[1], q[2], 2);
+                    if (n == 0) continue;
                     try w.mark(w.indexOf(.{ x >> 4, y >> 4, z >> 4 }));
-                    try w.writeCells(.{ .min = q, .size = .{ 16, 16, 16 } }, &nothing);
+                    try w.left.ensureUnusedCapacity(w.gpa, 1);
+                    try w.dag.setCells(.{ .min = q, .size = .{ 16, 16, 16 } }, null);
+                    w.left.appendAssumeCapacity(n);
                 }
             }
+        }
+    }
+    fn settle(w: *World, end: f64) void {
+        while (w.left.items.len != 0 and now() < end) {
+            var old = Run{ .w = w, .sign = -1 };
+            w.dag.each(w.left.pop().?, 2, &old);
+            old.flush();
         }
     }
 
@@ -513,8 +505,9 @@ pub const World = struct {
             if (h != 0 and h >= w.handles.items.len) return invalid("unbekannte Zelle {d}", .{h});
             id.* = if (h == 0) 0 else w.handles.items[h];
         }
-        try w.touch(origin, size);
-        if (first[0] == n[0] and first[1] == n[1] and first[2] == n[2]) return w.writeCells(.{ .min = at, .size = first }, ids);
+        const fresh = w.arrives(origin, size);
+        try if (fresh) w.touch(.{ origin[0] + 1, origin[1] + 1, origin[2] + 1 }, .{ size[0] - 2, size[1] - 2, size[2] - 2 }) else w.touch(origin, size);
+        if (first[0] == n[0] and first[1] == n[1] and first[2] == n[2]) return w.writeCells(.{ .min = at, .size = first }, ids, fresh);
         const part = try w.gpa.alloc(u32, ids.len);
         defer w.gpa.free(part);
         for (0..8) |k| {
@@ -533,18 +526,37 @@ pub const World = struct {
                 @memcpy(part[i..][0..box.size[0]], ids[skip[0] + n[0] * (skip[1] + y + n[1] * (skip[2] + z)) ..][0..box.size[0]]);
                 i += box.size[0];
             };
-            try w.writeCells(box, part[0..count]);
+            try w.writeCells(box, part[0..count], fresh);
         }
     }
 
+    /// Kommen nur ganze Abschnitte hinzu, wo nichts war? Dann verlieren die Nachbarn höchstens
+    /// Flächen, die nun verdeckt sind; dafür lohnt kein neues Netz.
+    fn arrives(w: *const World, origin: [3]i32, size: [3]i32) bool {
+        for (origin, size) |a, n| if ((a | n) & 15 != 0) return false;
+        var z: i32 = 0;
+        while (z < size[2]) : (z += 16) {
+            var y: i32 = 0;
+            while (y < size[1]) : (y += 16) {
+                var x: i32 = 0;
+                while (x < size[0]) : (x += 16) {
+                    const q = wrap(.{ origin[0] + x, origin[1] + y, origin[2] + z });
+                    if (w.dag.nodeAt(q[0], q[1], q[2], 2) != 0) return false;
+                }
+            }
+        }
+        return true;
+    }
+
     /// Erst alles, was scheitern kann; dann ist die Änderung ganz oder gar nicht da.
-    fn writeCells(w: *World, box: Dag.Box, ids: []const u32) Error!void {
+    /// `fresh`: dort war nichts
+    fn writeCells(w: *World, box: Dag.Box, ids: []const u32, fresh: bool) Error!void {
         const before = w.dag.root;
         try w.dag.setCells(box, ids);
         var new = Run{ .w = w, .sign = 1 };
         for (ids) |id| new.add(id);
         new.flush();
-        if (before != 0) {
+        if (before != 0 and !fresh) {
             var old = Run{ .w = w, .sign = -1 };
             for (0..box.size[2]) |z| for (0..box.size[1]) |y| for (0..box.size[0]) |x|
                 old.add(w.dag.descend(before, dagm.levels, 0, box.min[0] + @as(u32, @intCast(x)), box.min[1] + @as(u32, @intCast(y)), box.min[2] + @as(u32, @intCast(z))));
@@ -583,7 +595,7 @@ pub const World = struct {
         sign: i2,
         id: u32 = 0,
         n: u32 = 0,
-        inline fn add(r: *Run, id: u32) void {
+        pub inline fn add(r: *Run, id: u32) void {
             if (id != r.id) {
                 r.flush();
                 r.id = id;
@@ -974,78 +986,168 @@ pub const World = struct {
 
     pub const Changed = struct { scene: bool = false, lights: bool = false, stats: CommitStats = .{} };
 
+    /// Arbeitet höchstens etwa `ms` Millisekunden (null: bis zum Ende) und schaltet die Szene um,
+    /// wenn alles fertig ist, mit `show` in jedem Fall. Bis dahin bleibt die alte sichtbar.
+    /// Zuletzt Geändertes kommt zuerst dran.
+    ///
     /// Reicht der Speicher nicht, gibt es danach keine sichtbare Szene, aber der
     /// Inhalt bleibt: etwas entfernen und erneut `commit` aufrufen genügt.
-    pub fn commit(w: *World) Error!Changed {
+    pub fn commit(w: *World, ms: ?f64, show: bool) Error!Changed {
         errdefer {
+            w.g.sync() catch {};
+            w.g.freeAccel(&w.next);
             w.g.freeAccel(&w.scene);
             w.ready = false;
         }
-        defer w.g.trim();
-        var out = Changed{ .lights = w.lights_dirty };
-        try w.buildDistant();
-        while (w.retired.items.len != 0) {
-            try w.drop(&w.retired.items[w.retired.items.len - 1]);
-            _ = w.retired.pop();
+        defer if (ms == null) w.g.trim();
+        const end = if (ms) |x| now() + x else std.math.inf(f64);
+        const all = ms == null or show;
+        w.sliced = ms != null;
+        if (ms == null) w.endSweep();
+        var out = Changed{};
+        if (w.next.handle != 0) {
+            if (!all and !w.g.idle()) {
+                out.stats.waiting = 1;
+                return out;
+            }
+            try w.g.sync();
+            w.g.freeAccel(&w.scene);
+            w.scene = w.next;
+            w.next = .{};
+            out.scene = true;
+            try w.publish(&out, w.retired_next);
         }
-        if (w.lights_dirty) try w.uploadLights();
         out.stats.sections = @intCast(w.dirty.items.len);
-        try w.rebuild();
+        try w.rebuild(end);
+        out.stats.sections -= @intCast(w.dirty.items.len);
+        if (w.dirty.items.len == 0) try w.buildDistant(end);
+        out.stats.waiting = @intCast(w.dirty.items.len + w.distant_queue.items.len - w.distant_done);
+        w.settle(end);
+        if (out.stats.waiting != 0 and !show) {
+            w.sweep(end) catch w.endSweep(); // kein Platz für die Kopie: später
+            // Was schon feststeht, gleich hinüber: dann bleibt fürs Umschalten wenig
+            try w.uploadInstances();
+            const n = @min(w.dag.words.items.len, w.dag_gpu.capacity / 4);
+            if (n > w.dag_uploaded) try w.uploadWords(@min(n, w.dag_uploaded + (1 << 18)));
+            return out;
+        }
+        if (w.instances_dirty.items.len != 0 or w.stale or !w.ready) {
+            const refit = w.scene.handle != 0 and w.slots.end <= w.built and w.stray < stray_limit;
+            if (!all and w.ready and w.live != 0 and !refit) {
+                // Der Neubau dauert länger als eine Scheibe: nebenher, die alte bleibt solange
+                try w.spread();
+                try w.uploadInstances();
+                if (w.g.buildInstances(&w.next, w.instances_gpu.ptr, w.built, false, false)) {
+                    w.stale = false;
+                    w.retired_next = w.retired.items.len;
+                    out.stats.waiting = 1;
+                    return out;
+                } else |_| {} // zu wenig Speicher für beide
+            }
+            out.scene = true;
+            try w.buildScene(refit);
+        }
+        try w.publish(&out, w.retired.items.len);
+        if (ms == null) {
+            // Platz zum Weiterbauen, damit es später nicht stockt
+            w.dag_limit = @max(w.dag_limit, limitFor(w.dag.words.items.len));
+            w.dag.prepare(@min(w.dag_limit, w.dag.words.items.len * 2));
+        }
+        return out;
+    }
+
+    /// Macht alles sichtbar, was zur gerade fertigen Szene gehört, und gibt die ersten `retired`
+    /// abgelösten Netze frei.
+    fn publish(w: *World, out: *Changed, retired: usize) Error!void {
+        out.lights = out.lights or w.lights_dirty;
+        if (w.lights_dirty) try w.uploadLights();
+        for (w.retired.items[0..retired]) |*x| try w.drop(x);
+        w.retired.replaceRangeAssumeCapacity(0, retired, &.{});
         for (w.unused.items) |id| if (w.cells.getPtr(id)) |c| if (c.uses == 0 and c.refs == 0) {
             for (&c.shared) |*x| try w.drop(x);
             if (c.state == .built) try w.giveNumber(c);
         };
+        try w.finishSweep();
         try w.tidy();
-        const words = w.dag.words.items;
-        if (w.dag_uploaded < words.len) {
-            if (words.len * 4 > w.dag_gpu.capacity) w.dag_uploaded = 0; // nie alt und neu zugleich
-            try w.dag_gpu.reserve(w.g, words.len * 4);
-            try w.g.write(w.dag_gpu.ptr + w.dag_uploaded * 4, std.mem.sliceAsBytes(words[w.dag_uploaded..]));
-            w.dag_uploaded = words.len;
+        const words = w.dag.words.items.len;
+        if (w.dag_uploaded < words) {
+            if (words * 4 > w.dag_gpu.capacity) {
+                w.dag_uploaded = 0; // nie alt und neu zugleich
+                w.dag_gpu.reserve(w.g, (words + words / 4) * 4) catch try w.dag_gpu.reserve(w.g, words * 4);
+            }
+            try w.uploadWords(words);
         }
         try w.uploadNodes();
         w.root = w.dag.root;
         w.light_count = @intCast(w.lights.items.len);
-        if (w.instances_dirty.items.len != 0 or !w.ready) {
-            out.scene = true;
-            try w.buildScene();
-        }
         w.ready = true;
         out.stats.instances = w.live;
         out.stats.triangles = w.attributes.used;
-        out.stats.dag_bytes = words.len * 4;
+        out.stats.dag_bytes = words * 4;
         out.stats.gpu_bytes = w.g.accel_bytes - w.nothing.bytes;
-        return out;
+    }
+    fn uploadWords(w: *World, until: usize) Error!void {
+        try w.g.write(w.dag_gpu.ptr + w.dag_uploaded * 4, std.mem.sliceAsBytes(w.dag.words.items[w.dag_uploaded..until]));
+        w.dag_uploaded = until;
+    }
+    fn limitFor(words: usize) usize {
+        return @max(1 << 22, words * 2);
     }
 
     /// Passt die Szenenstruktur an oder baut sie neu, wenn die Reserve nicht reicht.
-    fn buildScene(w: *World) Error!void {
+    fn buildScene(w: *World, refit: bool) Error!void {
         if (w.live == 0) {
             w.g.freeAccel(&w.scene);
             w.instances_dirty.clearRetainingCapacity();
+            w.stale = false;
             return;
         }
-        const refit = w.scene.handle != 0 and w.slots.end <= w.built and w.stray < stray_limit;
         if (!refit) {
             w.g.freeAccel(&w.scene);
-            // Die Reserve liegt verteilt dort, wo schon etwas ist
-            const n = w.slots.end;
-            try w.instances.resize(w.gpa, n + spare_scene);
-            for (w.instances.items[n..], 0..) |*x, i| {
-                const t = w.instances.items[i * n / spare_scene].transform;
-                x.* = w.hidden(.{ t[3], t[7], t[11] });
-            }
-            w.built = n + spare_scene;
-            w.stray = 0;
+            try w.spread();
         }
-        const all = std.mem.sliceAsBytes(w.instances.items[0..w.built]);
-        const moved = all.len > w.instances_gpu.capacity;
-        try w.instances_gpu.reserve(w.g, all.len);
-        if (moved or !refit or w.instances_dirty.items.len > 256) {
-            try w.g.write(w.instances_gpu.ptr, all);
-        } else for (w.instances_dirty.items) |r|
-            try w.g.write(w.instances_gpu.ptr + @as(u64, r.start) * @sizeOf(optix.Instance), std.mem.sliceAsBytes(w.instances.items[r.start..][0..r.len]));
-        try w.g.buildInstances(&w.scene, w.instances_gpu.ptr, w.built, refit);
+        try w.uploadInstances();
+        try w.g.buildInstances(&w.scene, w.instances_gpu.ptr, w.built, refit, true);
+        w.stale = false;
+    }
+    /// Verteilt die Reserve für einen Neubau dorthin, wo schon etwas ist.
+    fn spread(w: *World) Error!void {
+        const n = w.slots.end;
+        try w.instances.resize(w.gpa, n + spare_scene);
+        for (w.instances.items[n..], 0..) |*x, i| {
+            const t = w.instances.items[i * n / spare_scene].transform;
+            x.* = w.hidden(.{ t[3], t[7], t[11] });
+        }
+        try w.instances_dirty.append(w.gpa, .{ .start = n, .len = spare_scene });
+        w.built = n + spare_scene;
+        w.stray = 0;
+    }
+    /// Bringt geänderte Instanzen auf die GPU; die fertige Szene liest sie nicht mehr.
+    fn uploadInstances(w: *World) Error!void {
+        const list = w.instances_dirty.items;
+        if (list.len == 0) return;
+        w.stale = true;
+        const size = @sizeOf(optix.Instance);
+        const n = w.instances.items.len;
+        if (n * size > w.instances_gpu.capacity) {
+            try w.instances_gpu.reserve(w.g, (n + n / 4) * size);
+            try w.g.write(w.instances_gpu.ptr, std.mem.sliceAsBytes(w.instances.items));
+        } else {
+            std.mem.sort(Ranges.Range, list, {}, struct {
+                fn less(_: void, a: Ranges.Range, b: Ranges.Range) bool {
+                    return a.start < b.start;
+                }
+            }.less);
+            var i: usize = 0;
+            while (i < list.len) {
+                const start = list[i].start;
+                var until = start + list[i].len;
+                i += 1;
+                while (i < list.len and list[i].start <= until + 64) : (i += 1) until = @max(until, list[i].start + list[i].len);
+                until = @min(until, @as(u32, @intCast(n)));
+                if (start < until) try w.g.write(w.instances_gpu.ptr + @as(u64, start) * size, std.mem.sliceAsBytes(w.instances.items[start..until]));
+            }
+        }
         w.instances_dirty.clearRetainingCapacity();
     }
 
@@ -1065,7 +1167,7 @@ pub const World = struct {
             }
         }
         w.unused.shrinkRetainingCapacity(kept);
-        if (w.dag.words.items.len > w.dag_limit) w.collect() catch {
+        if (w.dag.words.items.len > w.dag_limit and !w.sliced) w.collect() catch {
             // kein Platz für die Kopie: später erneut versuchen
             w.dag_limit = w.dag.words.items.len + w.dag.words.items.len / 4;
         };
@@ -1073,19 +1175,32 @@ pub const World = struct {
 
     /// Räumt nicht mehr erreichbare DAG-Knoten weg; alle Verweise ändern sich.
     fn collect(w: *World) Error!void {
-        const gpa = w.gpa;
-        var keep: std.ArrayList(Dag.Keep) = .empty;
-        defer keep.deinit(gpa);
+        w.settle(std.math.inf(f64));
+        const keep = try w.keepList();
+        defer w.gpa.free(keep);
+        var cells: Cells = .empty;
+        errdefer cells.deinit(w.gpa);
+        try cells.ensureTotalCapacity(w.gpa, w.cells.count());
+        var map = try w.dag.compact(keep);
+        defer map.deinit(w.gpa);
+        w.follow(cells, &map);
+        w.dag_uploaded = 0;
+    }
+    fn keepList(w: *World) Error![]Dag.Keep {
+        const keep = try w.gpa.alloc(Dag.Keep, w.cells.count());
         var it = w.cells.iterator();
-        while (it.next()) |x| try keep.append(gpa, .{ .cell = x.key_ptr.*, .tag = x.value_ptr.shape });
-        var cells: @TypeOf(w.cells) = .empty;
-        errdefer cells.deinit(gpa);
-        try cells.ensureTotalCapacity(gpa, w.cells.count());
-        var map = try w.dag.compact(keep.items);
-        defer map.deinit(gpa);
+        for (keep) |*k| {
+            const x = it.next().?;
+            k.* = .{ .cell = x.key_ptr.*, .tag = x.value_ptr.shape };
+        }
+        return keep;
+    }
+    /// Setzt nach dem Umzug des DAG alle Verweise um. `empty`: leer, mit Platz für alle Zellen
+    fn follow(w: *World, empty: Cells, map: *const Dag.Remap) void {
+        var cells = empty;
         var e = w.cells.iterator();
         while (e.next()) |x| cells.putAssumeCapacity(map.get(x.key_ptr.*).?, x.value_ptr.*);
-        w.cells.deinit(gpa);
+        w.cells.deinit(w.gpa);
         w.cells = cells;
         for (w.handles.items) |*h| if (h.* != 0) {
             h.* = map.get(h.*).?;
@@ -1104,8 +1219,86 @@ pub const World = struct {
             w.nodes.items[x.value_ptr.number] = x.key_ptr.*;
         };
         w.nodes_all = true;
-        w.dag_uploaded = 0;
-        w.dag_limit = @max(1 << 22, w.dag.words.items.len * 2);
+        w.dag_limit = limitFor(w.dag.words.items.len);
+    }
+
+    /// Aufräumen in Scheiben: ein Faden kopiert den DAG, wie er war, `commit` lädt die Kopie nach
+    /// und nach hoch, und beim nächsten Umschalten kommt nur noch dazu, was seitdem neu ist.
+    const Cells = std.AutoHashMapUnmanaged(u32, Cell);
+    const Sweeper = struct {
+        view: Dag,
+        keep: []Dag.Keep,
+        copy: Dag.Copy,
+        thread: std.Thread = undefined,
+        done: std.atomic.Value(bool) = .init(false),
+        failed: bool = false,
+        memory: gpu.Buffer = .{},
+        uploaded: usize = 0,
+
+        fn run(q: *Sweeper) void {
+            q.view.copy(&q.copy, q.keep) catch {
+                q.failed = true;
+            };
+            q.copy.new.prepare(limitFor(q.copy.new.words.items.len));
+            q.done.store(true, .release);
+        }
+    };
+    fn sweep(w: *World, end: f64) Error!void {
+        const q = w.sweeper orelse {
+            if (w.dag.words.items.len < w.dag_limit / 4 * 3) return;
+            const q = try w.gpa.create(Sweeper);
+            errdefer w.gpa.destroy(q);
+            const keep = try w.keepList();
+            errdefer w.gpa.free(keep);
+            q.* = .{ .view = w.dag, .keep = keep, .copy = .{ .new = try .init(w.gpa) } };
+            errdefer q.copy.deinit();
+            q.copy.new.max_words = w.dag.max_words;
+            q.thread = std.Thread.spawn(.{}, Sweeper.run, .{q}) catch return error.OutOfMemory;
+            w.dag.reader = &q.done;
+            w.sweeper = q;
+            return;
+        };
+        if (!q.done.load(.acquire)) return;
+        if (q.failed) {
+            w.endSweep();
+            w.dag_limit = w.dag.words.items.len * 2;
+            return;
+        }
+        const words = q.copy.new.words.items;
+        if (q.memory.ptr == 0) try q.memory.reserve(w.g, limitFor(words.len) * 4);
+        while (q.uploaded < words.len and now() < end) {
+            const n = @min(words.len, q.uploaded + (1 << 18));
+            try w.g.write(q.memory.ptr + q.uploaded * 4, std.mem.sliceAsBytes(words[q.uploaded..n]));
+            q.uploaded = n;
+        }
+    }
+    /// Zieht in die fertige Kopie um.
+    fn finishSweep(w: *World) Error!void {
+        const q = w.sweeper orelse return;
+        if (!q.done.load(.acquire) or q.failed or q.uploaded < q.copy.new.words.items.len) return;
+        defer w.endSweep();
+        w.settle(std.math.inf(f64));
+        const keep = try w.keepList();
+        defer w.gpa.free(keep);
+        var cells: Cells = .empty;
+        errdefer cells.deinit(w.gpa);
+        try cells.ensureTotalCapacity(w.gpa, w.cells.count());
+        try w.dag.copy(&q.copy, keep);
+        w.dag.reader = null;
+        std.mem.swap(Dag, &w.dag, &q.copy.new);
+        std.mem.swap(gpu.Buffer, &w.dag_gpu, &q.memory);
+        w.dag_uploaded = q.uploaded;
+        w.follow(cells, &q.copy.map);
+    }
+    fn endSweep(w: *World) void {
+        const q = w.sweeper orelse return;
+        q.thread.join();
+        w.dag.reader = null;
+        q.copy.deinit();
+        q.memory.deinit(w.g);
+        w.gpa.free(q.keep);
+        w.gpa.destroy(q);
+        w.sweeper = null;
     }
 
     fn takeNumber(w: *World, c: *Cell, id: u32) Error!void {
@@ -1160,20 +1353,29 @@ pub const World = struct {
 
     /// Bringt alle vorgemerkten Abschnitte auf den neuen Stand. Nach einem Fehler sind
     /// fertige Stapel übernommen, der Rest bleibt vorgemerkt.
-    fn rebuild(w: *World) Error!void {
+    fn rebuild(w: *World, end: f64) Error!void {
         const b = &w.batch;
-        while (w.dirty.items.len != 0) {
+        const whole = end == std.math.inf(f64);
+        var first = true; // ein Abschnitt je Aufruf ist immer dabei
+        while (w.dirty.items.len != 0 and (first or now() + w.pace.cost(4, 0) < end)) {
+            first = false;
             b.clear();
             errdefer for (b.cells.items) |id| {
                 const c = w.cells.getPtr(id).?;
                 if (c.state == .queued) w.giveNumber(c) catch {};
             };
             var i = w.dirty.items.len;
+            var meshes: usize = 0;
             while (i != 0 and b.cells.items.len < 4096 and b.flat.len() < batch_triangles) {
                 i -= 1;
                 try w.collectSection(w.dirty.items[i]);
+                for (b.counts.items[b.counts.items.len - 2 ..]) |c| meshes += @intFromBool(c != 0);
+                if (!whole and now() + w.pace.cost(meshes + b.cells.items.len, b.flat.len()) > end) break;
             }
+            const start = now();
+            const triangles = b.flat.len();
             try w.buildBatch();
+            if (!whole) w.pace.learn(meshes + b.cells.items.len, triangles, now() - start);
             for (b.sections.items) |s| {
                 try w.placeSection(s);
                 w.sections[s].dirty = false;
@@ -1187,7 +1389,10 @@ pub const World = struct {
     fn collectSection(w: *World, index: u32) Error!void {
         const gpa = w.gpa;
         const s = &w.sections[index];
-        for (&s.geometry) |*x| try w.drop(x);
+        for (&s.geometry) |*x| {
+            if (x.accel.handle != 0) try w.retired.append(w.gpa, x.*); // noch in der sichtbaren Szene
+            x.* = .{};
+        }
         for (s.shared) |u| {
             const c = w.cells.getPtr(u.id).?;
             c.refs -= 1;
@@ -1368,11 +1573,11 @@ pub const World = struct {
         };
         workers[0].run();
         for (threads[1..n]) |t| if (t) |x| x.join();
-        var parts: [workers.len + 1]*const mesher.Mesh = undefined;
-        parts[0] = &b.flat;
+        var parts: [workers.len + 1]Part = undefined;
+        parts[0] = .{ .mesh = &b.flat, .to = b.flat.len() };
         for (parts[1..][0..n], workers[0..n]) |*q, *k| {
             if (k.failed) return error.OutOfMemory;
-            q.* = &k.mesh;
+            q.* = .{ .mesh = &k.mesh, .to = k.mesh.len() };
         }
         const out = try gpa.alloc(Geometry, counts.len);
         defer gpa.free(out);
@@ -1387,10 +1592,11 @@ pub const World = struct {
     }
 
     /// Legt Netze auf der GPU an: `parts` hintereinander enthalten je `counts[i]` Dreiecke.
-    fn create(w: *World, parts: []const *const mesher.Mesh, counts: []const u32, out: []Geometry) Error!void {
+    const Part = struct { mesh: *const mesher.Mesh, from: usize = 0, to: usize };
+    fn create(w: *World, parts: []const Part, counts: []const u32, out: []Geometry) Error!void {
         @memset(out, .{});
         var total: usize = 0;
-        for (parts) |m| total += m.len();
+        for (parts) |q| total += q.to - q.from;
         if (total == 0) return;
         if (w.attributes.end + total >= id_rotated) return invalid("mehr als 2^27 Dreiecke", .{});
         const size = @sizeOf(mesher.Triangle);
@@ -1399,10 +1605,10 @@ pub const World = struct {
         errdefer w.attributes.give(w.gpa, whole) catch {};
         try w.attributes_gpu.grow(w.g, @as(usize, w.attributes.end) * 8);
         var at: u64 = 0;
-        for (parts) |m| {
-            try w.g.write(w.g.upload.ptr + at * size, std.mem.sliceAsBytes(m.triangles.items));
-            try w.g.write(w.attributes_gpu.ptr + (whole.start + at) * 8, std.mem.sliceAsBytes(m.attributes.items));
-            at += m.len();
+        for (parts) |q| {
+            try w.g.write(w.g.upload.ptr + at * size, std.mem.sliceAsBytes(q.mesh.triangles.items[q.from..q.to]));
+            try w.g.write(w.attributes_gpu.ptr + (whole.start + at) * 8, std.mem.sliceAsBytes(q.mesh.attributes.items[q.from..q.to]));
+            at += q.to - q.from;
         }
         const accels = &w.batch.accels;
         try accels.resize(w.gpa, counts.len);
@@ -1418,75 +1624,121 @@ pub const World = struct {
 
     // ------------------------------------------------------------ Ferne
 
-    /// Setzt oder entfernt einen Fernabschnitt. `grid`: 16^3 Materialien mit einem Rand von einem
-    /// Würfel; der Rand verdeckt nur Flächen.
-    pub fn setDistant(w: *World, level: u32, at: [3]i32, grid: ?*const [18 * 18 * 18]u16) Error!void {
+    /// Zerlegt `size` Würfel samt Rand in Flächen; auch neben allem anderen her.
+    pub fn makeBlock(w: *const World, size: [3]u32, grid: [*]const u16) Error!*Block {
+        for (size) |n| if (n == 0 or n > 512) return invalid("Fernabschnitt: 1 bis 512 Würfel je Achse", .{});
+        const cubes = grid[0 .. @as(usize, size[0] + 2) * (size[1] + 2) * (size[2] + 2)];
+        for (cubes) |m| if (m > dagm.max_material) return invalid("Material {d} > {d}", .{ m, dagm.max_material });
+        const b = try w.gpa.create(Block);
+        b.* = .{ .size = size };
+        errdefer w.freeBlock(b);
+        try mesher.blocks(&b.mesh, w.gpa, size, cubes, &w.clear, false);
+        b.middle = @intCast(b.mesh.len());
+        try mesher.blocks(&b.mesh, w.gpa, size, cubes, &w.clear, true);
+        return b;
+    }
+    pub fn freeBlock(w: *const World, b: *Block) void {
+        b.mesh.deinit(w.gpa);
+        w.gpa.destroy(b);
+    }
+
+    /// Setzt oder entfernt einen Fernabschnitt mit der Ecke `at` in Würfeln seiner Stufe.
+    /// Nach Erfolg gehört `block` der Welt.
+    pub fn setDistant(w: *World, level: u32, at: [3]i32, block: ?*Block) Error!void {
         if (level > max_level) return invalid("Stufe {d} > {d}", .{ level, max_level });
-        for (at) |a| if (@abs(a) > 1 << 20) return invalid("Fernabschnitt liegt zu weit draußen", .{});
+        for (at) |a| if (@abs(a) > 1 << 24) return invalid("Fernabschnitt liegt zu weit draußen", .{});
         const key = DistantKey{ .level = level, .at = at };
-        if (grid) |g| {
-            for (g) |m| if (m > dagm.max_material) return invalid("Material {d} > {d}", .{ m, dagm.max_material });
-            const start = w.distant_mesh.len();
-            try mesher.blocks(&w.distant_mesh, w.gpa, g, &w.clear, false);
-            const middle = w.distant_mesh.len();
-            try mesher.blocks(&w.distant_mesh, w.gpa, g, &w.clear, true);
-            if (w.distant_mesh.len() != start) {
-                try w.distant_counts.appendSlice(w.gpa, &.{ @intCast(middle - start), @intCast(w.distant_mesh.len() - middle) });
-                try w.distant_queue.append(w.gpa, key);
-                const e = try w.distant.getOrPut(w.gpa, key);
-                if (!e.found_existing) e.value_ptr.* = .{};
-                e.value_ptr.pending = @intCast(w.distant_queue.items.len);
-                if (w.distant_mesh.len() > batch_triangles) try w.buildDistant();
-                return;
-            }
+        if (block) |b| if (b.mesh.len() != 0) {
+            if (w.distant_triangles > 4 * batch_triangles) try w.buildDistant(std.math.inf(f64));
+            try w.distant_queue.ensureUnusedCapacity(w.gpa, 1);
+            const e = try w.distant.getOrPut(w.gpa, key);
+            w.distant_queue.appendAssumeCapacity(.{ .key = key, .block = b });
+            w.distant_triangles += b.mesh.len();
+            if (!e.found_existing) e.value_ptr.* = .{};
+            e.value_ptr.pending = @intCast(w.distant_queue.items.len);
+            return;
+        };
+        if (w.distant.fetchRemove(key)) |old| { // ohne Flächen: wie entfernt
+            try w.giveSlots(old.value.slots);
+            w.live -= old.value.live;
+            for (old.value.geometry) |x| if (x.accel.handle != 0) try w.retired.append(w.gpa, x);
         }
-        const old = w.distant.fetchRemove(key) orelse return; // ohne Flächen: wie entfernt
-        try w.giveSlots(old.value.slots);
-        w.live -= old.value.live;
-        for (old.value.geometry) |x| if (x.accel.handle != 0) try w.retired.append(w.gpa, x);
+        if (block) |b| w.freeBlock(b);
     }
 
     /// Bringt die vorgemerkten Fernabschnitte auf die GPU und trägt ihre Instanzen ein.
-    fn buildDistant(w: *World) Error!void {
-        if (w.distant_queue.items.len == 0) return;
-        const out = try w.gpa.alloc(Geometry, w.distant_counts.items.len);
-        defer w.gpa.free(out);
-        try w.create(&.{&w.distant_mesh}, w.distant_counts.items, out);
-        w.distant_mesh.clear();
-        for (w.distant_queue.items, 0..) |key, i| {
+    fn buildDistant(w: *World, end: f64) Error!void {
+        if (now() > end) return;
+        var alone = true;
+        while (w.distant_done < w.distant_queue.items.len) {
+            const start = now();
+            const list = w.distant_queue.items[w.distant_done..];
+            var parts: [64]Part = undefined;
+            var counts: [2 * parts.len]u32 = undefined;
+            var out: [2 * parts.len]Geometry = undefined;
+            var n: usize = 0;
+            var triangles: usize = 0;
+            while (n < @min(list.len, parts.len) and triangles < batch_triangles) : (n += 1) {
+                const b = list[n].block;
+                if (!(alone and n == 0) and start + w.pace.cost(n + 1, triangles + b.mesh.len()) > end) break;
+                parts[n] = .{ .mesh = &b.mesh, .to = b.mesh.len() };
+                counts[2 * n ..][0..2].* = .{ b.middle, @intCast(b.mesh.len() - b.middle) };
+                triangles += b.mesh.len();
+            }
+            if (n == 0) return;
+            alone = false;
+            try w.create(parts[0..n], counts[0 .. 2 * n], out[0 .. 2 * n]);
+            if (end != std.math.inf(f64)) w.pace.learn(n, triangles, now() - start);
+            const first = w.distant_done;
+            w.distant_done += n;
+            defer for (list[0..n]) |q| w.freeBlock(q.block);
+            try w.placeDistant(first, out[0 .. 2 * n]);
+        }
+        if (w.distant_done != w.distant_queue.items.len) return;
+        w.distant_queue.clearRetainingCapacity();
+        w.distant_done = 0;
+        w.distant_triangles = 0;
+    }
+
+    fn placeDistant(w: *World, first: usize, out: []Geometry) Error!void {
+        for (w.distant_queue.items[first..][0 .. out.len / 2], 0..) |q, i| {
+            const key = q.key;
             const new: *Pair = out[2 * i ..][0..2];
             const d = w.distant.getPtr(key) orelse {
                 for (new) |*x| try w.drop(x); // inzwischen entfernt
                 continue;
             };
-            if (d.pending != i + 1) {
+            if (d.pending != first + i + 1) {
                 for (new) |*x| try w.drop(x); // inzwischen ersetzt
                 continue;
             }
             d.pending = 0;
             for (d.geometry) |x| if (x.accel.handle != 0) try w.retired.append(w.gpa, x);
             d.geometry = new.*;
-            const s: f32 = @floatFromInt(@as(u32, 16) << @intCast(key.level));
-            const base = [3]f32{ @as(f32, @floatFromInt(key.at[0])) * s, @as(f32, @floatFromInt(key.at[1])) * s, @as(f32, @floatFromInt(key.at[2])) * s };
+            const s: f32 = @floatFromInt(@as(u32, 1) << @intCast(key.level));
+            var base: [3]f32 = undefined;
+            var middle: [3]f32 = undefined;
+            for (&base, &middle, key.at, q.block.size) |*x, *y, a, n| {
+                x.* = @as(f32, @floatFromInt(a)) * s;
+                y.* = x.* + s * @as(f32, @floatFromInt(n)) / 2;
+            }
             var count: u32 = 0;
             for (new) |x| count += @intFromBool(x.accel.handle != 0);
             if (count > d.slots.len) {
                 try w.giveSlots(d.slots);
                 d.slots = .{};
-                d.slots = try w.takeSlots(count, .{ base[0] + s / 2, base[1] + s / 2, base[2] + s / 2 });
+                d.slots = try w.takeSlots(count, middle);
             } else try w.instances_dirty.append(w.gpa, d.slots);
             w.live = w.live - d.live + count;
             d.live = count;
             var to = w.instances.items[d.slots.start..][0..d.slots.len];
             for (new.*, mask_of) |x, mask| if (x.accel.handle != 0) {
                 to[0] = instance(x, mask, base, .{ 0, 0, 0 });
-                for ([3]usize{ 0, 5, 10 }) |k| to[0].transform[k] = s / 16;
+                for ([3]usize{ 0, 5, 10 }) |k| to[0].transform[k] = s;
                 to = to[1..];
             };
-            for (to) |*x| x.* = w.hidden(.{ base[0] + s / 2, base[1] + s / 2, base[2] + s / 2 });
+            for (to) |*x| x.* = w.hidden(middle);
         }
-        w.distant_queue.clearRetainingCapacity();
-        w.distant_counts.clearRetainingCapacity();
     }
 
     /// Trägt die Instanzen eines Abschnitts ein.
@@ -1593,20 +1845,3 @@ pub const World = struct {
         return true;
     }
 };
-
-test "Bereiche verschmelzen" {
-    const gpa = std.testing.allocator;
-    var r = Ranges{};
-    defer r.free.deinit(gpa);
-    const a = r.take(10);
-    const b = r.take(5);
-    const c = r.take(7);
-    try r.give(gpa, a);
-    try r.give(gpa, c);
-    try std.testing.expectEqual(@as(u32, 15), r.end);
-    try std.testing.expectEqual(@as(u32, 0), r.take(4).start);
-    try r.give(gpa, b);
-    try std.testing.expectEqual(@as(u32, 4), r.end);
-    try std.testing.expectEqual(@as(usize, 0), r.free.items.len);
-    try std.testing.expectEqual(@as(u32, 4), r.used);
-}

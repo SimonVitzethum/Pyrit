@@ -12,6 +12,7 @@ pub const Material = extern struct { color: [3]f32, emission: f32 = 0, kind: u32
 pub const Voxel = worldm.Voxel;
 pub const Light = worldm.Light;
 pub const Hit = worldm.Hit;
+pub const Distant = worldm.Block;
 pub const Camera = renderer.Camera;
 pub const Settings = renderer.Settings;
 pub const RenderStats = renderer.RenderStats;
@@ -173,10 +174,17 @@ pub export fn pyr_set_cells(c: *Context, origin: *const [3]i32, size: *const [3]
 pub export fn pyr_set_window(c: *Context, origin: *const [3]i32) c_int {
     return result(c.world.move(origin.*));
 }
-pub export fn pyr_set_distant(c: *Context, level: u32, at: *const [3]i32, grid: ?*const [18 * 18 * 18]u16) c_int {
+pub export fn pyr_make_distant(c: *const Context, size: *const [3]u32, cubes: [*]const u16, out: *?*worldm.Block) c_int {
+    out.* = c.world.makeBlock(size.*, cubes) catch |e| return code(e);
+    return 0;
+}
+pub export fn pyr_free_distant(c: *const Context, block: ?*worldm.Block) void {
+    if (block) |b| c.world.freeBlock(b);
+}
+pub export fn pyr_set_distant(c: *Context, level: u32, at: *const [3]i32, block: ?*worldm.Block) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
-    return result(c.world.setDistant(level, at.*, grid));
+    return result(c.world.setDistant(level, at.*, block));
 }
 pub export fn pyr_set_voxels(c: *Context, voxels: [*]const Voxel, count: usize) c_int {
     return result(c.world.setVoxels(voxels[0..count]));
@@ -277,10 +285,16 @@ fn now() f64 {
 }
 
 pub export fn pyr_commit(c: *Context, stats: ?*CommitStats) c_int {
+    return commit(c, null, true, stats);
+}
+pub export fn pyr_commit_within(c: *Context, ms: f32, show: c_int, stats: ?*CommitStats) c_int {
+    return commit(c, ms, show != 0, stats);
+}
+fn commit(c: *Context, ms: ?f64, show: bool, stats: ?*CommitStats) c_int {
     const start = now();
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
-    var x = c.world.commit() catch |e| return code(e);
+    var x = c.world.commit(ms, show) catch |e| return code(e);
     c.r.scene_changed = c.r.scene_changed or x.scene;
     c.r.lights_changed = c.r.lights_changed or x.lights;
     x.stats.ms = @floatCast(now() - start);
@@ -339,6 +353,7 @@ test {
     _ = @import("mesher.zig");
     _ = @import("texture.zig");
     _ = worldm;
+    _ = @import("ranges.zig");
     _ = @import("noise.zig");
     _ = @import("memory.zig");
 }
