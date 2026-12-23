@@ -96,6 +96,18 @@ pub const Params = extern struct {
     mover_instances: Ptr = 0,
     mover_motion: Ptr = 0, // je Instanz, wo ihre Punkte im vorigen Bild waren (world.Motion)
     mover_pixels: Ptr = 0, // 2 x je Pixel, was sich dort bewegt (Instanz + 1; dieses und voriges Bild), dann die Orte von vorher
+    dust: Ptr = 0, // Teilchen, die nahen zuerst (dust.zig)
+    dust_light: Ptr = 0,
+    dust_memory: Ptr = 0, // je Kennung das Licht der letzten Bilder
+    dust_seen: Ptr = 0, // wie sie auf dem Bild liegen
+    dust_tiles: Ptr = 0, // je Kachel ein Bit je Teilchen, dahinter je Kachel Anfang und Länge ihrer Liste
+    dust_lists: Ptr = 0, // [0]: wie viel davon belegt ist
+    sprites: Ptr = 0,
+    dust_count: u32 = 0,
+    dust_words: u32 = 0, // Bits je Kachel / 32
+    dust_wide: u32 = 0, // Kacheln je Zeile
+    dust_room: u32 = 0, // Plätze in `dust_lists`
+    pad1: [2]u32 = @splat(0),
 };
 comptime {
     const at = struct {
@@ -103,7 +115,7 @@ comptime {
             return @offsetOf(Params, name);
         }
     }.f;
-    std.debug.assert(@sizeOf(Params) == 592);
+    std.debug.assert(@sizeOf(Params) == 672 and at("dust") == 592 and at("dust_room") == 660);
     std.debug.assert(at("width") == 120 and at("eye") == 160 and at("sun") == 288 and at("jitter") == 320);
     std.debug.assert(at("accumulation") == 328 and at("light_count") == 356 and at("sky") == 360 and at("noise") == 384);
     std.debug.assert(at("smooth") == 408 and at("time") == 416 and at("fog") == 432 and at("hdr") == 448 and at("glow_height") == 468 and at("meter") == 472 and at("shade") == 496 and at("field_records") == 512);
@@ -114,7 +126,7 @@ pub const flag_no_seed = 4; // Historie nicht aus dem Lichtcache vorbelegen
 pub const flag_reset = 8;
 pub const flag_no_aa = 16;
 
-pub const Program = enum(u32) { render, filter, resolve, shrink, blur, meter, finish };
+pub const Program = enum(u32) { render, dust, project, collect, blend, filter, resolve, shrink, blur, meter, finish };
 const program_count = @typeInfo(Program).@"enum".field_names.len;
 pub const Pass = struct { program: Program, width: u32, height: u32, params: Params };
 
@@ -147,13 +159,13 @@ pub const Gpu = struct {
     module: optix.Module = null,
     round_modules: [2]optix.Module = @splat(null), // Schnitt mit Kugeln und runden Strecken
     field_module: optix.Module = null,
-    groups: [6]optix.ProgramGroup = @splat(null), // Strahlenkernel, Fehlschuss, Treffer je Art
+    groups: [7]optix.ProgramGroup = @splat(null), // Strahlenkernel, Fehlschuss, Treffer je Art
     pipeline: optix.Pipeline = null,
     sbt: optix.ShaderBindingTable = undefined,
     sbt_memory: Ptr = 0,
     kernel: u3 = 0, // Strahlkernel: 1 mit Texturen, 2 mit Bewegtem, 4 mit Glas
     image_module: cuda.CUmodule = null,
-    kernels: [program_count]cuda.CUfunction = @splat(null), // Bildfilter; [0] bleibt leer
+    kernels: [program_count]cuda.CUfunction = @splat(null), // Bildfilter; [0] und [1] bleiben leer
     params: Ptr = 0,
     events: [3]cuda.CUevent = @splat(null),
     /// Neben dem Zeichnen: Netze entstehen in `side`, während `stream` rechnet. Alles, was ein
@@ -188,7 +200,7 @@ pub const Gpu = struct {
     /// nur für Tests: so viele Belegungen gelingen noch
     fail_in: ?u32 = null,
 
-    pub const max_launches = 16;
+    pub const max_launches = 24;
     const batch = 1024; // Netze je Durchgang in buildMeshes
     const ring_size = 64 << 20;
 
@@ -503,15 +515,16 @@ pub const Gpu = struct {
         }
         for (&g.round_modules, [2]c_uint{ optix.primitive_type_sphere, optix.primitive_type_round_linear }) |*m, t| if (m.* == null)
             try g.checkOx(ft.optixBuiltinISModuleGet(g.optix_context, &.{}, &po, &.{ .builtinISModuleType = t, .buildFlags = mesh_flags }, m), "");
-        var desc = [6]optix.ProgramGroupDesc{
+        var desc = [7]optix.ProgramGroupDesc{
             .{ .kind = optix.program_group_kind_raygen, .u = .{ .raygen = .{ .module = g.module, .entryFunctionName = "__raygen__render" } } },
             .{ .kind = optix.program_group_kind_miss, .u = .{ .miss = .{ .module = g.module, .entryFunctionName = "__miss__ms" } } },
             undefined,
             undefined,
             undefined,
             undefined,
+            .{ .kind = optix.program_group_kind_raygen, .u = .{ .raygen = .{ .module = g.module, .entryFunctionName = "__raygen__dust" } } },
         };
-        for (desc[2..], [4]optix.Module{ null, g.round_modules[0], g.round_modules[1], g.field_module }) |*d, m|
+        for (desc[2..6], [4]optix.Module{ null, g.round_modules[0], g.round_modules[1], g.field_module }) |*d, m|
             d.* = .{ .kind = optix.program_group_kind_hitgroup, .u = .{ .hitgroup = .{ .moduleCH = g.module, .entryFunctionNameCH = "__closesthit__ch", .moduleIS = m } } };
         desc[5].u.hitgroup.entryFunctionNameIS = "__intersection__field";
         n = log.len;
@@ -520,7 +533,7 @@ pub const Gpu = struct {
         try g.checkOx(ft.optixPipelineCreate(g.optix_context, &po, &.{ .maxTraceDepth = 1, .maxTraversableGraphDepth = 2 }, &g.groups, g.groups.len, &log, &n, &g.pipeline), &log);
         var css: c_uint = 0;
         var sub: c_uint = 0;
-        var records: [6][32]u8 align(16) = undefined;
+        var records: [7][32]u8 align(16) = undefined;
         for (g.groups, &records) |p, *r| {
             var s = optix.StackSizes{};
             try g.checkOx(ft.optixProgramGroupGetStackSize(p, &s, g.pipeline), "");
@@ -553,7 +566,7 @@ pub const Gpu = struct {
             setMessage("CUDA: {s}\n{s}", .{ g.cu.errorString(e), std.mem.sliceTo(&log, 0) });
             return error.Gpu;
         }
-        inline for (@typeInfo(Program).@"enum".field_names[1..], g.kernels[1..]) |name, *k| try g.check(g.cu.cuModuleGetFunction(k, g.image_module, name));
+        inline for (@typeInfo(Program).@"enum".field_names[2..], g.kernels[2..]) |name, *k| try g.check(g.cu.cuModuleGetFunction(k, g.image_module, name));
     }
 
     /// Trägt alle Durchläufe auf, ohne zu warten.
@@ -567,6 +580,11 @@ pub const Gpu = struct {
         for (passes, 0..) |p, i| {
             if (p.program == .render) {
                 try g.checkOx(g.ox.ft.optixLaunch(g.pipeline, g.stream, g.params, @sizeOf(Params), &g.sbt, p.width, p.height, 1), "");
+            } else if (p.program == .dust) {
+                try g.write(g.params, std.mem.asBytes(&p.params));
+                var sbt = g.sbt;
+                sbt.raygenRecord = g.sbt_memory + 6 * 32;
+                try g.checkOx(g.ox.ft.optixLaunch(g.pipeline, g.stream, g.params, @sizeOf(Params), &sbt, p.width, p.height, 1), "");
             } else {
                 const Arguments = extern struct { params: Params align(16), size: [4]u32 };
                 const arguments = Arguments{ .params = p.params, .size = .{ p.width, p.height, 0, 0 } };

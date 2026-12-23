@@ -237,6 +237,29 @@ typedef struct {
 } PyrMover;
 int pyr_set_movers(PyrContext *ctx, const PyrMover *movers, uint32_t count);
 
+/* Particles: smoke, sparks, rain, snow, dust, splinters. Up to 262144, the whole list for the next
+ * picture, in any order. They are lit by sun, sky, lamps and what surrounds them, lie in the fog, and are
+ * drawn sharp however fast they move. They cast no shadows and are not seen in mirrors or through
+ * glass. count 0: none. */
+typedef struct {
+    float position[3];        /* centre */
+    float size;               /* width */
+    float axis[3];            /* 0: always faces the eye. Else stretched along this vector, by its length:
+                                 velocity x exposure time for sparks and rain */
+    float angle;              /* turn in the picture, radians; only without axis */
+    float color[3];           /* linear; multiplies the sprite */
+    float opacity;            /* 0..1; 0 with emission: only adds light, like fire */
+    float emission;           /* own light, times colour */
+    float softness;           /* 0..1: how far the edge fades out, also into what it touches */
+    uint32_t sprite;          /* 0: a ball, shaded as such; else an image of pyr_set_sprite */
+    uint32_t id;              /* the same from picture to picture, not 0: its light settles over a few
+                                 pictures instead of flickering */
+} PyrParticle;
+int pyr_set_particles(PyrContext *ctx, const PyrParticle *particles, uint32_t count);
+/* Image for particles, index 1..1023: size x size RGBA, 8 bit, sRGB colours, alpha = opacity; a power
+ * of two from 4 to 4096. Under transparent parts the colour should go on. */
+int pyr_set_sprite(PyrContext *ctx, uint32_t index, uint32_t size, const void *color);
+
 /* Point lights. Each 16^3-cell region uses at most 31 of the lights that reach it. */
 int pyr_set_lights(PyrContext *ctx, const PyrLight *lights, uint32_t count);
 int pyr_set_sun(PyrContext *ctx, const float direction[3], const float color[3]);
@@ -261,7 +284,7 @@ int pyr_commit_within(PyrContext *ctx, float ms, int show, PyrCommitStats *stats
 int pyr_render(PyrContext *ctx, const PyrCamera *camera, const PyrSettings *settings,
                PyrRenderStats *stats);                                  /* settings, stats may be NULL */
 /* The same in two steps, so that the CPU works while the GPU draws. Between them everything else may
- * be called: edits, commits, pyr_follow, pyr_set_movers. The picture shows the state at
+ * be called: edits, commits, pyr_follow, pyr_set_movers, pyr_set_particles. The picture shows the state at
  * pyr_begin_render, all that follows counts from the next one. pyr_begin_render finishes a picture
  * that nobody has waited for. */
 int pyr_begin_render(PyrContext *ctx, const PyrCamera *camera, const PyrSettings *settings);

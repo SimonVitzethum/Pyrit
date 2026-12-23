@@ -99,6 +99,11 @@ pub fn main() !void {
     ctx = c.?;
     try glass();
     p.pyr_destroy(ctx);
+
+    ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &c));
+    ctx = c.?;
+    try particles();
+    p.pyr_destroy(ctx);
     if (failed) std.process.exit(1);
 }
 
@@ -1092,6 +1097,68 @@ fn glass() !void {
     ok(p.pyr_set_cells(ctx, &.{ 20, 4, 20 }, &.{ 24, 1, 24 }, &@as([24 * 24]u32, @splat(0))));
     ok(p.pyr_commit(ctx, null));
     report("Glas bricht, stößt nahtlos an und färbt", unseen < w * h / 200 and bent < w * h / 100 and moved > w * h / 50 and seams < w * h / 200 and tint < 4 and lit[0][2] > lit[0][1] + 40, "ohne Brechung {d}, versetzt {d} (Versatz {d}), Naht {d} Pixel falsch, Farbe {any} statt {any}", .{ unseen, bent, moved, seams, lit[1], lit[0] });
+}
+
+/// Teilchen: richtig groß am richtigen Ort, nahe vor fernen, hinter Wänden verdeckt, im Licht wie die Welt;
+/// ohne sie ist das Bild das alte
+fn particles() !void {
+    for (1..4) |i| ok(p.pyr_set_material(ctx, @intCast(i), &.{ .color = .{ @floatFromInt(@intFromBool(i % 3 == 1)), @floatFromInt(@intFromBool(i % 3 == 2)), @floatFromInt(@intFromBool(i % 3 == 0)) }, .emission = 4 }));
+    var blue: u32 = 0;
+    ok(p.pyr_create_cell(ctx, &@as([4096]u16, @splat(3)), &blue));
+    ok(p.pyr_set_cells(ctx, &.{ 10, 2, 30 }, &.{ 44, 28, 1 }, &@as([44 * 28]u32, @splat(blue)))); // blaue Wand
+    ok(p.pyr_commit(ctx, null));
+    const cam = look(.{ 32, 16, 20 }, .{ 32, 16, 30 });
+    const red = [3]f32{ 1, 0, 0 };
+    const green = [3]f32{ 0, 1, 0 };
+    var before: [w * h]u8 = undefined;
+    var with: [w * h]u8 = undefined;
+    classes(cam, &before);
+    var count: [4]usize = @splat(0);
+    const list = [_]p.Particle{
+        .{ .position = .{ 32, 16, 28 }, .size = 2, .color = red, .emission = 4 }, // von der grünen halb verdeckt
+        .{ .position = .{ 32, 16, 24 }, .size = 0.5, .color = green, .emission = 4 },
+        .{ .position = .{ 36, 16, 33 }, .size = 1, .color = red, .emission = 4 }, // hinter der Wand
+        .{ .position = .{ 28.5, 16, 28 }, .size = 0.5, .axis = .{ 0, 3, 0 }, .color = green, .emission = 4 },
+        .{ .position = .{ 32, 16, 10 }, .size = 1, .color = red, .emission = 4 }, // hinter der Kamera
+    };
+    ok(p.pyr_set_particles(ctx, &list, list.len));
+    classes(cam, &with);
+    for (with) |x| count[x] += 1;
+    // Pixel je Einheit im Abstand 1
+    const scale = @as(f32, h) / 2 / @tan(cam.fov_y / 2);
+    const disc = struct {
+        fn f(r: f32) f32 {
+            return std.math.pi * r * r;
+        }
+    }.f;
+    const small = disc(0.25 * scale / 4);
+    const want = [2]f32{ disc(scale / 8) - small, small + disc(0.25 * scale / 8) + 0.5 * scale / 8 * 3 * scale / 8 };
+    const got = [2]f32{ @floatFromInt(count[1]), @floatFromInt(count[2]) };
+    const middle = with[h / 2 * w + w / 2];
+    // ein Bild als Teilchen: links rot, rechts durchsichtig
+    var picture: [16][4]u8 = undefined;
+    for (&picture, 0..) |*q, i| q.* = .{ 255, 0, 0, if (i % 4 < 2) 255 else 0 };
+    ok(p.pyr_set_sprite(ctx, 5, 4, &picture));
+    ok(p.pyr_set_particles(ctx, &.{.{ .position = .{ 32, 16, 28 }, .size = 4, .emission = 4, .sprite = 5 }}, 1));
+    classes(cam, &with);
+    const left = with[h / 2 * w + w / 2 - 20];
+    const right = with[h / 2 * w + w / 2 + 20];
+    // sehr viele, überall
+    const many = try std.heap.c_allocator.alloc(p.Particle, 200_000);
+    defer std.heap.c_allocator.free(many);
+    var prng = std.Random.DefaultPrng.init(1);
+    const r = prng.random();
+    for (many, 1..) |*q, i| q.* = .{ .position = .{ 20 + 24 * r.float(f32), 6 + 20 * r.float(f32), 21 + 30 * r.float(f32) }, .size = 0.02 + r.float(f32) * 0.3, .softness = r.float(f32), .opacity = r.float(f32), .id = @intCast(i) };
+    for (0..3) |_| {
+        ok(p.pyr_set_particles(ctx, many.ptr, @intCast(many.len)));
+        ok(p.pyr_render(ctx, &cam, null, null));
+    }
+    ok(p.pyr_set_particles(ctx, null, 0));
+    classes(cam, &with);
+    var wrong: usize = 0;
+    for (before, with) |a, b| wrong += @intFromBool(a != b);
+    const refused = p.pyr_set_particles(ctx, &.{.{ .position = .{ 0, 0, 0 }, .size = 0 }}, 1);
+    report("Teilchen", @abs(got[0] / want[0] - 1) < 0.03 and @abs(got[1] / want[1] - 1) < 0.03 and middle == 2 and left == 1 and right == 3 and wrong == 0 and refused == 2, "{d:.0} und {d:.0} Pixel statt {d:.0} und {d:.0}, Mitte {d}, Bild {d}/{d}, danach {d} anders", .{ got[0], got[1], want[0], want[1], middle, left, right, wrong });
 }
 
 fn reference() !void {

@@ -15,6 +15,8 @@ comptime {
 pub const Look = detail.Look;
 pub const Facet = detail.Facet;
 pub const Mover = worldm.Mover;
+pub const Particle = dustm.Particle;
+const dustm = @import("dust.zig");
 pub const layer = @import("mesher.zig").layer;
 const renderer = @import("renderer.zig");
 const dag = @import("dag.zig");
@@ -324,6 +326,26 @@ pub export fn pyr_set_movers(c: *Context, movers: ?[*]const Mover, count: u32) c
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
     return result(c.world.setMovers(if (movers) |m| m[0..count] else &.{}));
+}
+pub export fn pyr_set_particles(c: *Context, particles: ?[*]const Particle, count: u32) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    return result(c.r.dust.set(&c.g, c.r.params.eye[0..3].*, if (particles) |q| q[0..count] else &.{}));
+}
+pub export fn pyr_set_sprite(c: *Context, index: u32, size: u32, color: [*]const [4]u8) c_int {
+    if (index < 1 or index >= dustm.most_sprites) return bad("Bild liegt nicht in 1..1023");
+    if (!texture.validSize(size)) return bad(wrong_size);
+    return result(setSprite(c, index, size, color));
+}
+fn setSprite(c: *Context, index: u32, size: u32, color: [*]const [4]u8) !void {
+    const data = try gpa.alloc(u8, texture.length(size, false));
+    defer gpa.free(data);
+    try texture.compress(gpa, size, color[0 .. @as(usize, size) * size], null, data);
+    try c.g.push();
+    defer c.g.pop();
+    var x = try texture.load(&c.g, data);
+    errdefer texture.destroy(&c.g, &x.images[0]);
+    try c.r.dust.setSprite(&c.g, index, x.images[0]);
 }
 /// `segments` null: jeder Punkt eine Kugel
 fn roundArguments(points: [*]const [4]f32, point_count: u32, segments: ?[*]const u32, count: u32, materials: [*]const u16) ?struct { []const [4]f32, ?[]const u32, []const u16 } {

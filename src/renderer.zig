@@ -12,6 +12,7 @@ const std = @import("std");
 const gpu = @import("gpu.zig");
 const noise = @import("noise.zig");
 const texture = @import("texture.zig");
+const dustm = @import("dust.zig");
 const World = @import("world.zig").World;
 const Gpu = gpu.Gpu;
 
@@ -59,6 +60,7 @@ pub const Renderer = struct {
     cache: gpu.Ptr = 0,
     sky: gpu.Ptr = 0,
     sky_low: gpu.Ptr = 0,
+    dust: dustm.Dust = .{},
     settle: u32 = 0, // so viele Bilder lang lernt der Lichtcache noch schnell um
     fresh: bool = true, // keine brauchbare Historie
     scene_changed: bool = false,
@@ -88,6 +90,7 @@ pub const Renderer = struct {
 
     pub fn deinit(r: *Renderer) void {
         r.freeImages();
+        r.dust.deinit(r.g);
         for ([_]*gpu.Ptr{ &r.palette, &r.noise, &r.meter, &r.cache, &r.sky, &r.sky_low }) |p| r.g.free(p);
     }
 
@@ -299,9 +302,14 @@ pub const Renderer = struct {
         var n: usize = 0;
         const add = struct {
             fn f(list: []gpu.Pass, at: *usize, program: gpu.Program, q: gpu.Params) void {
-                const small = program == .shrink or program == .blur;
-                const one = program == .meter;
-                list[at.*] = .{ .program = program, .width = if (one) 1 else if (small) q.glow_width else q.width, .height = if (one) 1 else if (small) q.glow_height else q.height, .params = q };
+                const area: [2]u32 = switch (program) {
+                    .shrink, .blur => .{ q.glow_width, q.glow_height },
+                    .meter => .{ 1, 1 },
+                    .dust, .project => .{ dustm.row, (q.dust_count + dustm.row - 1) / dustm.row },
+                    .collect => .{ q.dust_wide, (q.height + 31) / 32 },
+                    else => .{ q.width, q.height },
+                };
+                list[at.*] = .{ .program = program, .width = area[0], .height = area[1], .params = q };
                 at.* += 1;
             }
         }.f;
@@ -319,8 +327,18 @@ pub const Renderer = struct {
         p.history = r.resolved[k ^ 1];
         p.out = r.resolved[k];
         add(&passes, &n, .resolve, p);
+        if (s.adapt > 0) add(&passes, &n, .meter, p);
+        // Teilchen kommen über das fertige Bild; seine Historie bleibt ohne sie
+        var done = r.resolved[k];
+        if (r.dust.count != 0) {
+            try r.dust.prepare(r.g, &p);
+            p.in = done;
+            p.out = r.hdr;
+            for ([_]gpu.Program{ .dust, .project, .collect, .blend }) |x| add(&passes, &n, x, p);
+            done = r.hdr;
+        }
         if (s.glow > 0) {
-            p.in = r.resolved[k];
+            p.in = done;
             p.out = r.glow[0];
             add(&passes, &n, .shrink, p);
             for (0..3) |i| {
@@ -330,8 +348,7 @@ pub const Renderer = struct {
                 add(&passes, &n, .blur, p);
             }
         }
-        if (s.adapt > 0) add(&passes, &n, .meter, p);
-        p.in = r.resolved[k];
+        p.in = done;
         p.glow_image = r.glow[1];
         add(&passes, &n, .finish, p);
         try r.g.submit(passes[0..n]);
