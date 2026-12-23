@@ -84,6 +84,11 @@ const Pair = [2]Geometry;
 const mask_of = [2]u32{ 1, 2 };
 /// Was aus Dreiecken ist, trägt noch ein Bit: Strahlen können sich darauf beschränken
 const mesh_mask = [2]u32{ 1 | 4, 2 };
+/// Zusätzlich, wo Glas dabei ist: nur danach sucht, wer wissen will, welche Farbe das Sonnenlicht hat
+const glass_mask = 8;
+fn maskOf(side: usize, glass: bool) u32 {
+    return if (side == 1 and glass) mesh_mask[1] | glass_mask else mesh_mask[side];
+}
 /// Kennzeichen eines Abschnitts in der Nummer am Dreieck
 const node_section = 1 << 23;
 
@@ -97,6 +102,7 @@ const Cell = struct {
     kind: enum { mixed, solid, clear },
     /// Seiten, die ganz deckend sind (wie mesher.Cover)
     sides: u8 = 0,
+    glass: bool = false, // enthält Glas
     shape: u32 = 0, // Nummer + 1 in `shapes`: Netz von dort statt aus den Voxeln
     uses: u32 = 0, // Vorkommen in der Welt
     refs: u32 = 0, // Abschnitte, die `shared` instanziieren (je Instanz eins)
@@ -115,6 +121,7 @@ const Section = struct {
     live: u32 = 0, // davon sichtbar
     shared: []Use = &.{}, // Zellen, die nicht ganz gefüllt sind
     dirty: bool = false,
+    glass: bool = false, // enthält Glas
     edited: bool = false, // war fertig und wurde geändert: das neue Netz lohnt sich sofort
     urgent: bool = true, // das alte Netz ist auch zu sehen falsch
     hidden: bool = false, // ausgeblendet, bis das neue Netz da ist
@@ -130,7 +137,7 @@ const Use = struct { id: u32, at: u16 };
 /// Lage eines Fernabschnitts: 16^3 Würfel mit Kantenlänge 2^level ab `at` * 16 * 2^level
 const DistantKey = struct { level: u32, at: [3]i32 };
 /// Fertig zerlegter Fernabschnitt, noch nicht auf der GPU; ab `middle` Durchsichtiges
-pub const Block = struct { size: [3]u32, mesh: mesher.Mesh = .{}, middle: u32 = 0 };
+pub const Block = struct { size: [3]u32, mesh: mesher.Mesh = .{}, middle: u32 = 0, glass: bool = false };
 const Distant = struct { geometry: Pair = .{ .{}, .{} }, slots: Ranges.Range = .{}, live: u32 = 0, pending: u32 = 0 };
 pub const max_level = 10;
 
@@ -400,6 +407,7 @@ pub const World = struct {
         const c = try w.cell(id);
         c.kind = .mixed; // verdeckt nie die Flächen der Nachbarn
         c.sides = 0;
+        c.glass = mask & glass_mask != 0;
         var mesh = mesher.Mesh{};
         errdefer mesh.deinit(gpa);
         inline for (.{ "triangles", "attributes", "smooth", "points", "segments" }) |f| try @field(mesh, f).appendSlice(gpa, @field(w.mesh, f).items);
@@ -407,7 +415,7 @@ pub const World = struct {
         errdefer w.smooth.give(gpa, r) catch {};
         const n = try w.handle(id, c);
         c.shape = tag;
-        w.shapes.appendAssumeCapacity(.{ .mesh = mesh, .clear = mask == mesh_mask[1], .handle = n, .hash = h });
+        w.shapes.appendAssumeCapacity(.{ .mesh = mesh, .clear = mask & 2 != 0, .handle = n, .hash = h });
         return n;
     }
 
@@ -439,18 +447,24 @@ pub const World = struct {
         w.dag.readCell(id, &v);
         var solid = true;
         var clear = true;
+        var glass = false;
         for (v) |m| {
+            glass = glass or w.isGlass(m);
             solid = solid and m != 0 and !w.clear[m];
             clear = clear and w.clear[m];
         }
         if (solid) return .{ .kind = .solid, .sides = mesher.covered };
-        if (clear) return .{ .kind = .clear };
+        if (clear) return .{ .kind = .clear, .glass = glass };
         var sides: u8 = mesher.covered;
         for (0..16) |a| for (0..16) |b| for ([6][3]usize{ .{ 0, a, b }, .{ 15, a, b }, .{ a, 0, b }, .{ a, 15, b }, .{ a, b, 0 }, .{ a, b, 15 } }, 0..) |q, k| {
             const m = v[dagm.voxelIndex(q[0], q[1], q[2])];
             if (m == 0 or w.clear[m]) sides &= ~(@as(u8, 1) << @intCast(k));
         };
-        return .{ .kind = .mixed, .sides = sides };
+        return .{ .kind = .mixed, .sides = sides, .glass = glass };
+    }
+
+    fn isGlass(w: *const World, m: u32) bool {
+        return w.clear[m] and !w.flat[m];
     }
 
     /// Ob ein Material durchsichtig ist, bestimmt die Netze; es muss vor den Voxeln feststehen.
@@ -870,7 +884,7 @@ pub const World = struct {
             try mesh.add(w.gpa, t, m);
             if (mesh.len() == before) continue; // entartet
             if (normals != null) try mesh.smooth.append(w.gpa, corner);
-            mask |= mesh_mask[@intFromBool(w.clear[m])];
+            mask |= maskOf(@intFromBool(w.clear[m]), w.isGlass(m));
         }
         if (mask & 3 == 3) return invalid("Durchsichtiges und anderes Material brauchen getrennte Netze", .{});
         if (mesh.len() == 0) return invalid("Netz ohne Fläche", .{});
@@ -1981,12 +1995,14 @@ pub const World = struct {
         var mixed = false;
         var water = false;
         var sides: u8 = 0;
+        s.glass = false;
         for (&solid, &clear, &filled, &cover, ids) |*a, *c, *f, *q, id| {
             if (id != last) {
                 last = id;
                 const cell_: ?Cell = if (id == 0) null else w.cells.get(id).?;
                 kind = if (cell_) |x| x.kind else null;
                 sides = if (cell_) |x| x.sides else 0;
+                if (cell_) |x| s.glass = s.glass or x.glass;
             }
             a.* = kind == .solid;
             c.* = kind == .clear;
@@ -2217,12 +2233,14 @@ pub const World = struct {
         for (heights) |h| if (!(h > 0 and h <= 1)) return invalid("Höhe im Würfel: über 0 bis 1", .{});
         for (size) |n| if (n == 0 or n > 512) return invalid("Fernabschnitt: 1 bis 512 Würfel je Achse", .{});
         const cubes = grid[0 .. @as(usize, size[0] + 2) * (size[1] + 2) * (size[2] + 2)];
+        var glass = false;
         for (cubes) |m| {
             const q = m & ~mesher.layer;
+            glass = glass or (q <= dagm.max_material and w.isGlass(q));
             if (q > dagm.max_material or (q != m and (q == 0 or w.clear[q]))) return invalid("Material {d} geht hier nicht", .{m});
         }
         const b = try w.gpa.create(Block);
-        b.* = .{ .size = size };
+        b.* = .{ .size = size, .glass = glass };
         errdefer w.freeBlock(b);
         try mesher.blocks(&b.mesh, w.gpa, size, cubes, &w.clear, &w.flat, false, heights);
         b.middle = @intCast(b.mesh.len());
@@ -2360,8 +2378,8 @@ pub const World = struct {
             w.live = w.live - d.live + count;
             d.live = count;
             var to = w.instances.items[d.slots.start..][0..d.slots.len];
-            for (new.*, mesh_mask) |x, mask| if (x.accel.handle != 0) {
-                to[0] = instance(x, mask, base, .{ 0, 0, 0 });
+            for (new.*, 0..) |x, side| if (x.accel.handle != 0) {
+                to[0] = instance(x, maskOf(side, q.block.glass), base, .{ 0, 0, 0 });
                 for ([3]usize{ 0, 5, 10 }) |k| to[0].transform[k] = s;
                 to = to[1..];
             };
@@ -2393,14 +2411,15 @@ pub const World = struct {
         s.live = count;
         const to = w.instances.items[s.instances.start..][0..s.instances.len];
         var i: usize = 0;
-        for (s.geometry, mesh_mask) |x, mask| if (x.accel.handle != 0) {
-            to[i] = instance(x, mask, base, .{ 0, 0, 0 });
+        for (s.geometry, 0..) |x, side| if (x.accel.handle != 0) {
+            to[i] = instance(x, maskOf(side, s.glass), base, .{ 0, 0, 0 });
             i += 1;
         };
         for (s.shared) |u| {
             const o = [3]f32{ @floatFromInt(u.at & 15), @floatFromInt(u.at >> 4 & 15), @floatFromInt(u.at >> 8) };
-            for (w.cells.getPtr(u.id).?.shared, mesh_mask) |x, mask| if (x.accel.handle != 0) {
-                to[i] = instance(x, mask, base, o);
+            const c = w.cells.getPtr(u.id).?;
+            for (c.shared, 0..) |x, side| if (x.accel.handle != 0) {
+                to[i] = instance(x, maskOf(side, c.glass), base, o);
                 i += 1;
             };
         }

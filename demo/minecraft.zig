@@ -8,7 +8,7 @@ const regions = @import("regions.zig");
 const check = worldm.check;
 const tall = regions.tall;
 
-const Material = extern struct { faces: [3]u32, kind: u32, glow: f32 };
+const Material = extern struct { faces: [3]u32, kind: u32, glow: f32, clear: [3]f32, ior: f32 };
 const Pixels = [64 * 64][4]u8;
 
 pub const Pack = struct {
@@ -25,7 +25,7 @@ pub const Pack = struct {
         const h: *const [5]u32 = @ptrCast(data.ptr);
         var rest: []align(1) const u8 = data[20..];
         var q: Pack = undefined;
-        if (rest.len != @as(usize, h[0]) * 2 * @sizeOf(Pixels) + @as(usize, h[1]) * 20 + @as(usize, h[2]) * 8192 + @as(usize, h[3]) * @sizeOf(regions.State)) return error.BadFile;
+        if (rest.len != @as(usize, h[0]) * 2 * @sizeOf(Pixels) + @as(usize, h[1]) * @sizeOf(Material) + @as(usize, h[2]) * 8192 + @as(usize, h[3]) * @sizeOf(regions.State)) return error.BadFile;
         q.images = take(&rest, [2]Pixels, h[0]);
         q.materials = take(&rest, Material, h[1]);
         q.cells = take(&rest, [4096]u16, h[2]);
@@ -38,8 +38,8 @@ pub const Pack = struct {
         q.looks = try gpa.alloc(p.Look, h[1] + 1);
         q.looks[0] = .{ .side = @splat(0), .top = @splat(0) };
         for (q.materials, q.water[1..], q.looks[1..]) |m, *w, *l| {
-            w.* = m.kind == 1;
-            l.* = .{ .side = average(&q.images[m.faces[0]][0]), .top = average(&q.images[m.faces[1]][0]), .kind = m.kind, .emission = m.glow };
+            w.* = m.kind == 1 or m.kind == 3;
+            l.* = .{ .side = if (m.kind == 3) m.clear else average(&q.images[m.faces[0]][0]), .top = if (m.kind == 3) m.clear else average(&q.images[m.faces[1]][0]), .kind = m.kind, .emission = m.glow };
         }
         return q;
     }
@@ -95,7 +95,7 @@ pub fn textures(gpa: Allocator, ctx: *p.Context, dir: []const u8, pixels: []alig
     @memset(place, std.math.maxInt(u32));
     var images: std.ArrayList(u32) = .empty;
     defer images.deinit(gpa);
-    for (materials) |m| if (m.kind != 1) for (m.faces) |f| if (place[f] == std.math.maxInt(u32)) {
+    for (materials) |m| if (m.kind == 0) for (m.faces) |f| if (place[f] == std.math.maxInt(u32)) {
         place[f] = @intCast(images.items.len);
         try images.append(gpa, f);
     };
@@ -120,7 +120,7 @@ pub fn textures(gpa: Allocator, ctx: *p.Context, dir: []const u8, pixels: []alig
     defer gpa.free(first);
     @memset(first, .{ 0, 0 });
     for (materials, 1..) |m, i| {
-        if (m.kind == 1) continue;
+        if (m.kind != 0) continue;
         for (0..3) |k| {
             var faces: u32 = 0;
             for (0..3) |j| if (m.faces[j] == m.faces[k]) {

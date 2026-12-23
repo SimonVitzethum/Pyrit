@@ -241,7 +241,7 @@ pub const Land = struct {
         try check(p.pyr_set_fog(ctx, 0.00042, 127, 90)); // Meeresspiegel: 63 + 64
         for (s.pack.materials, 1..) |m, i| {
             // Wasser: die Farbe tiefen Wassers statt der des Blocks
-            try check(p.pyr_set_material(ctx, @intCast(i), &.{ .color = if (m.kind == 1) .{ 0.012, 0.05, 0.07 } else minecraft.average(&s.pack.images[m.faces[1]][0]), .emission = m.glow, .kind = m.kind }));
+            try check(p.pyr_set_material(ctx, @intCast(i), &.{ .color = if (m.kind == 3) m.clear else if (m.kind == 1) .{ 0.012, 0.05, 0.07 } else minecraft.average(&s.pack.images[m.faces[1]][0]), .emission = m.glow, .kind = m.kind, .ior = m.ior }));
         }
         if (texture != 0) try minecraft.textures(gpa, ctx, dir, s.pack.images, s.pack.materials, texture);
         const ids = try gpa.alloc(u32, s.pack.cells.len);

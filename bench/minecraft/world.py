@@ -98,6 +98,18 @@ TINT = {"spruce_leaves": np.array([.38, .6, .38]), "birch_leaves": np.array([.5,
 GLOW = {"torch": 14, "wall_torch": 14, "lantern": 15, "glowstone": 15, "sea_lantern": 15, "shroomlight": 15, "lava": 15, "fire": 15, "campfire": 15, "jack_o_lantern": 15, "redstone_torch": 7, "magma_block": 3, "glow_lichen": 7, "end_rod": 14, "soul_lantern": 10}
 
 
+def bends(name, image):
+    """Was Licht bricht: (je Einheit übrig rgb, Brechungsindex), sonst None. Die Farbe kommt aus der Textur"""
+    index = {"ice": 1.31, "frosted_ice": 1.31, "slime_block": 1.4, "honey_block": 1.5}.get(name, 1.5 if name.endswith(("glass", "glass_pane")) else 0)
+    if index == 0: return None
+    if name in ("glass", "glass_pane"): return .95, .98, .97, index
+    c, a = image[..., :3].reshape(-1, 3), image[..., 3].reshape(-1)
+    c = ((c * a[:, None]).sum(0) / max(a.sum(), 1e-6)) ** 2.2
+    c = .97 * (c / max(c.max(), 1e-4)) ** (.35 if index == 1.31 else .7) * min(c.max() * 6, 1)
+    if name.endswith("pane"): c = c ** 4  # 2/16 dick und doch sichtlich gefärbt
+    return *np.maximum(c, 1e-4).tolist(), index
+
+
 class Shapes:
     def __init__(s, pack):
         s.pack, s.materials, s.textures, s.images, s.cells, s.done = pack, {}, {}, [], {}, {}
@@ -108,8 +120,8 @@ class Shapes:
             s.textures[k] = len(s.images); s.images.append(s.pack.texture(name, tint, full))
         return s.textures[k]
 
-    def material(s, side, top, bottom, kind=0, glow=0.0):
-        k = (side, top, bottom, kind, glow)
+    def material(s, side, top, bottom, kind=0, glow=0.0, clear=(0.0, 0.0, 0.0, 0.0)):
+        k = (side, top, bottom, kind, glow, clear)
         if k not in s.materials:
             s.materials[k] = len(s.materials) + 1
         return s.materials[k]
@@ -117,8 +129,8 @@ class Shapes:
     def far(s, m):
         """Derselbe Stoff für einen vollen Würfel"""
         if m == 0: return 0
-        *ids, kind, glow = list(s.materials)[m - 1]
-        if kind == 1: return m
+        *ids, kind, glow, clear = list(s.materials)[m - 1]
+        if kind != 0: return m
         names = list(s.textures)
         holes = lambda i: (s.images[i][0][..., 3] < .1).any() and len(names[i]) == 2
         return s.material(*[s.tex(names[i][0], np.array(names[i][1]), True) if holes(i) else i for i in ids], kind, glow)
@@ -151,8 +163,9 @@ class Shapes:
                 side = next((f[k] for k in ("north", "south", "east", "west") if k in f), any_)
                 names = [look(q["texture"]) for q in (side, f.get("up", side), f.get("down", side))]
                 ids = [s.tex(n, tint(q)) for n, q in zip(names, (side, f.get("up", side), f.get("down", side)))]
-                m = s.material(*ids, 0, glow)
-                alpha = [np.asarray(s.images[i][0][2::4, 2::4, 3]) > .1 for i in ids]
+                glass = bends(name, s.images[ids[0]][0])
+                m = s.material(*ids, 3, glow, glass) if glass else s.material(*ids, 0, glow)
+                alpha = [np.asarray(s.images[i][0][2::4, 2::4, 3]) > .1 for i in ids] if not glass else [np.ones((16, 16), bool)] * 3
                 lo, hi = np.array(e["from"], float), np.array(e["to"], float)
                 if "rotation" in e and abs(e["rotation"].get("angle", 0)) == 45:  # gekreuzte Pflanzen
                     for y in range(max(0, int(lo[1])), min(16, int(np.ceil(hi[1])))):
@@ -167,7 +180,7 @@ class Shapes:
                 box = (x >= a0[0]) & (x < a1[0]) & (y >= a0[1]) & (y < a1[1]) & (z >= a0[2]) & (z < a1[2])
                 if not all(q.all() for q in alpha):  # Löcher: nur die Haut, wo die Textur deckt
                     skin = ((x == a0[0]) | (x == a1[0] - 1)) & alpha[0][15 - y, z] | ((z == a0[2]) | (z == a1[2] - 1)) & alpha[0][15 - y, x]
-                    if a1[1] - a0[1] <= 2 or name.endswith("leaves") or "glass" in name: skin |= ((y == a0[1]) | (y == a1[1] - 1)) & alpha[1][z, x]
+                    if a1[1] - a0[1] <= 2 or name.endswith("leaves"): skin |= ((y == a0[1]) | (y == a1[1] - 1)) & alpha[1][z, x]
                     box &= skin
                 part[box] = m
             for _ in range(a.get("x", 0) // 90): part = np.rot90(part, 1, (1, 0))
@@ -221,7 +234,7 @@ if __name__ == "__main__":
         for c, m, h in s.images:
             c = np.concatenate([c[..., :3], h[..., None]], 2)
             w((c * 255 + .5).clip(0, 255), "u1"); w((m * 255 + .5).clip(0, 255), "u1")
-        for a, b, c, kind, glow in s.materials: w([a, b, c, kind], "<u4"); w([glow], "<f4")
+        for a, b, c, kind, glow, clear in s.materials: w([a, b, c, kind], "<u4"); w([glow, *clear], "<f4")
         for v in s.cells: f.write(v)
         for *a, light, col in states: w(a, "<u2"); w([light, *col], "<f4")
     print(f"{len(states)} Blockzustände, {len(s.cells)} Zellen, {own} Stoffe mit {used} Texturen in der Welt, {len(s.materials)} mit {len(s.images)} geladen")

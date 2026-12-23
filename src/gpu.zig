@@ -113,7 +113,6 @@ pub const flag_accumulate = 2;
 pub const flag_no_seed = 4; // Historie nicht aus dem Lichtcache vorbelegen
 pub const flag_reset = 8;
 pub const flag_no_aa = 16;
-pub const flag_glass = 32; // Sonne wird von Glas gefärbt
 
 pub const Program = enum(u32) { render, filter, resolve, shrink, blur, meter, finish };
 const program_count = @typeInfo(Program).@"enum".field_names.len;

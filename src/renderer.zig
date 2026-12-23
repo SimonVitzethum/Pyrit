@@ -293,8 +293,7 @@ pub const Renderer = struct {
         p.cache_history = if (r.settle != 0) 8 else 64;
         p.flags = @as(u32, if (s.flags & no_restir == 0 and !r.lights_changed) gpu.flag_restir else 0) |
             @as(u32, if (r.fresh or s.flags & reset != 0) gpu.flag_reset else 0) |
-            @as(u32, if (s.flags & no_aa != 0) gpu.flag_no_aa else 0) |
-            @as(u32, if (r.g.kernel & 4 != 0) gpu.flag_glass else 0);
+            @as(u32, if (s.flags & no_aa != 0) gpu.flag_no_aa else 0);
         const k = p.frame & 1;
         var passes: [Gpu.max_launches]gpu.Pass = undefined;
         var n: usize = 0;

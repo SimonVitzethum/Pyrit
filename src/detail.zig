@@ -12,7 +12,7 @@ pub const Look = extern struct {
     emission: f32 = 0,
 
     pub fn clear(l: Look) bool {
-        return l.kind == 1;
+        return l.kind == 1 or l.kind == 3;
     }
 };
 /// Einzelnes Dreieck mit eigener Farbe; `material` != 0 gilt statt ihrer
