@@ -441,6 +441,12 @@ pub const Stream = struct {
             l.waiting = st.waiting != 0;
             return !l.waiting;
         }
+        /// Zeigt eine Änderung sofort, auch mitten im Nachladen
+        pub fn show(l: *Loader, ms: f64) !void {
+            var st: p.CommitStats = undefined;
+            try check(p.pyr_commit_within(l.s.ctx, @floatCast(ms), 1, &st));
+            l.waiting = l.waiting or st.waiting != 0;
+        }
         pub fn stop(l: *Loader) void {
             if (l.thread) |t| t.join();
             l.thread = null;

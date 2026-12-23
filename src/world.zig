@@ -987,7 +987,7 @@ pub const World = struct {
     pub const Changed = struct { scene: bool = false, lights: bool = false, stats: CommitStats = .{} };
 
     /// Arbeitet höchstens etwa `ms` Millisekunden (null: bis zum Ende) und schaltet die Szene um,
-    /// wenn alles fertig ist, mit `show` in jedem Fall. Bis dahin bleibt die alte sichtbar.
+    /// wenn alles fertig ist, mit `show` in diesem oder dem nächsten Aufruf. Bis dahin bleibt die alte sichtbar.
     /// Zuletzt Geändertes kommt zuerst dran.
     ///
     /// Reicht der Speicher nicht, gibt es danach keine sichtbare Szene, aber der
@@ -1033,14 +1033,14 @@ pub const World = struct {
         }
         if (w.instances_dirty.items.len != 0 or w.stale or !w.ready) {
             const refit = w.scene.handle != 0 and w.slots.end <= w.built and w.stray < stray_limit;
-            if (!all and w.ready and w.live != 0 and !refit) {
+            if (ms != null and w.ready and w.live != 0 and !refit) {
                 // Der Neubau dauert länger als eine Scheibe: nebenher, die alte bleibt solange
                 try w.spread();
                 try w.uploadInstances();
                 if (w.g.buildInstances(&w.next, w.instances_gpu.ptr, w.built, false, false)) {
                     w.stale = false;
                     w.retired_next = w.retired.items.len;
-                    out.stats.waiting = 1;
+                    out.stats.waiting += 1;
                     return out;
                 } else |_| {} // zu wenig Speicher für beide
             }

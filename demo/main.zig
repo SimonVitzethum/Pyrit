@@ -202,7 +202,10 @@ fn sorted(v: []f64) Stats {
 }
 
 fn bench(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options) !void {
-    if (w.stream != null) try journey(gpa, ctx, w, o) else try tour(gpa, ctx, w, o, "Rundflug");
+    if (w.stream != null) {
+        try journey(gpa, ctx, w, o, false);
+        try journey(gpa, ctx, w, o, true);
+    } else try tour(gpa, ctx, w, o, "Rundflug");
     const mid: [2]f32 = if (w.stream) |s| blk: {
         const q = s.square.?[0];
         break :blk .{ @floatFromInt(q.lo[0] + 256), @floatFromInt(q.lo[1] + 256) };
@@ -229,8 +232,9 @@ fn bench(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options) 
     if (w.stream == null) try tour(gpa, ctx, w, o, "Rundflug nach 400 Änderungen");
 }
 
-/// Flug über Land mit Nachladen: 10 s bei 160 Bildern und 40 Blöcken je Sekunde
-fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options) !void {
+/// Flug über Land mit Nachladen: 10 s bei 160 Bildern und 40 Blöcken je Sekunde; mit `edit`
+/// geht es weiter und alle 20 Bilder fehlt ein Block mehr
+fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options, edit: bool) !void {
     const frames = @max(o.frames, 1600);
     const pictures = try gpa.alloc(f64, frames);
     defer gpa.free(pictures);
@@ -238,10 +242,12 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
     defer gpa.free(whole);
     var loads: std.ArrayList(f64) = .empty;
     defer loads.deinit(gpa);
+    var edits: std.ArrayList(f64) = .empty;
+    defer edits.deinit(gpa);
     var slow = [2]u32{ 0, 0 };
     var most: f64 = 0;
     for (pictures, whole, 0..) |*t, *a, i| {
-        const cam = overland(w, @as(f32, @floatFromInt(i)) * 0.25);
+        const cam = overland(w, @as(f32, @floatFromInt(if (edit) frames + i else i)) * 0.25);
         const start = now();
         var s: p.RenderStats = undefined;
         try check(p.pyr_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 160), &s));
@@ -249,6 +255,14 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
         const before = now();
         // was das Bild von 6,25 ms übrig ließ
         const shows = try loader.follow(cam.eye[0], cam.eye[2], std.math.clamp(6.25 - 1.0 - (before - start), 0.5, 4));
+        if (edit and i % 20 == 0) {
+            const t0 = now();
+            const x = cam.eye[0] + cam.forward[0] * 40;
+            const z = cam.eye[2] + cam.forward[2] * 40;
+            try w.setBlock(.{ @intFromFloat(x), @intFromFloat(w.height(x, z) - 1), @intFromFloat(z) }, false);
+            try loader.show(1);
+            try edits.append(gpa, now() - t0);
+        }
         a.* = now() - start;
         if (shows) try loads.append(gpa, now() - before);
         most = @max(most, now() - before);
@@ -258,6 +272,10 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
     }
     while (loader.thread != null or loader.next != null or loader.waiting) _ = try loader.follow(loader.at[0], loader.at[1], 100);
     const f = sorted(pictures);
+    if (edit) {
+        const e = sorted(edits.items);
+        print("Mit {d} Änderungen im Flug: je Block Median {d:.2} ms, max {d:.2} ms\n  ", .{ e.v.len, e.at(0.5), e.at(1) });
+    }
     print("Flug {d}x{d}, {d} Bilder: Mittel {d:.2} ms ({d:.0} FPS), p99 {d:.2}, max {d:.2} ms, {d} über 6,25 ms\n", .{ o.width, o.height, frames, f.mean(), 1000 / f.mean(), f.at(0.99), f.at(1), slow[0] });
     const g = sorted(whole);
     print("  mit Nachladen: Mittel {d:.2} ms, p99 {d:.2}, max {d:.2} ms, {d} über 6,25 ms\n", .{ g.mean(), g.at(0.99), g.at(1), slow[1] });
@@ -372,7 +390,7 @@ fn interactive(ctx: *p.Context, world: *worldm.World) !void {
                     } else true;
                     if (inside) try world.setBlock(at, true);
                 }
-                try check(p.pyr_commit(ctx, null));
+                if (world.stream != null) try loader.show(3) else try check(p.pyr_commit(ctx, null));
             }
             W.remove = false;
             W.place = false;

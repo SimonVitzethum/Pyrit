@@ -175,7 +175,8 @@ int pyr_set_fog(PyrContext *ctx, float density, float base_height, float half_he
 int pyr_commit(PyrContext *ctx, PyrCommitStats *stats);
 /* The same in slices beside rendering: works for about `ms` milliseconds, latest changes first.
  * The old scene stays visible until stats->waiting is 0, or with show != 0 (after an edit by
- * the player) switches to whatever is ready; sections still waiting then look as before. */
+ * the player) switches to whatever is ready, in this call or the next one; sections still
+ * waiting then look as before. Call it again until nothing waits. */
 int pyr_commit_within(PyrContext *ctx, float ms, int show, PyrCommitStats *stats);
 int pyr_render(PyrContext *ctx, const PyrCamera *camera, const PyrSettings *settings,
                PyrRenderStats *stats);                                  /* settings, stats may be NULL */
