@@ -175,6 +175,7 @@ pub const Gpu = struct {
     out: cuda.CUstream = null, // holt fertige Bilder ab
     order: [2]cuda.CUevent = @splat(null), // Instanzen liegen bereit; neue Szene fertig
     chore: Chore = .{},
+    scene_ms: f64 = 0, // so lange dauerte die letzte Szene, die nebenher entstand
     chore_events: [2]cuda.CUevent = @splat(null),
     chore_state: enum { free, open, running } = .free,
     drawing: bool = false, // zwischen `submit` und `finish`
@@ -796,6 +797,11 @@ pub const Gpu = struct {
     /// Ist die Szene fertig, die nebenher entsteht?
     pub fn sceneDone(g: *Gpu) bool {
         return g.cu.cuEventQuery(g.order[1]) == 0;
+    }
+    /// Merkt sich, wie lange sie gebraucht hat, wenn sie schon fertig ist.
+    pub fn sceneTime(g: *Gpu) void {
+        var ms: f32 = 0;
+        if (g.sceneDone() and g.cu.cuEventElapsedTime(&ms, g.order[0], g.order[1]) == 0) g.scene_ms = ms;
     }
     /// Das nächste Bild wartet auf sie, die CPU nicht.
     pub fn awaitScene(g: *Gpu) Error!void {

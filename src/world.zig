@@ -33,6 +33,8 @@ pub const Error = error{ OutOfMemory, OutOfVideoMemory, Full, Gpu, NoDevice, Inv
 /// Szenenstruktur nur angepasst
 const spare_section = 16;
 const spare_scene = 256;
+/// Fertige Dreiecke zeigen kostet einen Neubau der Szene: höchstens jede so vielte Millisekunde geht dafür drauf
+const show_share = 60;
 /// Das Anpassen lässt Hüllen wachsen, wenn Plätze wandern; sehr viel schlechter als ein
 /// Neubau wird die Struktur, wenn sie quer durch die Welt springen. Ab dieser Summe wird
 /// neu gebaut: ein neu vergebener Platz zählt `stray_slot`, eine bewegte Instanz 1.
@@ -1505,6 +1507,7 @@ pub const World = struct {
                 out.stats.waiting = 1;
                 return out;
             }
+            w.g.sceneTime();
             try w.g.awaitScene();
             w.g.freeAccel(&w.scene);
             w.scene = w.next;
@@ -1535,7 +1538,7 @@ pub const World = struct {
         out.stats.waiting = @intCast(w.dirty.items.len + w.near_queue.items.len + w.distant_queue.items.len - w.distant_done);
         w.settle(end);
         // Was um die Kamera schon als Dreiecke da ist, hilft gleich, nicht erst, wenn alles da ist
-        const part = w.following and ms != null and now() - w.near_shown > 50;
+        const part = w.following and ms != null and now() - w.near_shown > @max(50, show_share * w.g.scene_ms);
         if (part) try w.hideOld();
         if (out.stats.waiting != 0 and !show and !part) {
             w.sweep(end) catch w.endSweep(); // kein Platz für die Kopie: später
