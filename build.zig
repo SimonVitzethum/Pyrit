@@ -10,7 +10,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "debug, safe, fast (Vorgabe) oder small") orelse .fast;
 
     // PTX ist von Hand geschrieben, der C-Präprozessor löst nur die Makros auf
-    const ptx = Ptx{ .rays = expand(b, &.{"-DRAYS"}, "rays.ptx"), .textured = expand(b, &.{ "-DRAYS", "-DTEXTURES" }, "textured.ptx"), .image = expand(b, &.{"-DIMAGE"}, "image.ptx"), .field = preprocess(b, "src/field.ptx.S", &.{}, "field.ptx") };
+    const ptx = Ptx{ .rays = .{ expand(b, &.{"-DRAYS"}, "rays.ptx"), expand(b, &.{ "-DRAYS", "-DTEXTURES" }, "rays_textures.ptx"), expand(b, &.{ "-DRAYS", "-DMOVERS" }, "rays_movers.ptx"), expand(b, &.{ "-DRAYS", "-DTEXTURES", "-DMOVERS" }, "rays_textures_movers.ptx") }, .image = expand(b, &.{"-DIMAGE"}, "image.ptx"), .field = preprocess(b, "src/field.ptx.S", &.{}, "field.ptx") };
 
     const lib = module(b, "src/root.zig", target, optimize, ptx, null);
     b.installArtifact(b.addLibrary(.{ .name = "pyrit", .root_module = lib, .linkage = .static }));
@@ -38,7 +38,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-test", "Tests auf der GPU").dependOn(&b.addRunArtifact(gpu).step);
 }
 
-const Ptx = struct { rays: std.Build.LazyPath, textured: std.Build.LazyPath, image: std.Build.LazyPath, field: std.Build.LazyPath };
+const Ptx = struct { rays: [4]std.Build.LazyPath, image: std.Build.LazyPath, field: std.Build.LazyPath };
 
 fn expand(b: *std.Build, defines: []const []const u8, name: []const u8) std.Build.LazyPath {
     return preprocess(b, "src/pyrit.ptx.S", defines, name);
@@ -54,8 +54,7 @@ fn preprocess(b: *std.Build, file: []const u8, defines: []const []const u8, name
 fn module(b: *std.Build, path: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, ptx: Ptx, pyrit: ?*std.Build.Module) *std.Build.Module {
     const m = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize, .link_libc = true });
     if (pyrit) |p| m.addImport("pyrit", p) else {
-        m.addAnonymousImport("rays_ptx", .{ .root_source_file = ptx.rays });
-        m.addAnonymousImport("textured_ptx", .{ .root_source_file = ptx.textured });
+        for (ptx.rays, 0..) |p, i| m.addAnonymousImport(b.fmt("rays{d}_ptx", .{i}), .{ .root_source_file = p });
         m.addAnonymousImport("image_ptx", .{ .root_source_file = ptx.image });
         m.addAnonymousImport("field_ptx", .{ .root_source_file = ptx.field });
     }

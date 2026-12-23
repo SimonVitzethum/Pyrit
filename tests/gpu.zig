@@ -89,6 +89,7 @@ pub fn main() !void {
     try shapes();
     try rounds();
     try meshes();
+    try moving();
     try reference();
     p.pyr_destroy(ctx);
     if (failed) std.process.exit(1);
@@ -751,6 +752,50 @@ fn meshes() !void {
         differs += @intFromBool(@abs(@as(i32, x[1]) - a[0][1]) > 4);
     }
     report("schiefe Instanz wie vorverformtes Netz", wrong < w * h / 300 and differs > w * h / 50 and busy == 2, "{d} von {d} Objektpixeln weichen ab", .{ wrong, differs });
+}
+
+/// Was sich dreht, wandert und die Haltung wechselt, muss aussehen wie dasselbe im Stillstand
+fn moving() !void {
+    var soup: std.ArrayList([3]f32) = .empty;
+    defer soup.deinit(std.heap.c_allocator);
+    try sphere(&soup, null);
+    var poses: [2]u32 = undefined;
+    const facets = try std.heap.c_allocator.alloc(p.Facet, soup.items.len / 3);
+    defer std.heap.c_allocator.free(facets);
+    for (&poses, 0..) |*m, k| {
+        for (facets, 0..) |*f, i| {
+            f.* = .{ .position = soup.items[3 * i ..][0..3].*, .color = if (i / 8 % 2 == 0) .{ 0.7, 0.1, 0.1 } else .{ 0.1, 0.2, 0.7 }, .material = 0 };
+            for (&f.position) |*v| v[0] *= 1 + 0.05 * @as(f32, @floatFromInt(k)); // zweite Haltung: breiter
+        }
+        ok(p.pyr_create_facet_mesh(ctx, facets.ptr, @intCast(facets.len), m));
+    }
+    const cam = look(.{ 24, 22, 14 }, .{ 30, 16, 30 });
+    var still: [w * h][4]u8 = undefined;
+    for ([_]bool{ false, true }) |moves| for (0..64) |i| {
+        const back = if (moves) @as(f32, @floatFromInt(63 - i)) else 0;
+        const angle = 0.02 * back;
+        const s = 5 * @sin(angle);
+        const c = 5 * @cos(angle);
+        const list = [2]p.Mover{
+            .{ .mesh = poses[if (moves) (63 - i) / 3 % 2 else 0], .id = 7, .transform = .{ c, 0, s, 30 - 0.07 * back, 0, 5, 0, 16, -s, 0, c, 30 } },
+            .{ .mesh = poses[1], .id = 0, .transform = .{ 1, 0, 0, 24, 0, 1, 0, 18, 0, 0, 1, 30 } },
+        };
+        // auch in anderer Reihenfolge ist es dasselbe
+        ok(p.pyr_set_movers(ctx, if (i % 2 == 0) &list else &.{ list[1], list[0] }, 2));
+        ok(p.pyr_render(ctx, &cam, &.{ .flags = if (i == 0) 6 else 4, .glow = 0 }, null));
+        if (i == 63) ok(p.pyr_read_image(ctx, @ptrCast(if (moves) &img else &still), @sizeOf(@TypeOf(img))));
+    };
+    const busy = p.pyr_destroy_mesh(ctx, poses[0]);
+    ok(p.pyr_set_movers(ctx, null, 0));
+    ok(p.pyr_destroy_mesh(ctx, poses[0]));
+    ok(p.pyr_destroy_mesh(ctx, poses[1]));
+    var wrong: usize = 0;
+    var seen: usize = 0;
+    for (still, img) |x, y| {
+        wrong += @intFromBool(@abs(@as(i32, x[0]) - y[0]) > 24 or @abs(@as(i32, x[2]) - y[2]) > 24);
+        seen += @intFromBool(@abs(@as(i32, x[0]) - x[2]) > 24);
+    }
+    report("Bewegtes so scharf wie Stehendes", wrong < seen / 25 and seen > w * h / 50 and busy == 2, "{d} von {d} Objektpunkten anders", .{ wrong, seen });
 }
 
 fn reference() !void {

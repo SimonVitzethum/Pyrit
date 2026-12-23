@@ -133,7 +133,24 @@ pub const max_level = 10;
 /// Vorgegebenes Netz einer Zelle in [0, 1]^3; `mesh.smooth` liegt schon auf der GPU
 const Shape = struct { mesh: mesher.Mesh, clear: bool, handle: u32, hash: u64 };
 
-const FreeMesh = struct { geometry: Geometry, mask: u32, instances: u32 = 0 };
+const FreeMesh = struct { geometry: Geometry, mask: u32, instances: u32 = 0, moving: bool = false, corners: gpu.Ptr = 0, count: u32 = 0, box: [2][3]f32 = .{ @splat(0), @splat(0) } };
+/// Liegt so auch auf der GPU: mit `corners` (Dreiecke der vorigen Haltung) bildet `matrix` sie in die
+/// Welt des vorigen Bildes ab, ohne den jetzigen Ort in der Welt.
+const Motion = extern struct { matrix: [12]f32, corners: gpu.Ptr, before: u32, pad: u32 = 0 };
+/// Etwas Bewegtes; an `id` erkennt Pyrit es im nächsten Bild wieder
+pub const Mover = extern struct { mesh: u32, id: u32, transform: [12]f32 };
+const most_movers = 1 << 24;
+const Movers = struct {
+    instances: std.ArrayList(optix.Instance) = .empty,
+    motion: std.ArrayList(Motion) = .empty,
+    last: std.ArrayList(struct { transform: [12]f32 = @splat(0), stamp: u32 = 0, mesh: u32 = 0, corners: gpu.Ptr = 0, index: u32 = 0 }) = .empty, // nach Nummer
+    meshes: std.ArrayList(u32) = .empty, // die darin vorkommen
+    stamp: u32 = 1,
+    instances_gpu: gpu.Buffer = .{},
+    motion_gpu: gpu.Buffer = .{},
+    accel: gpu.Buffer = .{},
+    accel_handle: u64 = 0,
+};
 
 pub const World = struct {
     gpa: Allocator,
@@ -203,6 +220,7 @@ pub const World = struct {
     distant_done: usize = 0, // so viele davon sind schon gebaut
     distant_triangles: usize = 0,
 
+    movers: Movers = .{},
     field: ?fieldm.Field = null,
     following: bool = false, // der Ausschnitt gehört `follow`
     covered: bool = false,
@@ -259,7 +277,10 @@ pub const World = struct {
             for (&c.shared) |*x| w.g.freeAccel(&x.accel);
             if (c.small) |m| gpa.free(m);
         }
-        for (w.meshes.items) |*m| if (m.*) |*x| w.g.freeAccel(&x.geometry.accel);
+        for (w.meshes.items) |*m| if (m.*) |*x| {
+            w.g.freeAccel(&x.geometry.accel);
+            w.g.free(&x.corners);
+        };
         var far = w.distant.valueIterator();
         while (far.next()) |d| for (&d.geometry) |*x| w.g.freeAccel(&x.accel);
         w.distant.deinit(gpa);
@@ -268,7 +289,8 @@ pub const World = struct {
         w.g.freeAccel(&w.next);
         w.g.freeAccel(&w.scene);
         for ([_]*gpu.Growing{ &w.attributes_gpu, &w.smooth_gpu }) |b| b.deinit(w.g);
-        for ([_]*gpu.Buffer{ &w.dag_gpu, &w.nodes_gpu, &w.instances_gpu, &w.lights_gpu, &w.grid_gpu }) |b| b.deinit(w.g);
+        inline for (.{ "instances", "motion", "last", "meshes" }) |f| @field(w.movers, f).deinit(gpa);
+        for ([_]*gpu.Buffer{ &w.movers.instances_gpu, &w.movers.motion_gpu, &w.movers.accel, &w.dag_gpu, &w.nodes_gpu, &w.instances_gpu, &w.lights_gpu, &w.grid_gpu }) |b| b.deinit(w.g);
         gpa.free(w.sections);
         w.endSweep();
         w.dag.deinit();
@@ -883,6 +905,15 @@ pub const World = struct {
         };
         for (w.mesh.attributes.items) |*a| a.material |= mesher.placed;
         w.meshes.items[i] = .{ .geometry = try w.upload(&w.mesh), .mask = mask }; // bei Fehler bleibt der Platz leer
+        if (w.mesh.len() != 0) {
+            var low: @Vector(3, f32) = @splat(std.math.inf(f32));
+            var high = -low;
+            for (w.mesh.triangles.items) |t| for (t) |v| {
+                low = @min(low, @as(@Vector(3, f32), v));
+                high = @max(high, @as(@Vector(3, f32), v));
+            };
+            w.meshes.items[i].?.box = .{ low, high };
+        }
         return @intCast(i);
     }
 
@@ -893,8 +924,10 @@ pub const World = struct {
 
     pub fn destroyMesh(w: *World, i: u32) Error!void {
         const m = try w.getMesh(i);
+        if (m.moving) return invalid("Netz {d} bewegt sich noch", .{i});
         if (m.instances != 0) return invalid("Netz {d} hat noch {d} Instanzen", .{ i, m.instances });
         try w.retired.append(w.gpa, m.geometry); // die alte Szene zeigt noch darauf
+        w.g.free(&m.corners);
         w.meshes.items[i] = null;
     }
 
@@ -954,6 +987,108 @@ pub const World = struct {
         }
         try w.instances_dirty.append(w.gpa, r);
         try w.slots.give(w.gpa, r);
+    }
+
+    // ------------------------------------------------------------ Bewegtes
+
+    /// Ein Netz aus Flächen, die ihre Farbe selbst tragen können
+    pub fn createFacetMesh(w: *World, facets: []const detail.Facet) Error!u32 {
+        const mesh = &w.mesh;
+        mesh.clear();
+        for (facets) |f| {
+            if (f.material > dagm.max_material) return invalid("Material {d} > {d}", .{ f.material, dagm.max_material });
+            if (f.material != 0 and w.clear[f.material]) return invalid("Wasser braucht ein eigenes Netz", .{});
+            const n = mesh.len();
+            try mesh.add(w.gpa, f.position, @intCast(f.material));
+            if (mesh.len() == n or f.material != 0) continue;
+            const a = &mesh.attributes.items[n];
+            a.material = mesher.own_color;
+            a.index = mesher.packColor(f.color);
+        }
+        if (mesh.len() == 0) return invalid("Netz ohne Fläche", .{});
+        const bytes = std.mem.sliceAsBytes(mesh.triangles.items);
+        var corners = try w.g.alloc(bytes.len);
+        errdefer w.g.free(&corners);
+        try w.g.write(corners, bytes);
+        const count: u32 = @intCast(mesh.len());
+        const i = try w.addMesh(mesh_mask[0]);
+        w.meshes.items[i].?.corners = corners;
+        w.meshes.items[i].?.count = count;
+        return i;
+    }
+
+    /// Alles, was sich bewegt, für das nächste Bild; ersetzt das Vorige ganz. Es steht in einer
+    /// eigenen kleinen Szene, die jedes Mal neu entsteht: die große rührt das nicht an.
+    pub fn setMovers(w: *World, list: []const Mover) Error!void {
+        const m = &w.movers;
+        for (m.meshes.items) |i| if (w.meshes.items[i]) |*x| {
+            x.moving = false;
+        };
+        m.meshes.clearRetainingCapacity();
+        m.accel_handle = 0;
+        m.stamp +%= 1;
+        if (list.len == 0) return;
+        try w.g.enable(2);
+        try m.instances.resize(w.gpa, list.len);
+        try m.motion.resize(w.gpa, list.len + 1); // vorn der Quader um alles
+        var low: [3]f32 = @splat(std.math.inf(f32));
+        var high: [3]f32 = @splat(-std.math.inf(f32));
+        for (list, m.instances.items, m.motion.items[1..], 0..) |*x, *o, *d, index| {
+            const mesh = try w.getMesh(x.mesh);
+            if (mesh.geometry.hit != 0) return invalid("Bewegtes geht nur mit Dreiecken", .{});
+            if (!mesh.moving) {
+                try m.meshes.append(w.gpa, x.mesh);
+                mesh.moving = true;
+            }
+            if (x.id > most_movers) return invalid("Nummer {d} > {d}", .{ x.id, most_movers });
+            const t = &x.transform;
+            const c = [9]f32{ t[5] * t[10] - t[6] * t[9], t[2] * t[9] - t[1] * t[10], t[1] * t[6] - t[2] * t[5], t[6] * t[8] - t[4] * t[10], t[0] * t[10] - t[2] * t[8], t[2] * t[4] - t[0] * t[6], t[4] * t[9] - t[5] * t[8], t[1] * t[8] - t[0] * t[9], t[0] * t[5] - t[1] * t[4] };
+            const det = t[0] * c[0] + t[1] * c[3] + t[2] * c[6];
+            if (!(@abs(det) > 0) or !std.math.isFinite(det + t[3] + t[7] + t[11])) return invalid("Matrix ist nicht umkehrbar", .{});
+            o.* = .{ .transform = t.*, .instanceId = mesh.geometry.attributes.start, .sbtOffset = 0, .visibilityMask = mesh.mask, .traversableHandle = mesh.geometry.accel.handle };
+            for (&low, &high, 0..) |*a, *b, i| {
+                var middle = t[4 * i + 3];
+                var half: f32 = 0;
+                for (0..3) |j| {
+                    middle += t[4 * i + j] * 0.5 * (mesh.box[0][j] + mesh.box[1][j]);
+                    half += @abs(t[4 * i + j]) * 0.5 * (mesh.box[1][j] - mesh.box[0][j]);
+                }
+                half += 1e-5 * @abs(middle) + 1e-3;
+                a.* = @min(a.*, middle - half);
+                b.* = @max(b.*, middle + half);
+            }
+            if (x.id >= m.last.items.len) try m.last.appendNTimes(w.gpa, .{}, x.id + 1 - m.last.items.len);
+            const l = &m.last.items[x.id];
+            const known = l.stamp == m.stamp -% 1;
+            defer l.* = .{ .transform = t.*, .stamp = m.stamp, .mesh = x.mesh, .corners = mesh.corners, .index = @intCast(index) };
+            d.* = .{ .matrix = undefined, .corners = 0, .before = if (known) l.index + 1 else std.math.maxInt(u32) };
+            if (known and l.corners != 0) if (w.meshes.items[l.mesh]) |*b| if (b.corners == l.corners and b.count == mesh.count) {
+                // andere Haltung desselben Körpers: jedes Dreieck hat seinen eigenen Weg
+                if (!b.moving) {
+                    try m.meshes.append(w.gpa, l.mesh);
+                    b.moving = true;
+                }
+                d.matrix = l.transform;
+                d.corners = b.corners;
+                continue;
+            };
+            const old = if (known) &l.transform else t; // neu: steht
+            for (0..3) |i| {
+                var shift = old[4 * i + 3];
+                for (0..3) |j| {
+                    const v = (old[4 * i] * c[j] + old[4 * i + 1] * c[3 + j] + old[4 * i + 2] * c[6 + j]) / det;
+                    d.matrix[4 * i + j] = v;
+                    shift -= v * t[4 * j + 3];
+                }
+                d.matrix[4 * i + 3] = shift;
+            }
+        }
+        try m.instances_gpu.reserve(w.g, list.len * @sizeOf(optix.Instance));
+        m.motion.items[0] = .{ .matrix = .{ low[0], low[1], low[2], 0, high[0], high[1], high[2], 0, 0, 0, 0, 0 }, .corners = 0, .before = 0 };
+        try m.motion_gpu.reserve(w.g, m.motion.items.len * @sizeOf(Motion));
+        try w.g.write(m.instances_gpu.ptr, std.mem.sliceAsBytes(m.instances.items));
+        try w.g.write(m.motion_gpu.ptr, std.mem.sliceAsBytes(m.motion.items));
+        m.accel_handle = try w.g.buildFast(&m.accel, m.instances_gpu.ptr, list.len);
     }
 
     // ------------------------------------------------------------ Feld

@@ -14,6 +14,7 @@ comptime {
 }
 pub const Look = detail.Look;
 pub const Facet = detail.Facet;
+pub const Mover = worldm.Mover;
 pub const layer = @import("mesher.zig").layer;
 const renderer = @import("renderer.zig");
 const dag = @import("dag.zig");
@@ -175,7 +176,7 @@ pub export fn pyr_set_compressed_texture(c: *Context, index: u32, faces: u32, da
 fn setTexture(c: *Context, index: u32, faces: u32, data: []const u8) !void {
     try c.g.push();
     defer c.g.pop();
-    try c.g.useTextures();
+    try c.g.enable(1);
     try c.textures.ensureUnusedCapacity(gpa, 1);
     const x = try texture.load(&c.g, data);
     var new = x.images;
@@ -304,6 +305,17 @@ pub export fn pyr_create_mesh(c: *Context, positions: [*]const [3]f32, vertex_co
     if (indices == null and @as(u64, triangle_count) * 3 > vertex_count) return bad("zu wenige Eckpunkte");
     out.* = c.world.createMesh(positions[0..vertex_count], if (indices) |i| i[0 .. @as(usize, triangle_count) * 3] else null, if (normals) |n| n[0..vertex_count] else null, materials[0..triangle_count]) catch |e| return code(e);
     return 0;
+}
+pub export fn pyr_create_facet_mesh(c: *Context, facets: [*]const Facet, count: u32, out: *u32) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    out.* = c.world.createFacetMesh(facets[0..count]) catch |e| return code(e);
+    return 0;
+}
+pub export fn pyr_set_movers(c: *Context, movers: ?[*]const Mover, count: u32) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    return result(c.world.setMovers(if (movers) |m| m[0..count] else &.{}));
 }
 /// `segments` null: jeder Punkt eine Kugel
 fn roundArguments(points: [*]const [4]f32, point_count: u32, segments: ?[*]const u32, count: u32, materials: [*]const u16) ?struct { []const [4]f32, ?[]const u32, []const u16 } {

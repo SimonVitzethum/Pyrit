@@ -51,6 +51,7 @@ pub const Renderer = struct {
     image: gpu.Ptr = 0,
     accumulation: gpu.Ptr = 0,
     hdr: gpu.Ptr = 0,
+    mover_pixels: gpu.Ptr = 0,
     resolved: [2]gpu.Ptr = .{ 0, 0 },
     glow: [2]gpu.Ptr = .{ 0, 0 },
     meter: gpu.Ptr = 0,
@@ -97,6 +98,7 @@ pub const Renderer = struct {
         for (&r.shade) |*p| r.g.free(p);
         for (&r.resolved) |*p| r.g.free(p);
         for (&r.glow) |*p| r.g.free(p);
+        r.g.free(&r.mover_pixels);
         r.g.free(&r.hdr);
         r.g.free(&r.image);
         r.g.free(&r.accumulation);
@@ -116,6 +118,7 @@ pub const Renderer = struct {
         r.params.glow_width = (width + 7) / 8;
         r.params.glow_height = (height + 7) / 8;
         for (&r.glow) |*p| p.* = try r.g.allocZero(@as(usize, r.params.glow_width) * r.params.glow_height * 8);
+        r.mover_pixels = try r.g.allocZero(n * 24);
         r.hdr = try r.g.allocZero(n * 8);
         r.image = try r.g.allocZero(n * 4);
         r.params.width = width;
@@ -227,6 +230,10 @@ pub const Renderer = struct {
         p.v[3] = world.near_box[0][1];
         p.w[3] = world.near_box[1][0];
         p.sun[3] = world.near_box[1][1];
+        p.movers = world.movers.accel_handle;
+        p.mover_instances = world.movers.instances_gpu.ptr;
+        p.mover_motion = world.movers.motion_gpu.ptr;
+        p.mover_pixels = r.mover_pixels;
         p.instances = world.instances_gpu.ptr;
         p.lights = world.lights_gpu.ptr;
         p.light_count = world.light_count;

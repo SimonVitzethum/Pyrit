@@ -92,6 +92,10 @@ pub const Params = extern struct {
     field_lists: Ptr = 0,
     field_kinds: Ptr = 0,
     field_shapes: Ptr = 0,
+    movers: u64 = 0, // Bewegtes hat eine eigene Szene
+    mover_instances: Ptr = 0,
+    mover_motion: Ptr = 0, // je Instanz, wo ihre Punkte im vorigen Bild waren (world.Motion)
+    mover_pixels: Ptr = 0, // 2 x je Pixel, was sich dort bewegt (Instanz + 1; dieses und voriges Bild), dann die Orte von vorher
 };
 comptime {
     const at = struct {
@@ -99,7 +103,7 @@ comptime {
             return @offsetOf(Params, name);
         }
     }.f;
-    std.debug.assert(@sizeOf(Params) == 560);
+    std.debug.assert(@sizeOf(Params) == 592);
     std.debug.assert(at("width") == 120 and at("eye") == 160 and at("sun") == 288 and at("jitter") == 320);
     std.debug.assert(at("accumulation") == 328 and at("light_count") == 356 and at("sky") == 360 and at("noise") == 384);
     std.debug.assert(at("smooth") == 408 and at("time") == 416 and at("fog") == 432 and at("hdr") == 448 and at("glow_height") == 468 and at("meter") == 472 and at("shade") == 496 and at("field_records") == 512);
@@ -147,7 +151,7 @@ pub const Gpu = struct {
     pipeline: optix.Pipeline = null,
     sbt: optix.ShaderBindingTable = undefined,
     sbt_memory: Ptr = 0,
-    textured: bool = false,
+    kernel: u2 = 0, // Strahlkernel: 1 mit Texturen, 2 mit Bewegtem
     image_module: cuda.CUmodule = null,
     kernels: [program_count]cuda.CUfunction = @splat(null), // Bildfilter; [0] bleibt leer
     params: Ptr = 0,
@@ -307,12 +311,15 @@ pub const Gpu = struct {
 
     fn createPipeline(g: *Gpu) Error!void {
         try g.checkOx(g.ox.ft.optixDeviceContextCreate(g.context, &.{}, &g.optix_context), "");
-        try g.build(@embedFile("rays_ptx"));
+        try g.build(ray_kernels[0]);
     }
 
-    /// Wechselt auf den Strahlkernel mit Texturen; ohne sie ist der andere schneller.
-    pub fn useTextures(g: *Gpu) Error!void {
-        if (g.textured) return;
+    const ray_kernels = [4][]const u8{ @embedFile("rays0_ptx"), @embedFile("rays1_ptx"), @embedFile("rays2_ptx"), @embedFile("rays3_ptx") };
+    /// Wechselt auf einen Strahlkernel, der auch `what` kann (1 Texturen, 2 Bewegtes); wer es nicht
+    /// braucht, bleibt beim schnelleren.
+    pub fn enable(g: *Gpu, what: u2) Error!void {
+        const kernel = g.kernel | what;
+        if (g.kernel == kernel) return;
         try g.sync();
         var old = .{ g.pipeline, g.groups, g.module, g.sbt_memory, g.sbt };
         g.pipeline = null;
@@ -334,8 +341,8 @@ pub const Gpu = struct {
             std.mem.swap(Ptr, &g.sbt_memory, &old[3]);
             g.sbt = old[4];
         }
-        try g.build(@embedFile("textured_ptx"));
-        g.textured = true;
+        try g.build(ray_kernels[kernel]);
+        g.kernel = kernel;
     }
 
     fn build(g: *Gpu, ptx: []const u8) Error!void {
@@ -561,6 +568,20 @@ pub const Gpu = struct {
         try g.scratch.reserve(g, if (refit) size.tempUpdateSizeInBytes else size.tempSizeInBytes);
         try g.checkOx(ft.optixAccelBuild(g.optix_context, g.stream, &opt, &in, 1, g.scratch.ptr, g.scratch.capacity, a.memory, a.bytes, &a.handle, null, 0), "");
         if (wait) try g.sync();
+    }
+
+    /// Kleine Szene, die nur ein Bild lang gilt. Wartet nicht.
+    pub fn buildFast(g: *Gpu, out: *Buffer, memory: Ptr, count: usize) Error!u64 {
+        const ft = &g.ox.ft;
+        const opt = optix.AccelBuildOptions{ .buildFlags = optix.build_flag_prefer_fast_build };
+        const in = [1]optix.BuildInput{optix.BuildInput.instances(.{ .instances = memory, .numInstances = @intCast(count) })};
+        var size = optix.AccelBufferSizes{};
+        try g.checkOx(ft.optixAccelComputeMemoryUsage(g.optix_context, &opt, &in, 1, &size), "");
+        try out.reserve(g, size.outputSizeInBytes);
+        try g.scratch.reserve(g, size.tempSizeInBytes);
+        var handle: u64 = 0;
+        try g.checkOx(ft.optixAccelBuild(g.optix_context, g.stream, &opt, &in, 1, g.scratch.ptr, g.scratch.capacity, out.ptr, out.capacity, &handle, null, 0), "");
+        return handle;
     }
 
     pub fn freeAccel(g: *Gpu, a: *Accel) void {

@@ -23,6 +23,7 @@ test "Strukturen" {
     try same(c.PyrHit, p.Hit);
     try same(c.PyrLook, p.Look);
     try same(c.PyrFacet, p.Facet);
+    try same(c.PyrMover, p.Mover);
     try same(c.PyrCamera, p.Camera);
     try same(c.PyrSettings, p.Settings);
     try same(c.PyrRenderStats, p.RenderStats);

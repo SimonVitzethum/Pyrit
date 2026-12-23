@@ -221,6 +221,8 @@ pub const Land = struct {
     /// Alle Lichter der Welt nach Quadraten von `patch` Blöcken
     lamps: std.AutoHashMapUnmanaged([2]i32, std.ArrayList(p.Light)) = .empty,
     lit: ?[2]i32 = null,
+    soil: []bool = &.{}, // je Zelle: darauf läuft man, also kein Laub und kein Wasser
+    grounds: std.AutoHashMapUnmanaged([2]i32, *[256]i16) = .empty, // je Chunk
     changed: std.AutoArrayHashMapUnmanaged([3]i32, void) = .empty,
     ready_at: ?[3]i32 = null, // hier hat `prepare` nichts mehr zu tun
 
@@ -246,6 +248,16 @@ pub const Land = struct {
         for (s.pack.cells, ids) |v, *id| try check(p.pyr_create_cell(ctx, &v, id));
         try check(p.pyr_open_field(ctx, &.{ s.area.x * 512, 0, s.area.z * 512 }, &.{ edge * 512, tall, edge * 512 }, ids.ptr, @intCast(ids.len)));
         try s.fill(dir);
+        s.soil = try gpa.alloc(bool, s.t.parts.len);
+        for (s.soil, s.t.top, s.t.parts) |*o, top, parts| o.* = top and parts == 1;
+        var it = std.mem.splitScalar(u8, try regions.load(gpa, dir, "zustaende.txt"), '\n');
+        for (s.pack.states) |q| {
+            const name = it.next() orelse break;
+            for ([_][]const u8{ "leaves", "_log", "_stem", "mushroom_block", "bamboo" }) |bad| if (std.mem.indexOf(u8, name, bad) != null) {
+                s.soil[q.cell] = false;
+                s.soil[q.full] = false;
+            };
+        }
         return s;
     }
 
@@ -320,6 +332,23 @@ pub const Land = struct {
         const q = try s.chunk(.{ at[0] >> 4, at[2] >> 4 });
         return q[@intCast((at[0] & 15) + 16 * ((at[2] & 15) + 16 * at[1]))];
     }
+    /// Wie `height`, aber unter Bäumen und schnell
+    pub fn ground(s: *Land, at: [2]i32) !f32 {
+        const q = [2]i32{ at[0] >> 4, at[1] >> 4 };
+        const e = try s.grounds.getOrPut(s.gpa, q);
+        if (!e.found_existing) {
+            errdefer _ = s.grounds.remove(q);
+            const all = try s.chunk(q);
+            const h = try s.gpa.create([256]i16);
+            for (h, 0..) |*o, i| {
+                var y: usize = tall;
+                while (y != 0 and !s.soil[all[i + 256 * (y - 1)]]) y -= 1;
+                o.* = @intCast(y);
+            }
+            e.value_ptr.* = h;
+        }
+        return @floatFromInt(e.value_ptr.*[@intCast((at[0] & 15) + 16 * (at[1] & 15))]);
+    }
     pub fn height(s: *Land, x: f32, z: f32) f32 {
         var at = [3]i32{ @intFromFloat(@floor(x)), tall - 1, @intFromFloat(@floor(z)) };
         while (at[1] >= 0) : (at[1] -= 1) if (s.t.top[s.get(at) catch return 0]) return @floatFromInt(at[1] + 1);
@@ -362,6 +391,7 @@ pub const Land = struct {
     pub fn set(s: *Land, at: [3]i32, cell: u16) !void {
         if (at[1] < 0 or at[1] >= tall) return;
         (try s.chunk(.{ at[0] >> 4, at[2] >> 4 }))[@intCast((at[0] & 15) + 16 * ((at[2] & 15) + 16 * at[1]))] = cell;
+        if (s.grounds.fetchRemove(.{ at[0] >> 4, at[2] >> 4 })) |e| s.gpa.destroy(e.value);
         var z: i32 = -1;
         while (z <= 1) : (z += 1) {
             var y: i32 = -1;

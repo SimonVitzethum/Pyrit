@@ -23,6 +23,7 @@ const win = @import("window.zig");
 const worldm = @import("world.zig");
 const regions = @import("regions.zig");
 const landm = @import("land.zig");
+const herdm = @import("herd.zig");
 const check = worldm.check;
 const print = std.debug.print;
 
@@ -31,7 +32,7 @@ fn now() f64 {
     return @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).toNanoseconds())) / 1e6;
 }
 
-const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null, at: f32 = 0.75, view: ?[5]f32 = null, move: f32 = 0, region: i32 = 0, spin: bool = false, dump: ?[]const u8 = null, shapes: ?[]const u8 = null, minecraft: ?[]const u8 = null, texture: u32 = 512, speed: f32 = 40 };
+const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null, at: f32 = 0.75, view: ?[5]f32 = null, move: f32 = 0, region: i32 = 0, spin: bool = false, dump: ?[]const u8 = null, shapes: ?[]const u8 = null, minecraft: ?[]const u8 = null, texture: u32 = 512, speed: f32 = 40, turn: f32 = 0, beings: u32 = 0, reach: f32 = 256 };
 
 fn parse(args: []const [:0]const u8) !Options {
     var o = Options{};
@@ -76,6 +77,12 @@ fn parse(args: []const [:0]const u8) !Options {
             const n = try std.fmt.parseInt(u32, args[i], 10);
             landm.Land.window[0] = n;
             landm.Land.window[2] = n;
+        } else if (std.mem.eql(u8, a, "--turn")) {
+            o.turn = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, a, "--beings")) {
+            o.beings = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--reach")) {
+            o.reach = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, a, "--speed")) {
             o.speed = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, a, "--export")) {
@@ -124,12 +131,19 @@ pub fn main(init: std.process.Init) !void {
         try check(p.pyr_commit(ctx, &st));
         print("Umgebung als Dreiecke: {d:.0} ms\n", .{now() - t2});
     }
+    if (world.land) |l| if (o.beings != 0) {
+        const eye = if (o.view) |v| [3]f32{ v[0], 0, v[2] } else overland(&world, if (o.bench) 0 else o.at * 1000).eye;
+        const t2 = now();
+        herd = try .open(init.gpa, ctx, o.minecraft.?, l, o.beings, o.reach, eye);
+        print("{d} Wesen: {d:.0} ms\n", .{ o.beings, now() - t2 });
+    };
     print("Welt {d}x{d}x{d} Voxel, {d} Lichter: erzeugt in {d:.0} ms, auf der GPU in {d:.0} ms\n", .{ size[0] * 16, size[1] * 16, size[2] * 16, world.lights.items.len, t1 - t0, st.ms });
     print("HashDAG {d:.1} MB, {d} Abschnitte, {d} Dreiecke, {d} Instanzen, RT-Strukturen {d:.0} MB\n", .{ mb(st.dag_bytes), st.sections, st.triangles, st.instances, mb(st.gpu_bytes) });
     if (o.bench) try bench(init.gpa, ctx, &world, o);
     if (o.out) |path| try picture(init.gpa, ctx, &world, o, path);
     if (!o.bench and o.out == null) try interactive(ctx, &world);
 }
+var herd: ?herdm.Herd = null;
 /// Unterbefehle, die nur Dateien vorbereiten
 fn prepare(gpa: std.mem.Allocator, args: []const [:0]const u8) !bool {
     if (args.len == 6 and std.mem.eql(u8, args[1], "--scan")) {
@@ -261,6 +275,7 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
     var trace: f64 = 0;
     var slow = [2]u32{ 0, 0 };
     var lights: u32 = 0;
+    var alive: f64 = 0;
     const step = o.speed / 160;
     for (pictures, whole, 0..) |*t, *a, i| {
         const cam = overland(w, @as(f32, @floatFromInt(if (edit) frames + i else i)) * step); // liest Höhen, zählt nicht mit
@@ -268,8 +283,13 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
         const z = cam.eye[2] + cam.forward[2] * 40;
         const at = [3]i32{ @intFromFloat(x), @intFromFloat(w.height(x, z) - 1), @intFromFloat(z) };
         const start = now();
+        if (herd) |*h| {
+            try h.step(cam.eye, 1.0 / 160.0);
+            alive += now() - start;
+        }
         var s: p.RenderStats = undefined;
         try check(p.pyr_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 160), &s));
+        if (herd) |*h| try h.wait();
         t.* = s.trace_ms + s.filter_ms;
         trace += s.trace_ms;
         _ = try w.land.?.prepare(cam.eye); // ändert nichts Sichtbares
@@ -292,6 +312,7 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
         print("Mit {d} Änderungen im Flug: je Block Median {d:.2} ms, max {d:.2} ms\n  ", .{ e.v.len, e.at(0.5), e.at(1) });
     }
     print("Flug {d}x{d} mit {d} Blöcken/s, {d} Bilder: Mittel {d:.2} ms ({d:.0} FPS, Pfade {d:.2} ms), p99 {d:.2}, max {d:.2} ms, {d} über 6,25 ms\n", .{ o.width, o.height, o.speed, frames, f.mean(), 1000 / f.mean(), trace / @as(f64, @floatFromInt(frames)), f.at(0.99), f.at(1), slow[0] });
+    if (herd != null) print("  Wesen bewegen und übergeben: Mittel {d:.2} ms\n", .{alive / @as(f64, @floatFromInt(frames))});
     const g = sorted(whole);
     print("  mit allem auf der CPU: Mittel {d:.2} ms, p99 {d:.2}, max {d:.2} ms, {d} über 6,25 ms; {d} Mal andere Lichter\n", .{ g.mean(), g.at(0.99), g.at(1), slow[1], lights });
 }
@@ -304,6 +325,7 @@ fn tour(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options, n
     for (total, 0..) |*t, i| {
         var s: p.RenderStats = undefined;
         try check(p.pyr_render(ctx, &(if (o.spin) panorama(@as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(o.frames))) else flight(w, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(o.frames)))), &look(@as(f32, @floatFromInt(i)) / 60), &s));
+        if (herd) |*h| try h.wait();
         t.* = s.trace_ms + s.filter_ms;
         trace += s.trace_ms;
         slow += @intFromBool(t.* > 6.25);
@@ -322,12 +344,17 @@ fn picture(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
     }
     if (worldm.plain) print("Kamera {d},{d},{d},{d},{d},{d}\n", .{ cam.eye[0], cam.eye[1], cam.eye[2], cam.forward[0], cam.forward[1], cam.forward[2] });
     const goal: V3 = cam.eye;
+    const ahead = cam.forward;
     const side = worldm.norm(.{ -cam.forward[2], 0, cam.forward[0] });
     var ms: f64 = 0;
     for (0..o.frames) |i| {
         var s: p.RenderStats = undefined;
         cam.eye = goal - side * @as(V3, @splat(o.move * @as(f32, @floatFromInt(o.frames - 1 - i))));
+        const yaw = o.turn * @as(f32, @floatFromInt(o.frames - 1 - i));
+        cam.forward = .{ ahead[0] * @cos(yaw) - ahead[2] * @sin(yaw), ahead[1], ahead[0] * @sin(yaw) + ahead[2] * @cos(yaw) };
+        if (herd) |*h| try h.step(cam.eye, 1.0 / 160.0);
         try check(p.pyr_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 60), &s));
+        if (herd) |*h| try h.wait();
         ms += s.trace_ms + s.filter_ms;
     }
     print("{d} Bilder, Mittel {d:.2} ms\n", .{ o.frames, ms / @as(f64, @floatFromInt(o.frames)) });
@@ -419,7 +446,9 @@ fn interactive(ctx: *p.Context, world: *worldm.World) !void {
             W.blast = false;
         }
 
+        if (herd) |*h| try h.step(eye, dt);
         try check(p.pyr_render(ctx, &.{ .eye = eye, .forward = forward, .up = .{ 0, 1, 0 }, .fov_y = 1.1 }, &look(@floatCast((t - begin) / 1000)), null));
+        if (herd) |*h| try h.wait();
         const k = try win.acquireBuffer();
         const bytes = @as(usize, width) * height * 4;
         const out = W.mem[bytes * k ..][0..bytes];

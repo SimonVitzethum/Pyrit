@@ -29,6 +29,8 @@ No graphics API: Pyrit talks to CUDA and OptiX in the driver and hands back an i
 - **HashDAG storage.** Equal parts of the world are stored once. The demo world,
   8192 x 2048 x 8192 voxels, takes 54 MB.
 - **Edits at run time**, from single voxels to large boxes, plus moving meshes.
+- **Tens of thousands of moving bodies** (`pyr_set_movers`), animated by poses. History follows
+  every triangle of them, so they stay as sharp as what stands still.
 - **Lighting:** sun with soft shadow edges, sky from an environment map, point lights
   with reservoir sampling (ReSTIR DI), indirect light of any depth through a world-space
   light cache, water with reflection, refraction and waves, polished metal, height fog.

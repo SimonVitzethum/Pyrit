@@ -214,6 +214,23 @@ int pyr_add_instance(PyrContext *ctx, uint32_t mesh, const float transform[12], 
 int pyr_move_instance(PyrContext *ctx, uint32_t instance, const float transform[12]);
 int pyr_remove_instance(PyrContext *ctx, uint32_t instance);
 
+/* A mesh whose triangles carry their colour themselves (material 0) or a material, for
+ * example a body in one pose. */
+int pyr_create_facet_mesh(PyrContext *ctx, const PyrFacet *facets, uint32_t count, uint32_t *mesh);
+
+/* Everything that moves, tens of thousands of bodies: the whole list for the next picture, no
+ * pyr_commit needed. Pyrit recognises a body by its id (below 2^24, best small numbers): from
+ * where it was in the previous list it knows how each point moved, so that nothing smears.
+ * An animation is one mesh per pose; if both poses are facet meshes with the same number of
+ * triangles, each triangle goes its own way. Only triangle meshes, no water. They cannot be
+ * destroyed while this list or the one before it uses them. count 0: nothing moves. */
+typedef struct {
+    uint32_t mesh;
+    uint32_t id;
+    float transform[12];      /* 3 x 4, rows, mesh to world */
+} PyrMover;
+int pyr_set_movers(PyrContext *ctx, const PyrMover *movers, uint32_t count);
+
 /* Point lights. Each 16^3-cell region uses at most 31 of the lights that reach it. */
 int pyr_set_lights(PyrContext *ctx, const PyrLight *lights, uint32_t count);
 int pyr_set_sun(PyrContext *ctx, const float direction[3], const float color[3]);
