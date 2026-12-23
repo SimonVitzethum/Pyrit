@@ -85,6 +85,7 @@ pub const Driver = struct {
     cuMemMap: *const fn (CUdeviceptr, usize, usize, u64, u64) callconv(.c) CUresult,
     cuMemUnmap: *const fn (CUdeviceptr, usize) callconv(.c) CUresult,
     cuMemSetAccess: *const fn (CUdeviceptr, usize, *const Access, usize) callconv(.c) CUresult,
+    cuMemsetD8Async: *const fn (CUdeviceptr, u8, usize, CUstream) callconv(.c) CUresult,
     cuMemsetD8_v2: *const fn (CUdeviceptr, u8, usize) callconv(.c) CUresult,
     cuStreamCreate: *const fn (*CUstream, c_uint) callconv(.c) CUresult,
     cuStreamDestroy_v2: *const fn (CUstream) callconv(.c) CUresult,

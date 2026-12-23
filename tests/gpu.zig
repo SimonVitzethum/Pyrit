@@ -63,6 +63,17 @@ fn mismatch(cam: p.Camera) f64 {
 }
 
 pub fn main() !void {
+    if (std.c.getenv("NUR")) |_| { // schneller Durchlauf für die Arbeit an Glas und Teilchen
+        for ([_]*const fn () anyerror!void{ glass, particles, aura }) |f| {
+            var one: ?*p.Context = null;
+            ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &one));
+            ctx = one.?;
+            try f();
+            p.pyr_destroy(ctx);
+        }
+        if (failed) std.process.exit(1);
+        return;
+    }
     var none: ?*p.Context = null;
     if (p.pyr_create(&.{ .cells = .{ 0, 1, 1 }, .width = 1, .height = 1 }, &none) != 2) std.debug.panic("{s}", .{p.pyr_error()});
     var c: ?*p.Context = null;
@@ -103,6 +114,11 @@ pub fn main() !void {
     ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &c));
     ctx = c.?;
     try particles();
+    p.pyr_destroy(ctx);
+
+    ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &c));
+    ctx = c.?;
+    try aura();
     p.pyr_destroy(ctx);
     if (failed) std.process.exit(1);
 }
@@ -1159,6 +1175,62 @@ fn particles() !void {
     for (before, with) |a, b| wrong += @intFromBool(a != b);
     const refused = p.pyr_set_particles(ctx, &.{.{ .position = .{ 0, 0, 0 }, .size = 0 }}, 1);
     report("Teilchen", @abs(got[0] / want[0] - 1) < 0.03 and @abs(got[1] / want[1] - 1) < 0.03 and middle == 2 and left == 1 and right == 3 and wrong == 0 and refused == 2, "{d:.0} und {d:.0} Pixel statt {d:.0} und {d:.0}, Mitte {d}, Bild {d}/{d}, danach {d} anders", .{ got[0], got[1], want[0], want[1], middle, left, right, wrong });
+}
+
+/// Was Teilchen mit ihrer Umgebung tun: Schatten werfen, sie anleuchten, in Spiegeln und hinter Glas zu sehen sein
+fn aura() !void {
+    ok(p.pyr_set_material(ctx, 1, &.{ .color = .{ 0.6, 0.6, 0.6 } }));
+    ok(p.pyr_set_material(ctx, 2, &.{ .color = .{ 0.9, 0.9, 0.9 }, .kind = 2 }));
+    ok(p.pyr_set_material(ctx, 3, &.{ .color = .{ 1, 1, 1 }, .kind = 3 }));
+    var cells: [2]u32 = undefined;
+    for (&cells, 1..) |*c, i| ok(p.pyr_create_cell(ctx, &@as([4096]u16, @splat(@intCast(i))), c));
+    var floor: [32 * 32]u32 = undefined;
+    for (&floor, 0..) |*c, i| c.* = cells[@intFromBool(i % 32 >= 16)]; // links grau, rechts Spiegel
+    ok(p.pyr_set_cells(ctx, &.{ 16, 4, 16 }, &.{ 32, 1, 32 }, &floor));
+    const pane = cuboid(.{ 28, 20, 24 }, .{ 36, 28, 26 });
+    var mesh: u32 = 0;
+    var id: u32 = 0;
+    ok(p.pyr_create_mesh(ctx, &pane, 36, null, null, 12, &(@as([12]u16, @splat(3))), &mesh));
+    ok(p.pyr_add_instance(ctx, mesh, &.{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 }, &id));
+    const down = look(.{ 24, 7, 31.9 }, .{ 24, 5, 32 });
+    const over = look(.{ 40, 8, 28 }, .{ 40, 5, 32 });
+    const through = look(.{ 32, 24, 20 }, .{ 32, 24, 30 });
+    const black = p.Particle{ .position = .{ 24.75, 20, 32 }, .size = 3, .color = .{ 0, 0, 0 }, .softness = 0.05 };
+    var beside_ = black;
+    beside_.position[0] += 5;
+    const ember = p.Particle{ .position = .{ 26, 7, 32 }, .size = 1, .color = .{ 1, 0, 0 }, .emission = 40 };
+    var mirrored = ember;
+    mirrored.position = .{ 40, 8, 36 };
+    var behind = ember;
+    behind.position = .{ 32, 24, 29 };
+    const nothing = p.Particle{ .position = .{ 60, 30, 60 }, .size = 0.1 };
+    const cases = [_]struct { cam: p.Camera, sun: f32, what: p.Particle }{
+        .{ .cam = down, .sun = 10, .what = nothing }, .{ .cam = down, .sun = 10, .what = black }, .{ .cam = down, .sun = 10, .what = beside_ },
+        .{ .cam = down, .sun = 0, .what = nothing },  .{ .cam = down, .sun = 0, .what = ember },
+        .{ .cam = over, .sun = 0, .what = nothing },  .{ .cam = over, .sun = 0, .what = mirrored },
+        .{ .cam = through, .sun = 0, .what = nothing }, .{ .cam = through, .sun = 0, .what = behind },
+    };
+    var got: [cases.len][3]i32 = undefined;
+    for (cases, &got) |c, *o| {
+        ok(p.pyr_set_sun(ctx, &.{ 0.05, 1, 0 }, &@as([3]f32, @splat(c.sun))));
+        ok(p.pyr_commit(ctx, null));
+        for (0..32) |i| {
+            ok(p.pyr_set_particles(ctx, &.{c.what}, 1));
+            ok(p.pyr_render(ctx, &c.cam, &.{ .flags = if (i == 0) 6 else 4, .glow = 0, .exposure = 0.2 }, null));
+        }
+        ok(p.pyr_read_image(ctx, @ptrCast(&img), @sizeOf(@TypeOf(img))));
+        for (o, 0..) |*x, k| x.* = img[h / 2 * w + w / 2][k];
+    }
+    const near = struct {
+        fn f(a: [3]i32, b: [3]i32) bool {
+            return @abs(a[0] - b[0]) < 4 and @abs(a[1] - b[1]) < 4 and @abs(a[2] - b[2]) < 4;
+        }
+    }.f;
+    const shade = got[1][1] < got[0][1] - 60 and near(got[0], got[2]);
+    const glow = got[4][2] > got[3][2] + 25 and got[4][1] < got[3][1] + 8; // Bild: blau, grün, rot
+    const mirror = got[6][2] > got[6][1] + 60 and got[5][2] < got[5][1] + 20;
+    const clear = got[8][2] > got[8][1] + 60 and got[7][2] < got[7][1] + 20;
+    report("Teilchen: Schatten, Schein, Spiegel, Glas", shade and glow and mirror and clear, "{any}", .{got});
 }
 
 fn reference() !void {

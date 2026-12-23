@@ -330,6 +330,7 @@ pub export fn pyr_set_movers(c: *Context, movers: ?[*]const Mover, count: u32) c
 pub export fn pyr_set_particles(c: *Context, particles: ?[*]const Particle, count: u32) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
+    if (count != 0) c.g.enable(8) catch |e| return result(@as(gpu.Error!void, e));
     return result(c.r.dust.set(&c.g, c.r.params.eye[0..3].*, if (particles) |q| q[0..count] else &.{}));
 }
 pub export fn pyr_set_sprite(c: *Context, index: u32, size: u32, color: [*]const [4]u8) c_int {

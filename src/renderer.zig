@@ -305,7 +305,7 @@ pub const Renderer = struct {
                 const area: [2]u32 = switch (program) {
                     .shrink, .blur => .{ q.glow_width, q.glow_height },
                     .meter => .{ 1, 1 },
-                    .dust, .project => .{ dustm.row, (q.dust_count + dustm.row - 1) / dustm.row },
+                    .dust, .veil, .project => .{ dustm.row, (q.dust_count + dustm.row - 1) / dustm.row },
                     .collect => .{ q.dust_wide, (q.height + 31) / 32 },
                     else => .{ q.width, q.height },
                 };
@@ -313,6 +313,10 @@ pub const Renderer = struct {
                 at.* += 1;
             }
         }.f;
+        if (r.dust.count != 0) {
+            try r.dust.prepare(r.g, &p);
+            if (p.veil != 0) add(&passes, &n, .veil, p);
+        }
         add(&passes, &n, .render, p);
         for (0..s.filter_passes) |i| {
             p.step = @as(u32, 1) << @intCast(i);
@@ -331,7 +335,6 @@ pub const Renderer = struct {
         // Teilchen kommen über das fertige Bild; seine Historie bleibt ohne sie
         var done = r.resolved[k];
         if (r.dust.count != 0) {
-            try r.dust.prepare(r.g, &p);
             p.in = done;
             p.out = r.hdr;
             for ([_]gpu.Program{ .project, .collect, .dust, .blend }) |x| add(&passes, &n, x, p);

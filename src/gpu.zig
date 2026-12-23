@@ -107,15 +107,26 @@ pub const Params = extern struct {
     dust_words: u32 = 0, // Bits je Kachel / 32
     dust_wide: u32 = 0, // Kacheln je Zeile
     dust_room: u32 = 0, // Plätze in `dust_lists`
-    pad1: [2]u32 = @splat(0),
+    dust_front: Ptr = 0, // je Pixel die Tiefe der ersten Fläche: was dahinter schwebt, sehen die gebeugten Strahlen
+    veil: Ptr = 0, // Sicht der Sonne auf die Teilchen: je Ebene veil_edge², siehe dust.zig
+    dust_scene: u64 = 0, // die größeren als Kugeln, für Spiegel und Glas
+    dust_index: Ptr = 0, // Kugel -> Teilchen
+    glow_count: u32 = 0,
+    pad1: u32 = 0,
+    sun_a: [4]f32 = @splat(0), // zwei Achsen quer zur Sonne
+    sun_b: [4]f32 = @splat(0),
+    glows: [4]Glow = @splat(.{}),
+    pad2: [2]u64 = @splat(0),
 };
+/// Licht aus leuchtenden Teilchen, für ein Bild zusammengefasst
+pub const Glow = extern struct { position: [3]f32 = @splat(0), radius2: f32 = 0, color: [3]f32 = @splat(0), pad: f32 = 0 };
 comptime {
     const at = struct {
         fn f(comptime name: []const u8) usize {
             return @offsetOf(Params, name);
         }
     }.f;
-    std.debug.assert(@sizeOf(Params) == 672 and at("dust") == 592 and at("dust_room") == 660);
+    std.debug.assert(@sizeOf(Params) == 880 and at("dust_front") == 664 and at("sun_a") == 704 and at("glows") == 736 and at("dust") == 592 and at("dust_room") == 660);
     std.debug.assert(at("width") == 120 and at("eye") == 160 and at("sun") == 288 and at("jitter") == 320);
     std.debug.assert(at("accumulation") == 328 and at("light_count") == 356 and at("sky") == 360 and at("noise") == 384);
     std.debug.assert(at("smooth") == 408 and at("time") == 416 and at("fog") == 432 and at("hdr") == 448 and at("glow_height") == 468 and at("meter") == 472 and at("shade") == 496 and at("field_records") == 512);
@@ -126,7 +137,7 @@ pub const flag_no_seed = 4; // Historie nicht aus dem Lichtcache vorbelegen
 pub const flag_reset = 8;
 pub const flag_no_aa = 16;
 
-pub const Program = enum(u32) { render, dust, project, collect, blend, filter, resolve, shrink, blur, meter, finish };
+pub const Program = enum(u32) { render, dust, veil, project, collect, blend, filter, resolve, shrink, blur, meter, finish };
 const program_count = @typeInfo(Program).@"enum".field_names.len;
 pub const Pass = struct { program: Program, width: u32, height: u32, params: Params };
 
@@ -163,7 +174,7 @@ pub const Gpu = struct {
     pipeline: optix.Pipeline = null,
     sbt: optix.ShaderBindingTable = undefined,
     sbt_memory: Ptr = 0,
-    kernel: u3 = 0, // Strahlkernel: 1 mit Texturen, 2 mit Bewegtem, 4 mit Glas
+    kernel: u4 = 0, // Strahlkernel: 1 mit Texturen, 2 mit Bewegtem, 4 mit Glas, 8 mit Teilchen
     image_module: cuda.CUmodule = null,
     kernels: [program_count]cuda.CUfunction = @splat(null), // Bildfilter; [0] und [1] bleiben leer
     params: Ptr = 0,
@@ -420,6 +431,10 @@ pub const Gpu = struct {
     pub fn write(g: *Gpu, dst: Ptr, bytes: []const u8) Error!void {
         return g.send(g.stream, dst, bytes);
     }
+    /// Leert in der Reihenfolge von `write`.
+    pub fn clear(g: *Gpu, dst: Ptr, bytes: usize) Error!void {
+        return g.check(g.cu.cuMemsetD8Async(dst, 0, bytes, g.stream));
+    }
     /// Schreibt gleich: nur für Speicher, den kein laufendes Bild liest (`upload`).
     pub fn writeSide(g: *Gpu, dst: Ptr, bytes: []const u8) Error!void {
         return g.send(if (g.drawing) g.stream else g.side, dst, bytes);
@@ -466,10 +481,14 @@ pub const Gpu = struct {
         try g.build(ray_kernels[0]);
     }
 
-    const ray_kernels = [8][]const u8{ @embedFile("rays0_ptx"), @embedFile("rays1_ptx"), @embedFile("rays2_ptx"), @embedFile("rays3_ptx"), @embedFile("rays4_ptx"), @embedFile("rays5_ptx"), @embedFile("rays6_ptx"), @embedFile("rays7_ptx") };
-    /// Wechselt auf einen Strahlkernel, der auch `what` kann (1 Texturen, 2 Bewegtes, 4 Glas); wer es nicht
+    const ray_kernels = blk: {
+        var all: [16][]const u8 = undefined;
+        for (&all, 0..) |*x, i| x.* = @embedFile(std.fmt.comptimePrint("rays{d}_ptx", .{i}));
+        break :blk all;
+    };
+    /// Wechselt auf einen Strahlkernel, der auch `what` kann (1 Texturen, 2 Bewegtes, 4 Glas, 8 Teilchen); wer es nicht
     /// braucht, bleibt beim schnelleren.
-    pub fn enable(g: *Gpu, what: u3) Error!void {
+    pub fn enable(g: *Gpu, what: u4) Error!void {
         const kernel = g.kernel | what;
         if (g.kernel == kernel) return;
         try g.sync();
@@ -572,14 +591,14 @@ pub const Gpu = struct {
 
     /// Trägt alle Durchläufe auf, ohne zu warten.
     pub fn submit(g: *Gpu, passes: []const Pass) Error!void {
-        std.debug.assert(passes[0].program == .render and !g.drawing);
-        try g.write(g.params, std.mem.asBytes(&passes[0].params));
+        std.debug.assert(!g.drawing);
         g.picture +%= 1;
         g.ring_mark = g.ring_head;
         g.busy = true;
         try g.check(g.cu.cuEventRecord(g.events[0], g.stream));
-        for (passes, 0..) |p, i| {
+        for (passes) |p| {
             if (p.program == .render) {
+                try g.write(g.params, std.mem.asBytes(&p.params));
                 try g.checkOx(g.ox.ft.optixLaunch(g.pipeline, g.stream, g.params, @sizeOf(Params), &g.sbt, p.width, p.height, 1), "");
             } else if (p.program == .dust) {
                 try g.write(g.params, std.mem.asBytes(&p.params));
@@ -591,7 +610,7 @@ pub const Gpu = struct {
                 const arguments = Arguments{ .params = p.params, .size = .{ p.width, p.height, 0, 0 } };
                 try g.check(g.cu.cuLaunchKernel(g.kernels[@backingInt(p.program)], (p.width + 7) / 8, (p.height + 7) / 8, 1, 8, 8, 1, 0, g.stream, &.{&arguments}, null));
             }
-            if (i == 0) try g.check(g.cu.cuEventRecord(g.events[1], g.stream));
+            if (p.program == .render) try g.check(g.cu.cuEventRecord(g.events[1], g.stream));
         }
         try g.check(g.cu.cuEventRecord(g.events[2], g.stream));
         g.drawing = true;
@@ -808,6 +827,24 @@ pub const Gpu = struct {
         try g.check(g.cu.cuStreamWaitEvent(g.stream, g.order[1], 0));
     }
 
+    /// Kugeln (Mitte, Radius) für ein Bild, als Szene aus einer Instanz. Wartet nicht.
+    pub fn buildSpheres(g: *Gpu, out: *Buffer, scene: *Buffer, points: Ptr, count: usize, instance: Ptr) Error!u64 {
+        const ft = &g.ox.ft;
+        const middle = [1]Ptr{points};
+        const radius = [1]Ptr{points + 12};
+        const flags = [1]c_uint{optix.geometry_flag_disable_anyhit};
+        const opt = optix.AccelBuildOptions{ .buildFlags = mesh_flags }; // wie das eingebaute Schnittprogramm
+        const in = [1]optix.BuildInput{.spheres(.{ .vertexBuffers = &middle, .numVertices = @intCast(count), .radiusBuffers = &radius, .flags = &flags })};
+        var size = optix.AccelBufferSizes{};
+        try g.checkOx(ft.optixAccelComputeMemoryUsage(g.optix_context, &opt, &in, 1, &size), "");
+        try out.reserve(g, size.outputSizeInBytes);
+        try g.scratch.reserve(g, size.tempSizeInBytes);
+        var handle: u64 = 0;
+        try g.checkOx(ft.optixAccelBuild(g.optix_context, g.stream, &opt, &in, 1, g.scratch.ptr, g.scratch.capacity, out.ptr, out.capacity, &handle, null, 0), "");
+        const one = optix.Instance{ .transform = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 }, .instanceId = 0, .sbtOffset = hit_sphere, .visibilityMask = 1, .traversableHandle = handle };
+        try g.write(instance, std.mem.asBytes(&one));
+        return g.buildFast(scene, instance, 1);
+    }
     /// Kleine Szene, die nur ein Bild lang gilt. Wartet nicht.
     pub fn buildFast(g: *Gpu, out: *Buffer, memory: Ptr, count: usize) Error!u64 {
         const ft = &g.ox.ft;

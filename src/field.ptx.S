@@ -7,7 +7,7 @@
 .version 8.0
 .target sm_80
 .address_size 64
-.const .align 16 .b8 params[672];
+.const .align 16 .b8 params[880];
 
 #define P_EYE 160                                                          // w: size of a pixel at distance 1
 #define P_RECORDS 512

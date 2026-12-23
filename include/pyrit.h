@@ -239,8 +239,10 @@ int pyr_set_movers(PyrContext *ctx, const PyrMover *movers, uint32_t count);
 
 /* Particles: smoke, sparks, rain, snow, dust, splinters. Up to 262144, the whole list for the next
  * picture, in any order. They are lit by sun, sky, lamps and what surrounds them, lie in the fog, and are
- * drawn sharp however fast they move. They cast no shadows and are not seen in mirrors or through
- * glass. count 0: none. */
+ * drawn sharp however fast they move. They cast shadows of the sun, on each other too; the brightest
+ * clouds of glowing ones light up what is around them; mirrors, water and glass show those of at least
+ * 0.05 in size, up to the 32768 nearest. count 0: none. The first call with any builds their kernel, 2 s
+ * once on a new driver (it keeps the result), so make it while loading. */
 typedef struct {
     float position[3];        /* centre */
     float size;               /* width */
