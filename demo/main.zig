@@ -425,7 +425,12 @@ fn interactive(ctx: *p.Context, world: *worldm.World) !void {
         const out = W.mem[bytes * k ..][0..bytes];
         try check(p.pyr_read_image(ctx, out.ptr, bytes));
         crosshair(out, width, height);
-        if (world.land) |l| if (try l.light(eye[0], eye[2])) try check(p.pyr_commit(ctx, null));
+        if (world.land) |l| {
+            const at: [3]f32 = eye;
+            _ = try l.prepare(at);
+            if (landm.Land.window[0] != 16) try check(p.pyr_follow(ctx, &at, 1, null));
+            if (try l.light(at[0], at[2])) try check(p.pyr_commit(ctx, null));
+        }
         while (!W.frame_done and W.running) if (W.c.display_dispatch(W.display) < 0) return error.WaylandLost;
         win.present(k, true);
         if (W.c.display_roundtrip(W.display) < 0) return error.WaylandLost;
