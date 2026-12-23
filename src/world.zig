@@ -1003,7 +1003,7 @@ pub const World = struct {
         const end = if (ms) |x| now() + x else std.math.inf(f64);
         const all = ms == null or show;
         w.sliced = ms != null;
-        if (ms == null) w.endSweep();
+        if (ms == null) if (w.sweeper) |q| if (q.done.load(.acquire)) w.endSweep(); // sonst später, ohne zu warten
         var out = Changed{};
         if (w.next.handle != 0) {
             if (!all and !w.g.idle()) {
@@ -1175,6 +1175,7 @@ pub const World = struct {
 
     /// Räumt nicht mehr erreichbare DAG-Knoten weg; alle Verweise ändern sich.
     fn collect(w: *World) Error!void {
+        w.endSweep();
         w.settle(std.math.inf(f64));
         const keep = try w.keepList();
         defer w.gpa.free(keep);
@@ -1284,7 +1285,7 @@ pub const World = struct {
         errdefer cells.deinit(w.gpa);
         try cells.ensureTotalCapacity(w.gpa, w.cells.count());
         try w.dag.copy(&q.copy, keep);
-        w.dag.reader = null;
+        w.dag.unread();
         std.mem.swap(Dag, &w.dag, &q.copy.new);
         std.mem.swap(gpu.Buffer, &w.dag_gpu, &q.memory);
         w.dag_uploaded = q.uploaded;
@@ -1293,7 +1294,7 @@ pub const World = struct {
     fn endSweep(w: *World) void {
         const q = w.sweeper orelse return;
         q.thread.join();
-        w.dag.reader = null;
+        w.dag.unread();
         q.copy.deinit();
         q.memory.deinit(w.g);
         w.gpa.free(q.keep);
@@ -1649,7 +1650,8 @@ pub const World = struct {
         for (at) |a| if (@abs(a) > 1 << 24) return invalid("Fernabschnitt liegt zu weit draußen", .{});
         const key = DistantKey{ .level = level, .at = at };
         if (block) |b| if (b.mesh.len() != 0) {
-            if (w.distant_triangles > 4 * batch_triangles) try w.buildDistant(std.math.inf(f64));
+            // nicht alles bis zum Übernehmen im Speicher halten; wer in Scheiben übernimmt, will hier nicht warten
+            if (!w.sliced and w.distant_triangles > 4 * batch_triangles) try w.buildDistant(std.math.inf(f64));
             try w.distant_queue.ensureUnusedCapacity(w.gpa, 1);
             const e = try w.distant.getOrPut(w.gpa, key);
             w.distant_queue.appendAssumeCapacity(.{ .key = key, .block = b });

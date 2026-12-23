@@ -208,7 +208,7 @@ fn bench(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options) 
     } else try tour(gpa, ctx, w, o, "Rundflug");
     const mid: [2]f32 = if (w.stream) |s| blk: {
         const q = s.square.?[0];
-        break :blk .{ @floatFromInt(q.lo[0] + 256), @floatFromInt(q.lo[1] + 256) };
+        break :blk .{ @floatFromInt(q.lo[0] + minecraft.window[0] / 2), @floatFromInt(q.lo[1] + minecraft.window[2] / 2) };
     } else .{ @floatFromInt(w.width / 2), @floatFromInt(w.depth / 2) };
     var prng = std.Random.DefaultPrng.init(5);
     const r = prng.random();
@@ -245,6 +245,7 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
     var edits: std.ArrayList(f64) = .empty;
     defer edits.deinit(gpa);
     var slow = [2]u32{ 0, 0 };
+    var missed: u32 = 0;
     var most: f64 = 0;
     for (pictures, whole, 0..) |*t, *a, i| {
         const cam = overland(w, @as(f32, @floatFromInt(if (edit) frames + i else i)) * 0.25);
@@ -253,16 +254,18 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
         try check(p.pyr_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 160), &s));
         t.* = s.trace_ms + s.filter_ms;
         const before = now();
-        // was das Bild von 6,25 ms übrig ließ
-        const shows = try loader.follow(cam.eye[0], cam.eye[2], std.math.clamp(6.25 - 1.0 - (before - start), 0.5, 4));
         if (edit and i % 20 == 0) {
             const t0 = now();
             const x = cam.eye[0] + cam.forward[0] * 40;
             const z = cam.eye[2] + cam.forward[2] * 40;
-            try w.setBlock(.{ @intFromFloat(x), @intFromFloat(w.height(x, z) - 1), @intFromFloat(z) }, false);
-            try loader.show(1);
+            const at = [3]i32{ @intFromFloat(x), @intFromFloat(w.height(x, z) - 1), @intFromFloat(z) };
+            missed += @intFromBool(!w.has(at));
+            try w.setBlock(at, false);
+            try loader.show(0.5);
             try edits.append(gpa, now() - t0);
         }
+        // was das Bild von 6,25 ms übrig ließ
+        const shows = try loader.follow(cam.eye[0], cam.eye[2], std.math.clamp(6.25 - 1.0 - (now() - start), 0.5, 4));
         a.* = now() - start;
         if (shows) try loads.append(gpa, now() - before);
         most = @max(most, now() - before);
@@ -274,7 +277,7 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
     const f = sorted(pictures);
     if (edit) {
         const e = sorted(edits.items);
-        print("Mit {d} Änderungen im Flug: je Block Median {d:.2} ms, max {d:.2} ms\n  ", .{ e.v.len, e.at(0.5), e.at(1) });
+        print("Mit {d} Änderungen im Flug: je Block Median {d:.2} ms, max {d:.2} ms, {d} vor dem Ausschnitt\n  ", .{ e.v.len, e.at(0.5), e.at(1), missed });
     }
     print("Flug {d}x{d}, {d} Bilder: Mittel {d:.2} ms ({d:.0} FPS), p99 {d:.2}, max {d:.2} ms, {d} über 6,25 ms\n", .{ o.width, o.height, frames, f.mean(), 1000 / f.mean(), f.at(0.99), f.at(1), slow[0] });
     const g = sorted(whole);
@@ -385,10 +388,7 @@ fn interactive(ctx: *p.Context, world: *worldm.World) !void {
                 if (W.remove) try world.setBlock(at, false);
                 if (W.place) {
                     for (&at, hit.voxel, hit.normal) |*a, v, n| a.* = (v + n) >> 4;
-                    const inside = world.stream != null or for (at, worldm.size) |a, s| {
-                        if (a < 0 or a >= s) break false;
-                    } else true;
-                    if (inside) try world.setBlock(at, true);
+                    try world.setBlock(at, true);
                 }
                 if (world.stream != null) try loader.show(3) else try check(p.pyr_commit(ctx, null));
             }

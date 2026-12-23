@@ -32,8 +32,10 @@ pub const Dag = struct {
     table: []Slot = &.{},
     used: usize = 0,
     root: u32 = 0,
-    /// Liest nebenher jemand `words`, darf der Speicher erst nach diesem Zeichen umziehen
+    /// Bis zu diesem Zeichen liest nebenher jemand `words`: zieht der Speicher solange um,
+    /// bleibt der alte bis `unread` in `kept` stehen
     reader: ?*const std.atomic.Value(bool) = null,
+    kept: std.ArrayList(std.ArrayList(u32)) = .empty,
 
     const Slot = extern struct { offset: u32, hash: u32 };
     pub const Error = error{ OutOfMemory, Full };
@@ -47,9 +49,18 @@ pub const Dag = struct {
     }
 
     pub fn deinit(d: *Dag) void {
+        d.unread();
+        d.kept.deinit(d.gpa);
         d.words.deinit(d.gpa);
         d.gpa.free(d.table);
         d.* = undefined;
+    }
+
+    /// Niemand liest mehr nebenher.
+    pub fn unread(d: *Dag) void {
+        for (d.kept.items) |*x| x.deinit(d.gpa);
+        d.kept.clearRetainingCapacity();
+        d.reader = null;
     }
 
     fn intern(d: *Dag, data: []const u32) Error!u32 {
@@ -82,7 +93,14 @@ pub const Dag = struct {
         const cap = @min(d.max_words, words + @max(words / 4, 1 << 16));
         const more = (cap - d.words.capacity) * 4;
         if (more >= 16 << 20 and !memory.fits(more)) return error.Full;
-        if (d.reader) |r| while (!r.load(.acquire)) std.Thread.yield() catch {};
+        if (d.reader) |r| if (!r.load(.acquire)) {
+            try d.kept.ensureUnusedCapacity(d.gpa, 1);
+            var new = try std.ArrayList(u32).initCapacity(d.gpa, cap);
+            new.appendSliceAssumeCapacity(d.words.items);
+            d.kept.appendAssumeCapacity(d.words);
+            d.words = new;
+            return;
+        };
         try d.words.ensureTotalCapacityPrecise(d.gpa, cap);
     }
 
@@ -216,6 +234,13 @@ pub const Dag = struct {
         const edge = @as(u32, 1) << @intCast(2 * (level - 1));
         var children: [64]u32 = undefined;
         d.expand(n, &children);
+        if (level == 1 and cells != null) inside: { // ganz darin: ohne Umweg kopieren
+            for (0..3) |a| if (org[a] < box.min[a] or org[a] + 4 > box.min[a] + box.size[a]) break :inside;
+            const first = (org[0] - box.min[0]) + @as(usize, box.size[0]) * ((org[1] - box.min[1]) + @as(usize, box.size[1]) * (org[2] - box.min[2]));
+            for (0..4) |z| for (0..4) |y|
+                @memcpy(children[4 * (y + 4 * z) ..][0..4], cells.?[first + box.size[0] * (y + @as(usize, box.size[1]) * z) ..][0..4]);
+            return d.node(&children, 0);
+        }
         for (&children, 0..) |*c, i| {
             const k: u32 = @intCast(i);
             const o = [3]u32{ org[0] + (k & 3) * edge, org[1] + (k >> 2 & 3) * edge, org[2] + (k >> 4) * edge };
@@ -241,7 +266,8 @@ pub const Dag = struct {
 
     /// Platz bis zu `words` Wörtern, damit beim Wachsen dorthin nichts stockt
     pub fn prepare(d: *Dag, words: usize) void {
-        if (words > d.words.capacity) d.reserve(words - words / 5) catch return;
+        // erst wenn es knapper wird, sonst zieht der Speicher bei jeder Änderung um
+        if (words - words / 4 > d.words.capacity) d.reserve(words - words / 5) catch return;
         const nodes = d.used * (words / @max(1, d.words.items.len / 16)) / 16;
         while (nodes * 2 >= d.table.len) d.grow() catch return;
     }
@@ -355,6 +381,28 @@ test "gleiche Inhalte teilen Speicher, Schreiben und Lesen stimmen" {
     try std.testing.expectEqual(a, d.getCell(1001, 7, 33));
     try std.testing.expectEqual(@as(u32, 0), d.getCell(1002, 7, 33));
     for (0..4096) |i| try std.testing.expectEqual(v[i], d.getVoxel(@intCast(16000 + (i & 15)), @intCast(7 * 16 + (i >> 4 & 15)), @intCast(33 * 16 + (i >> 8))));
+}
+
+test "wächst neben einem Leser, ohne ihm den Speicher zu nehmen" {
+    var d = try Dag.init(std.testing.allocator);
+    defer d.deinit();
+    var done = std.atomic.Value(bool).init(false);
+    var v: Voxels = @splat(3);
+    const a = try d.makeCell(&v);
+    const view = d;
+    d.reader = &done;
+    var prng = std.Random.DefaultPrng.init(2);
+    while (d.kept.items.len < 2) {
+        for (&v) |*x| x.* = prng.random().uintAtMost(u16, max_material);
+        _ = try d.makeCell(&v);
+    }
+    view.readCell(a, &v);
+    for (v) |x| try std.testing.expectEqual(3, x);
+    done.store(true, .release);
+    d.unread();
+    try std.testing.expectEqual(0, d.kept.items.len);
+    d.readCell(a, &v);
+    for (v) |x| try std.testing.expectEqual(3, x);
 }
 
 test "zufällige Änderungen gegen ein flaches Feld, mit Aufräumen" {

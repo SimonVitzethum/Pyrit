@@ -593,7 +593,17 @@ pub const World = struct {
     }
 
     /// Setzt oder entfernt eine ganze Zelle; Lichter ohne Flamme erlöschen.
+    /// Gibt es diese Zelle? In einer Minecraft-Welt nur im wandernden Ausschnitt
+    pub fn has(w: *const World, at: [3]i32) bool {
+        const lo: [3]i32 = if (w.stream) |s| s.corner else .{ 0, 0, 0 };
+        const n: [3]usize = if (w.stream != null) .{ minecraft.window[0], minecraft.window[1], minecraft.window[2] } else .{ w.width, w.tall, w.depth };
+        for (at, lo, n) |a, l, m| if (a < l or a >= l + @as(i32, @intCast(m))) return false;
+        return true;
+    }
+
+    /// Außerhalb der Welt geschieht nichts.
     pub fn setBlock(w: *World, at: [3]i32, solid: bool) !void {
+        if (!w.has(at)) return;
         const id: u32 = if (solid) w.block else 0;
         try check(p.pyr_set_cells(w.ctx, &at, &.{ 1, 1, 1 }, @ptrCast(&id)));
         try w.updateLights();
@@ -608,10 +618,7 @@ pub const World = struct {
             const d = [3]i32{ @as(i32, @intCast(i)) - r, @as(i32, @intCast(j)) - r, @as(i32, @intCast(k)) - r };
             if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > r * r) continue;
             const v = [3]i32{ at[0] + d[0], at[1] + d[1], at[2] + d[2] };
-            const inside = w.stream != null or for (v, [3]usize{ w.width, w.tall, w.depth }) |a, s| {
-                if (a < 0 or a >= s * 16) break false;
-            } else true;
-            if (inside) try list.append(w.gpa, .{ .x = v[0], .y = v[1], .z = v[2], .material = 0 });
+            if (w.has(.{ v[0] >> 4, v[1] >> 4, v[2] >> 4 })) try list.append(w.gpa, .{ .x = v[0], .y = v[1], .z = v[2], .material = 0 });
         };
         try check(p.pyr_set_voxels(w.ctx, list.items.ptr, list.items.len));
         try w.updateLights();

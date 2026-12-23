@@ -17,9 +17,11 @@ const Pixels = [64 * 64][4]u8;
 
 /// Kantenlänge des Ausschnitts mit vollem Detail und halbe Kantenlänge von Ring 0; jeder
 /// weitere reicht doppelt so weit
-pub const window = [3]u32{ 512, tall, 512 };
+pub const window = [3]u32{ 384, tall, 384 };
 const reach = 640;
 const rings = 5;
+/// So weit eilt das Laden der Kamera höchstens voraus
+const ahead = 96;
 
 pub const Pack = struct {
     images: []align(1) const [2]Pixels,
@@ -106,7 +108,7 @@ const Shown = struct { open: u8, any: bool };
 pub const Plan = struct {
     arena: std.heap.ArenaAllocator,
     square: [rings + 1]Square,
-    cells: std.ArrayList(struct { at: [3]i32, handles: []u32 }) = .empty,
+    cells: std.ArrayList(struct { at: [3]i32, high: i32, handles: []u32 }) = .empty,
     set: std.ArrayList(Far) = .empty,
     gone: std.ArrayList(Far) = .empty, // zuletzt, damit nie etwas fehlt
     lights: ?[]p.Light = null,
@@ -136,6 +138,7 @@ pub const Stream = struct {
     lights: std.AutoHashMapUnmanaged([2]i32, []p.Light) = .empty,
     shown: std.AutoHashMapUnmanaged(Tile, Shown) = .empty,
     square: ?[rings + 1]Square = null, // Stand des letzten Plans
+    corner: [3]i32 = .{ 0, 0, 0 }, // des Ausschnitts, wie ihn Pyrit gerade hat
 
     pub fn open(gpa: Allocator, ctx: *p.Context, dir: []const u8, texture: u32) !*Stream {
         const s = try gpa.create(Stream);
@@ -232,9 +235,18 @@ pub const Stream = struct {
         for (jobs.items) |j| {
             if (j.near) {
                 try s.lights.put(gpa, j.at, j.lights);
-                const h = try a.dupe(u32, j.handles);
-                gpa.free(j.handles);
-                try out.cells.append(a, .{ .at = .{ j.at[0] * 16, 0, j.at[1] * 16 }, .handles = h });
+                // nur bis zum höchsten belegten Abschnitt: darüber ist der neue Ausschnitt schon leer
+                defer gpa.free(j.handles);
+                var top: usize = 0;
+                for (0..16) |z_| {
+                    const row = j.handles[16 * tall * z_ ..][0 .. 16 * tall];
+                    const last = std.mem.lastIndexOfNone(u32, row, &.{0}) orelse continue;
+                    top = @max(top, last / 256 * 16 + 16);
+                }
+                if (top == 0) continue;
+                const h = try a.alloc(u32, 256 * top);
+                for (0..16) |z_| @memcpy(h[16 * top * z_ ..][0 .. 16 * top], j.handles[16 * tall * z_ ..][0 .. 16 * top]);
+                try out.cells.append(a, .{ .at = .{ j.at[0] * 16, 0, j.at[1] * 16 }, .high = @intCast(top), .handles = h });
             } else try s.columns.put(gpa, j.at, j.column.?);
         }
         var dead: std.ArrayList([2]i32) = .empty;
@@ -376,12 +388,13 @@ pub const Stream = struct {
         if (!q.moved) {
             try check(p.pyr_set_window(s.ctx, &.{ q.square[0].lo[0], 0, q.square[0].lo[1] }));
             if (q.lights) |l| try check(p.pyr_set_lights(s.ctx, l.ptr, @intCast(l.len)));
+            s.corner = .{ q.square[0].lo[0], 0, q.square[0].lo[1] };
             q.moved = true;
         }
         while (q.done_cells < q.cells.items.len) : (q.done_cells += 1) {
             if (clock() > end) return false;
             const x = q.cells.items[q.done_cells];
-            try check(p.pyr_set_cells(s.ctx, &x.at, &.{ 16, tall, 16 }, x.handles.ptr));
+            try check(p.pyr_set_cells(s.ctx, &x.at, &.{ 16, x.high, 16 }, x.handles.ptr));
         }
         while (q.done_gone < q.gone.items.len) : (q.done_gone += 1) {
             if (clock() > end) return false;
@@ -408,6 +421,8 @@ pub const Stream = struct {
         done: std.atomic.Value(bool) = .init(false),
         at: [2]f32 = .{ 0, 0 },
         next: ?Plan = null,
+        last: ?struct { at: [2]f32, time: f64 } = null, // Ort der Kamera beim letzten Aufruf
+        speed: [2]f32 = .{ 0, 0 }, // geglättet, Blöcke je Sekunde
         waiting: bool = false, // übergeben, aber noch nicht alles gebaut
 
         fn run(l: *Loader) void {
@@ -417,18 +432,25 @@ pub const Stream = struct {
         /// Folgt der Kamera und arbeitet dafür etwa `ms` Millisekunden; bis alles da ist,
         /// bleibt die alte Szene sichtbar. true: jetzt ist die neue zu sehen
         pub fn follow(l: *Loader, x: f32, z: f32, ms: f64) !bool {
-            const end = clock() + ms;
-            if (l.next == null and !l.waiting) {
-                if (l.thread == null) {
-                    l.at = .{ x, z };
-                    l.done.store(false, .monotonic);
-                    l.thread = try std.Thread.spawn(.{}, run, .{l});
-                }
-                if (!l.done.load(.acquire)) return false;
-                l.stop();
-                if (l.next == null) return false;
+            const start = clock();
+            const end = start + ms;
+            if (l.last) |q| {
+                const dt: f32 = @floatCast(@max(start - q.time, 0.1) / 1000);
+                const k = @min(1, dt * 4);
+                for (&l.speed, [2]f32{ x, z }, q.at) |*v, a, b| v.* += (std.math.clamp((a - b) / dt, -200, 200) - v.*) * k;
             }
-            if (l.next) |*q| {
+            l.last = .{ .at = .{ x, z }, .time = start };
+            // Während der eine Plan gebaut wird, entsteht schon der nächste
+            if (l.thread == null and l.next == null) {
+                // Bis alles da ist, ist die Kamera weiter: dorthin zielen
+                for (&l.at, [2]f32{ x, z }, l.speed) |*a, b, v| a.* = b + std.math.clamp(v * 2, -ahead, ahead);
+                l.done.store(false, .monotonic);
+                l.thread = try std.Thread.spawn(.{}, run, .{l});
+            }
+            if (l.thread != null and l.done.load(.acquire)) l.stop();
+            if (!l.waiting) {
+                if (l.thread != null or l.next == null) return false;
+                const q = &l.next.?;
                 if (!try l.s.apply(q, end - 0.3)) return false;
                 q.deinit();
                 l.next = null;
