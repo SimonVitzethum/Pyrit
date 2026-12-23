@@ -43,7 +43,7 @@ fn vec4(a: V3) [4]f32 {
 pub const Renderer = struct {
     g: *Gpu,
     params: gpu.Params = .{}, // Kamera des letzten Bildes und feste Werte
-    palette: gpu.Ptr = 0, // 256 Farben, dahinter 256 texture.Set
+    palette: gpu.Ptr = 0, // 4096 Farben, dahinter 4096 texture.Set
     guide: [2]gpu.Ptr = .{ 0, 0 },
     reservoir: [2]gpu.Ptr = .{ 0, 0 },
     light: [4]gpu.Ptr = .{ 0, 0, 0, 0 }, // [2], [3]: Historie
@@ -66,7 +66,7 @@ pub const Renderer = struct {
     pub fn init(g: *Gpu, width: u32, height: u32) !Renderer {
         var r = Renderer{ .g = g };
         errdefer r.deinit();
-        r.palette = try g.allocZero(256 * (16 + @sizeOf(texture.Set)));
+        r.palette = try g.allocZero(4096 * (16 + @sizeOf(texture.Set)));
         const air = [4]f32{ 0.35, 0.33, 0.30, -3 };
         try g.write(r.palette, std.mem.asBytes(&air));
         var blue: [noise.size * noise.size][2]f32 = undefined;

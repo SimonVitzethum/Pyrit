@@ -2,7 +2,7 @@
 //! nur einmal im Speicher.
 //!
 //! Knoten:  u64 Belegungsmaske (4x4x4 Kinder), danach ein u32-Verweis je belegtem Kind.
-//! Baustein: 4x4x4 Materialbytes (16 Wörter). Eine Zelle ist ein Knoten über
+//! Baustein: 4x4x4 Materialien zu 16 Bit (32 Wörter). Eine Zelle ist ein Knoten über
 //! Bausteinen, also 16x16x16 Voxel. Verweis 0 = leer.
 //!
 //! Der Speicher wächst nur hinten an: Änderungen schreiben den Pfad zur Wurzel
@@ -13,7 +13,8 @@ const std = @import("std");
 const memory = @import("memory.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Voxels = [4096]u8;
+pub const Voxels = [4096]u16;
+pub const max_material = 4095;
 /// Ebenen über der Zelle: 4^5 = 1024 Zellen Kantenlänge
 pub const levels = 5;
 pub const extent_cells = 1024;
@@ -143,9 +144,9 @@ pub const Dag = struct {
     pub fn makeTagged(d: *Dag, v: *const Voxels, tag: u32) Error!u32 {
         var children: [64]u32 = undefined;
         for (&children, 0..) |*c, k| {
-            var brick: [64]u8 = undefined;
+            var brick: [64]u16 = undefined;
             for (&brick, 0..) |*b, i| b.* = v[voxelIndex((k & 3) * 4 + (i & 3), (k >> 2 & 3) * 4 + (i >> 2 & 3), (k >> 4) * 4 + (i >> 4))];
-            const data: [16]u32 = @bitCast(brick);
+            const data: [32]u32 = @bitCast(brick);
             c.* = if (std.mem.allEqual(u32, &data, 0)) 0 else try d.intern(&data);
         }
         return d.node(&children, tag);
@@ -156,7 +157,7 @@ pub const Dag = struct {
         var children: [64]u32 = undefined;
         d.expand(cell, &children);
         for (children, 0..) |c, k| if (c != 0) {
-            const brick: *const [64]u8 = @ptrCast(d.words.items[c..].ptr);
+            const brick: *const [64]u16 = @ptrCast(d.words.items[c..].ptr);
             for (brick, 0..) |b, i| v[voxelIndex((k & 3) * 4 + (i & 3), (k >> 2 & 3) * 4 + (i >> 2 & 3), (k >> 4) * 4 + (i >> 4))] = b;
         };
     }
@@ -185,12 +186,12 @@ pub const Dag = struct {
         return n;
     }
 
-    pub fn getVoxel(d: *const Dag, x: u32, y: u32, z: u32) u8 {
+    pub fn getVoxel(d: *const Dag, x: u32, y: u32, z: u32) u16 {
         const cell = d.getCell(x >> 4, y >> 4, z >> 4);
         if (cell == 0) return 0;
         const b = d.child(cell, @intCast((x >> 2 & 3) | (y >> 2 & 3) << 2 | (z >> 2 & 3) << 4));
         if (b == 0) return 0;
-        const brick: *const [64]u8 = @ptrCast(d.words.items[b..].ptr);
+        const brick: *const [64]u16 = @ptrCast(d.words.items[b..].ptr);
         return brick[(x & 3) | (y & 3) << 2 | (z & 3) << 4];
     }
 
@@ -291,7 +292,7 @@ pub const Dag = struct {
         var children: [64]u32 = undefined;
         d.expand(n, &children);
         for (&children) |*c| if (c.* != 0) {
-            c.* = if (level == 0) try new.intern(d.words.items[c.*..][0..16]) else try d.copyInto(new, map, c.*, level - 1, 0);
+            c.* = if (level == 0) try new.intern(d.words.items[c.*..][0..32]) else try d.copyInto(new, map, c.*, level - 1, 0);
         };
         const m = try new.node(&children, tag);
         try map.put(d.gpa, n, m);
@@ -305,14 +306,14 @@ test "gleiche Inhalte teilen Speicher, Schreiben und Lesen stimmen" {
     var prng = std.Random.DefaultPrng.init(1);
     const r = prng.random();
     var v: Voxels = undefined;
-    for (&v) |*x| x.* = if (r.int(u8) < 90) r.int(u8) else 0;
+    for (&v) |*x| x.* = if (r.int(u8) < 90) r.uintAtMost(u16, max_material) else 0;
     const a = try d.makeCell(&v);
     const n = d.words.items.len;
     try std.testing.expectEqual(a, try d.makeCell(&v));
     try std.testing.expectEqual(n, d.words.items.len);
     var back: Voxels = undefined;
     d.readCell(a, &back);
-    try std.testing.expectEqualSlices(u8, &v, &back);
+    try std.testing.expectEqualSlices(u16, &v, &back);
 
     try d.setCells(.{ .min = .{ 1000, 7, 33 }, .size = .{ 2, 1, 1 } }, &.{ a, a });
     try std.testing.expectEqual(a, d.getCell(1001, 7, 33));

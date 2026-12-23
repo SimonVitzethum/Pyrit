@@ -178,7 +178,7 @@ pub const World = struct {
     nodes_all: bool = true,
     nodes_gpu: gpu.Buffer = .{},
     numbers: Ranges = .{},
-    clear: [256]bool = @splat(false), // durchsichtige Materialien
+    clear: [dagm.max_material + 1]bool = @splat(false), // durchsichtige Materialien
 
     slots: Ranges = .{},
     instances: std.ArrayList(optix.Instance) = .empty,
@@ -264,6 +264,7 @@ pub const World = struct {
     // ------------------------------------------------------------ Voxel
 
     pub fn createCell(w: *World, v: *const dagm.Voxels) Error!u32 {
+        for (v) |m| if (m > dagm.max_material) return invalid("Material {d} > {d}", .{ m, dagm.max_material });
         const id = try w.dag.makeCell(v);
         if (id == 0) return 0;
         return w.handle(id, try w.cell(id));
@@ -281,12 +282,12 @@ pub const World = struct {
     /// Zelle aus einem Netz in [0, 1]^3. Im DAG steht sie vergröbert auf 16^3 Voxel (für
     /// `getVoxel` und `raycast`) mit eigener Kennung: ähnliche Formen bleiben verschieden,
     /// gleiche gibt es nur einmal.
-    pub fn createShape(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u8) Error!u32 {
+    pub fn createShape(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u16) Error!u32 {
         const mask = try w.readMesh(positions, indices, normals, materials);
         var v: dagm.Voxels = @splat(0);
         for (w.mesh.triangles.items, w.mesh.attributes.items) |t, a| {
             for (t) |q| for (q) |x| if (!(x >= -1e-4 and x <= 1.0001)) return invalid(sticks_out, .{});
-            rasterize(&v, t, @truncate(a.material));
+            rasterize(&v, t, a.material);
         }
         return w.addShape(&v, mask);
     }
@@ -294,7 +295,7 @@ pub const World = struct {
 
     /// Dasselbe aus Kugeln oder runden Strecken. Ihre Enden dürfen etwas herausragen, damit
     /// sich Stäbe über Zellen fortsetzen und Stämme im Boden stecken.
-    pub fn createRoundShape(w: *World, points: []const [4]f32, segments: ?[]const u32, materials: []const u8) Error!u32 {
+    pub fn createRoundShape(w: *World, points: []const [4]f32, segments: ?[]const u32, materials: []const u16) Error!u32 {
         try w.readRound(points, segments, materials);
         var v: dagm.Voxels = @splat(0);
         for (materials, 0..) |m, i| {
@@ -334,7 +335,7 @@ pub const World = struct {
             const same = inline for (.{ "triangles", "smooth", "points", "segments" }) |f| {
                 if (!std.mem.eql(u8, std.mem.sliceAsBytes(@field(w.mesh, f).items), std.mem.sliceAsBytes(@field(s.mesh, f).items))) break false;
             } else if (w.mesh.len() != s.mesh.len()) false else for (w.mesh.attributes.items, s.mesh.attributes.items) |a, b| {
-                if (a.material != b.material & 255) break false; // dort steht schon die Normalennummer
+                if (a.material != b.material) break false; // `index` steht dort schon
             } else true;
             if (same) return s.handle;
         }
@@ -356,7 +357,7 @@ pub const World = struct {
     }
 
     /// Trägt ein Dreieck in ein 16^3-Raster ein; abgetastet in halber Voxelweite.
-    fn rasterize(v: *dagm.Voxels, t: mesher.Triangle, material: u8) void {
+    fn rasterize(v: *dagm.Voxels, t: mesher.Triangle, material: u16) void {
         var long: f32 = 0;
         for (0..3) |a| {
             const b = t[(a + 1) % 3];
@@ -497,7 +498,7 @@ pub const World = struct {
 
     pub fn setVoxels(w: *World, list: []const Voxel) Error!void {
         // Nach Zellen ordnen; in jeder bleibt die Reihenfolge, der letzte Voxel gilt
-        const Item = struct { group: u32, voxel: u16, material: u8 };
+        const Item = struct { group: u32, voxel: u16, material: u16 };
         const Group = struct { cell: u32, len: u32 = 0, end: u32 = 0 };
         const items = try w.gpa.alloc(Item, list.len);
         defer w.gpa.free(items);
@@ -510,7 +511,7 @@ pub const World = struct {
         var last: u32 = 0;
         for (items, list) |*i, v| {
             if (!w.inside(.{ v.x, v.y, v.z }, 16)) return invalid("Voxel ({d}, {d}, {d}) liegt nicht in der Welt", .{ v.x, v.y, v.z });
-            if (v.material > 255) return invalid("Material {d} > 255", .{v.material});
+            if (v.material > dagm.max_material) return invalid("Material {d} > {d}", .{ v.material, dagm.max_material });
             const x: u32 = @intCast(v.x);
             const y: u32 = @intCast(v.y);
             const z: u32 = @intCast(v.z);
@@ -573,7 +574,7 @@ pub const World = struct {
         try w.tidy();
     }
 
-    pub fn getVoxel(w: *const World, x: i32, y: i32, z: i32) u8 {
+    pub fn getVoxel(w: *const World, x: i32, y: i32, z: i32) u16 {
         if (!w.inside(.{ x, y, z }, 16)) return 0;
         return w.dag.getVoxel(@intCast(x), @intCast(y), @intCast(z));
     }
@@ -660,7 +661,7 @@ pub const World = struct {
         if (w.smooth.end >= 1 << 24) return invalid("mehr als 2^24 Dreiecke mit Eckennormalen", .{});
         try w.smooth_gpu.grow(w.g, @as(usize, w.smooth.end) * 12);
         try w.g.write(w.smooth_gpu.ptr + @as(u64, r.start) * 12, std.mem.sliceAsBytes(m.smooth.items));
-        for (m.attributes.items, 1..) |*a, i| a.material |= (r.start + @as(u32, @intCast(i))) << 8;
+        for (m.attributes.items, 1..) |*a, i| a.index = @intCast(r.start + i);
         return r;
     }
 
@@ -672,7 +673,7 @@ pub const World = struct {
     }
 
     /// Prüft ein Netz und legt es in `w.mesh` ab. Ergebnis: seine Strahlenmaske
-    fn readMesh(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u8) Error!u32 {
+    fn readMesh(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u16) Error!u32 {
         const mesh = &w.mesh;
         mesh.clear();
         var mask: u32 = 0;
@@ -689,7 +690,7 @@ pub const World = struct {
                     c.* = mesher.packNormal(q[v]);
                 }
             }
-            if (m == 0) return invalid("Material 0 ist Luft", .{});
+            if (m == 0 or m > dagm.max_material) return invalid("Material {d} liegt nicht in 1..{d}", .{ m, dagm.max_material });
             const before = mesh.len();
             try mesh.add(w.gpa, t, m);
             if (mesh.len() == before) continue; // entartet
@@ -702,7 +703,7 @@ pub const World = struct {
     }
 
     /// Prüft Kugeln oder runde Strecken und legt sie in `w.mesh` ab.
-    fn readRound(w: *World, points: []const [4]f32, segments: ?[]const u32, materials: []const u8) Error!void {
+    fn readRound(w: *World, points: []const [4]f32, segments: ?[]const u32, materials: []const u16) Error!void {
         const mesh = &w.mesh;
         mesh.clear();
         if (materials.len == 0) return invalid("Netz ohne Fläche", .{});
@@ -714,7 +715,7 @@ pub const World = struct {
             if (std.mem.eql(f32, points[i][0..3], points[i + 1][0..3])) return invalid("Strecke ab Punkt {d} hat keine Länge", .{i});
         };
         for (materials) |m| {
-            if (m == 0) return invalid("Material 0 ist Luft", .{});
+            if (m == 0 or m > dagm.max_material) return invalid("Material {d} liegt nicht in 1..{d}", .{ m, dagm.max_material });
             if (w.clear[m]) return invalid("Wasser geht nur mit Dreiecken", .{}); // Strahlen treffen Kugeln nie von innen
             try mesh.attributes.append(w.gpa, .{ .normal = if (segments == null) mesher.normal_sphere else mesher.normal_segment, .material = m });
         }
@@ -722,11 +723,11 @@ pub const World = struct {
         if (segments) |s| try mesh.segments.appendSlice(w.gpa, s);
     }
 
-    pub fn createMesh(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u8) Error!u32 {
+    pub fn createMesh(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u16) Error!u32 {
         return w.addMesh(try w.readMesh(positions, indices, normals, materials));
     }
 
-    pub fn createRoundMesh(w: *World, points: []const [4]f32, segments: ?[]const u32, materials: []const u8) Error!u32 {
+    pub fn createRoundMesh(w: *World, points: []const [4]f32, segments: ?[]const u32, materials: []const u16) Error!u32 {
         try w.readRound(points, segments, materials);
         return w.addMesh(mask_of[0]);
     }
@@ -1139,7 +1140,7 @@ pub const World = struct {
         try b.counts.append(gpa, @intCast(middle - start));
         try b.counts.append(gpa, @intCast(b.flat.len() - middle));
         for (b.flat.attributes.items[start..]) |*x| if (x.material == 0) {
-            x.material = (node_section | (index + 1)) << 8;
+            x.index = @intCast(node_section | (index + 1));
         };
         if (w.shared_list.items.len == 0) return;
         try b.cells.ensureUnusedCapacity(gpa, w.shared_list.items.len);
@@ -1211,7 +1212,7 @@ pub const World = struct {
                 };
                 const c = k.w.cells.get(id).?;
                 if (c.shape == 0) for (k.mesh.attributes.items[start..]) |*x| {
-                    x.material = c.number << 8;
+                    x.index = @intCast(c.number);
                 };
                 k.counts[2 * i] = @intCast(middle - start);
                 k.counts[2 * i + 1] = @intCast(k.mesh.len() - middle);

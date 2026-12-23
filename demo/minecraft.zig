@@ -26,7 +26,7 @@ pub const File = struct {
     }
     fn bytes(f: File) usize {
         const h = f.head();
-        return 24 + @as(usize, h[2]) * 2 * @sizeOf(Pixels) + @as(usize, h[3]) * 20 + @as(usize, h[4]) * 4096 + @as(usize, h[5]) * 28 + @as(usize, h[0]) * h[1] * tall * 2;
+        return 24 + @as(usize, h[2]) * 2 * @sizeOf(Pixels) + @as(usize, h[3]) * 20 + @as(usize, h[4]) * 8192 + @as(usize, h[5]) * 28 + @as(usize, h[0]) * h[1] * tall * 2;
     }
     pub fn size(f: File) [3]i32 {
         return .{ @intCast(f.head()[0]), tall, @intCast(f.head()[1]) };
@@ -41,7 +41,7 @@ pub fn load(gpa: Allocator, ctx: *p.Context, f: File, texture: u32) !worldm.Worl
     var rest: []align(1) const u8 = f.data[24..];
     const pixels = take(&rest, [2]Pixels, h[2]);
     const materials = take(&rest, Material, h[3]);
-    const cells = take(&rest, [4096]u8, h[4]);
+    const cells = take(&rest, [4096]u16, h[4]);
     const lights = take(&rest, p.Light, h[5]);
     const grid = take(&rest, u16, @as(usize, width) * depth * tall);
 
@@ -59,7 +59,7 @@ pub fn load(gpa: Allocator, ctx: *p.Context, f: File, texture: u32) !worldm.Worl
     const ids = try gpa.alloc(u32, cells.len + 1);
     defer gpa.free(ids);
     ids[0] = 0;
-    for (cells, ids[1..]) |*v, *id| try check(p.pyr_create_cell(ctx, v, id));
+    for (cells, ids[1..]) |v, *id| try check(p.pyr_create_cell(ctx, &v, id));
     const all = try gpa.alloc(u32, grid.len);
     defer gpa.free(all);
     for (0..depth) |z| for (0..tall) |y| for (0..width) |x| {

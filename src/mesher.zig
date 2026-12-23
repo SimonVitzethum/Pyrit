@@ -5,11 +5,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// Je Dreieck auf der GPU: Normale (oktaedrisch, 2 x snorm16), Material in den
-/// unteren 8 Bit, darüber Nummer + 1 seiner Eckennormalen (0 = eben).
-/// Material 0 = am Treffer im HashDAG nachschlagen; darüber steht dann der Einstieg
-/// (`World.nodes`), mit Bit 31 ein Abschnitt, sonst eine Zelle.
-pub const Attribute = extern struct { normal: u32, material: u32 };
+/// Je Dreieck auf der GPU: Normale (oktaedrisch, 2 x 12 Bit), Material (16 Bit) und Nummer + 1
+/// seiner Eckennormalen (0 = eben). Material 0 = am Treffer im HashDAG nachschlagen; statt der
+/// Eckennormalen steht dann der Einstieg (`World.nodes`), mit Bit 23 ein Abschnitt, sonst eine Zelle.
+pub const Attribute = packed struct(u64) { normal: u24, material: u16, index: u24 = 0 };
 pub const Triangle = [3][3]f32;
 
 pub const Mesh = struct {
@@ -35,7 +34,7 @@ pub const Mesh = struct {
     }
 
     /// Entartete Dreiecke entfallen.
-    pub fn add(m: *Mesh, gpa: Allocator, t: Triangle, material: u32) !void {
+    pub fn add(m: *Mesh, gpa: Allocator, t: Triangle, material: u16) !void {
         var e: [3]f32 = undefined;
         var f: [3]f32 = undefined;
         for (0..3) |i| {
@@ -46,15 +45,24 @@ pub const Mesh = struct {
         const s = @abs(n[0]) + @abs(n[1]) + @abs(n[2]);
         if (!(s > 1e-16) or !std.math.isFinite(s)) return;
         try m.triangles.append(gpa, t);
-        try m.attributes.append(gpa, .{ .normal = packNormal(n), .material = material });
+        try m.attributes.append(gpa, .{ .normal = pack12(n), .material = material });
     }
 };
 
-/// Statt einer Normalen: sie ergibt sich am Treffer aus der Form. packNormal liefert nie -32768.
-pub const normal_sphere: u32 = 0x8000_8000;
-pub const normal_segment: u32 = 0x8000_8001;
+/// Statt einer Normalen: sie ergibt sich am Treffer aus der Form. pack12 liefert nie -2048.
+pub const normal_sphere: u24 = 0x800800;
+pub const normal_segment: u24 = 0x800801;
 
+/// 2 x snorm16
 pub fn packNormal(n: [3]f32) u32 {
+    const q = octahedral(n, 32767);
+    return @as(u16, @bitCast(@as(i16, @intCast(q[0])))) | @as(u32, @as(u16, @bitCast(@as(i16, @intCast(q[1]))))) << 16;
+}
+fn pack12(n: [3]f32) u24 {
+    const q = octahedral(n, 2047);
+    return @as(u12, @bitCast(@as(i12, @intCast(q[0])))) | @as(u24, @as(u12, @bitCast(@as(i12, @intCast(q[1]))))) << 12;
+}
+fn octahedral(n: [3]f32, range: f32) [2]i32 {
     const s = 1 / (@abs(n[0]) + @abs(n[1]) + @abs(n[2]));
     var u = n[0] * s;
     var v = n[1] * s;
@@ -63,9 +71,7 @@ pub fn packNormal(n: [3]f32) u32 {
         v = std.math.copysign(1 - @abs(u), v);
         u = a;
     }
-    const iu: i16 = @intFromFloat(@round(u * 32767));
-    const iv: i16 = @intFromFloat(@round(v * 32767));
-    return @as(u16, @bitCast(iu)) | @as(u32, @as(u16, @bitCast(iv))) << 16;
+    return .{ @intFromFloat(@round(u * range)), @intFromFloat(@round(v * range)) };
 }
 
 const edge = 16;

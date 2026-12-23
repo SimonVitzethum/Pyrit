@@ -76,11 +76,11 @@ fn smooth(a: f32, b: f32, x: f32) f32 {
     const t = std.math.clamp((x - a) / (b - a), 0, 1);
     return t * t * (3 - 2 * t);
 }
-fn tone(s: Stuff, x: i32, y: i32, z: i32) u8 {
+fn tone(s: Stuff, x: i32, y: i32, z: i32) u16 {
     return @intCast(@as(u32, @backingInt(s)) * 4 + (h3(x, y, z) & 3));
 }
 /// Farbe eines Voxels, für den Export
-pub fn colorOf(m: u8) [3]f32 {
+pub fn colorOf(m: u16) [3]f32 {
     for (palette) |r| if (@backingInt(r[0]) == m >> 2) {
         const f = 1 + r[2] * (float(m & 3) - 1.5) / 1.5;
         return .{ r[1][0] * f, r[1][1] * f, r[1][2] * f };
@@ -91,14 +91,14 @@ pub fn colorOf(m: u8) [3]f32 {
         else => .{ 1, 0.6, 0.3 },
     };
 }
-pub fn isWater(m: u8) bool {
+pub fn isWater(m: u16) bool {
     return m >> 2 == @backingInt(Stuff.water);
 }
-fn flat(s: Stuff, t: u32) u8 {
+fn flat(s: Stuff, t: u32) u16 {
     return @intCast(@as(u32, @backingInt(s)) * 4 + t);
 }
 
-const Voxels = [4096]u8;
+const Voxels = [4096]u16;
 fn index(x: usize, y: usize, z: usize) usize {
     return x + 16 * (y + 16 * z);
 }
@@ -112,7 +112,7 @@ const Model = struct {
     lights: [4][3]f32 = undefined,
     light_count: usize = 0,
 
-    fn put(m: *Model, a: Allocator, x: i32, y: i32, z: i32, v: u8, over: bool, trunk: bool) !void {
+    fn put(m: *Model, a: Allocator, x: i32, y: i32, z: i32, v: u16, over: bool, trunk: bool) !void {
         const e = try m.cells.getOrPut(a, .{ x >> 4, y >> 4, z >> 4 });
         if (!e.found_existing) {
             e.value_ptr.* = try a.create(Part);
@@ -277,7 +277,7 @@ const Model = struct {
             const x = @as(i32, @intCast(xi)) - 4;
             const z = @as(i32, @intCast(zi)) - 4;
             const e = @max(@abs(2 * x + 1), @abs(2 * z + 1));
-            const v: u8 = if (y < 32) (if (e <= (if (y < 4) @as(u32, 5) else 3)) flat(.timber, 1) else 0) else if (y == 32 or y == 41) (if (e <= 7) flat(.timber, 0) else 0) else if (y > 41) (if (e <= 5) flat(.timber, 0) else 0) else if (e <= 3) flat(.lamp, 0) else if (@abs(2 * x + 1) == 7 and @abs(2 * z + 1) == 7) flat(.timber, 0) else 0;
+            const v: u16 = if (y < 32) (if (e <= (if (y < 4) @as(u32, 5) else 3)) flat(.timber, 1) else 0) else if (y == 32 or y == 41) (if (e <= 7) flat(.timber, 0) else 0) else if (y > 41) (if (e <= 5) flat(.timber, 0) else 0) else if (e <= 3) flat(.lamp, 0) else if (@abs(2 * x + 1) == 7 and @abs(2 * z + 1) == 7) flat(.timber, 0) else 0;
             if (v != 0) try m.put(a, 8 + x, y, 8 + z, v, true, true);
         };
         m.lights[0] = .{ 0.5, 37.0 / 16.0, 0.5 };
@@ -289,7 +289,7 @@ const Model = struct {
     const house_z = 128;
 
     /// Fachwerkhaus als Funktion des Orts; `kind` wählt Größe und Farben.
-    fn houseVoxel(x: i32, y: i32, z: i32, kind: i32) u8 {
+    fn houseVoxel(x: i32, y: i32, z: i32, kind: i32) u16 {
         const wall_top: i32 = if (kind == 1) 100 else 58;
         const lx = house_x;
         const lz = house_z;
@@ -345,7 +345,7 @@ const Model = struct {
         if (post or beam or brace) return if (depth <= 5) tone(.timber, u >> 1, y >> 4, 7) else 0;
         return if (depth >= 1) tone(.plaster, x >> 2, y >> 2, z >> 2) else 0;
     }
-    fn lampAtDoor(x: i32, y: i32, z: i32) u8 {
+    fn lampAtDoor(x: i32, y: i32, z: i32) u16 {
         if (x < 101 or x > 106 or z < -7 or z >= 0 or y < 36 or y > 47) return 0;
         if (y == 46 and x >= 103 and x <= 104) return flat(.timber, 0);
         if (z < -6 or z > -1) return 0;
@@ -395,7 +395,7 @@ const sculpture_at = V3{ 256, 84, 256 };
 const sculpture_radius = 15;
 
 /// Gyroid (Periode 8 Einheiten) in einer Kugel mit goldenem Kern
-fn sculpture(x: f32, y: f32, z: f32) u8 {
+fn sculpture(x: f32, y: f32, z: f32) u16 {
     const d = V3{ x, y, z } - sculpture_at;
     const r = @sqrt(dot(d, d));
     if (r > sculpture_radius - 0.5) return 0;
@@ -477,7 +477,7 @@ pub const World = struct {
             const n = words[i + 1];
             if (words[i] >= 2) { // runde Strecken: Punkte, Strecken, Stoff
                 const m = words[i + 2];
-                const mats = try gpa.alloc(u8, m);
+                const mats = try gpa.alloc(u16, m);
                 defer gpa.free(mats);
                 @memset(mats, @intCast(words[i + 3 + n * 4 + m]));
                 const create = if (words[i] == 3) &p.pyr_create_round_shape else &p.pyr_create_round_mesh;
@@ -485,7 +485,7 @@ pub const World = struct {
                 i += 4 + n * 4 + m;
                 continue;
             }
-            const mats = try gpa.alloc(u8, n);
+            const mats = try gpa.alloc(u16, n);
             defer gpa.free(mats);
             @memset(mats, @intCast(words[i + 2 + n * 18]));
             const create = if (words[i] != 0) &p.pyr_create_shape else &p.pyr_create_mesh;
@@ -564,14 +564,14 @@ pub const World = struct {
         try check(p.pyr_add_instance(w.ctx, mesh, &.{ s, 0, 0, o[0], 0, s, 0, o[1], 0, 0, s, o[2] }, &id));
     }
 
-    fn surface(w: *World, f: *const fn (f32, f32, [2]f32) V3, q: [2]f32, nu: u32, nv: u32, material: u8) !u32 {
+    fn surface(w: *World, f: *const fn (f32, f32, [2]f32) V3, q: [2]f32, nu: u32, nv: u32, material: u16) !u32 {
         const pos = try w.gpa.alloc([3]f32, (nu + 1) * (nv + 1));
         defer w.gpa.free(pos);
         const normal = try w.gpa.alloc([3]f32, pos.len);
         defer w.gpa.free(normal);
         const list = try w.gpa.alloc([6]u32, nu * nv);
         defer w.gpa.free(list);
-        const mats = try w.gpa.alloc(u8, nu * nv * 2);
+        const mats = try w.gpa.alloc(u16, nu * nv * 2);
         defer w.gpa.free(mats);
         @memset(mats, material);
         for (pos, normal, 0..) |*x, *n, i| {
@@ -954,7 +954,7 @@ const Builder = struct {
         for (0..2 * r + 1) |k| for (0..2 * r + 1) |j| for (0..2 * r + 1) |i| {
             const o = [3]i32{ lo[0] + @as(i32, @intCast(i)), lo[1] + @as(i32, @intCast(j)), lo[2] + @as(i32, @intCast(k)) };
             var v: Voxels = undefined;
-            var any: u8 = 0;
+            var any: u16 = 0;
             for (&v, 0..) |*x, n| {
                 x.* = sculpture(float(o[0]) + (float(n & 15) + 0.5) / 16, float(o[1]) + (float(n >> 4 & 15) + 0.5) / 16, float(o[2]) + (float(n >> 8) + 0.5) / 16);
                 any |= x.*;
@@ -999,7 +999,7 @@ const Builder = struct {
             if (b.grid[at(x, y - 1, z) orelse continue] == 0) continue;
             // Halme darf die Pflanze ersetzen, sonst nichts
             const taken = for (b.cells.items[b.grid[at(x, y, z) orelse continue]]) |m| {
-                if (m != 0) switch (@as(Stuff, @fromBackingInt(m >> 2))) {
+                if (m != 0) switch (@as(Stuff, @fromBackingInt(@intCast(m >> 2)))) {
                     .grass, .grass_dry, .flower_red, .flower_yellow, .flower_blue => {},
                     else => break true,
                 };
@@ -1028,10 +1028,10 @@ const Builder = struct {
 const Plant = struct {
     pos: std.ArrayList(V3) = .empty,
     normal: std.ArrayList([3]f32) = .empty,
-    mats: std.ArrayList(u8) = .empty,
+    mats: std.ArrayList(u16) = .empty,
     a: Allocator,
 
-    fn tri(m: *Plant, q: [3]V3, n: ?[3]V3, material: u8) !void {
+    fn tri(m: *Plant, q: [3]V3, n: ?[3]V3, material: u16) !void {
         const f = norm(cross(q[1] - q[0], q[2] - q[0]));
         for (q, 0..) |x, i| {
             try m.pos.append(m.a, .{ std.math.clamp(x[0], 0, 1), std.math.clamp(x[1], 0, 1), std.math.clamp(x[2], 0, 1) });

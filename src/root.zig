@@ -24,7 +24,7 @@ pub const Context = struct {
     world: worldm.World,
     r: renderer.Renderer,
     textures: std.ArrayList([2]texture.Image) = .empty,
-    tints: [256][3][3]f32 = @splat(@splat(@splat(0))), // mittlere Farbe je Material und Seite
+    tints: [dag.max_material + 1][3][3]f32 = @splat(@splat(@splat(0))), // mittlere Farbe je Material und Seite
 };
 
 fn code(e: anyerror) c_int {
@@ -106,7 +106,7 @@ fn resize(c: *Context, width: u32, height: u32) !void {
 }
 
 pub export fn pyr_set_material(c: *Context, index: u32, m: *const Material) c_int {
-    if (index < 1 or index > 255) return bad("Material liegt nicht in 1..255");
+    if (index < 1 or index > dag.max_material) return bad("Material liegt nicht in 1..4095");
     if (m.kind > 2) return bad("unbekannte Materialart");
     if (!(m.emission >= 0)) return bad("Leuchtstärke ist negativ");
     c.world.setClear(index, m.kind == 1) catch |e| return code(e);
@@ -126,7 +126,7 @@ fn setMaterial(c: *Context, index: u32, v: [4]f32) !void {
 
 /// Texturen eines Materials; seine Farbe wird deren Mittel
 pub export fn pyr_set_texture(c: *Context, index: u32, faces: u32, size: u32, color: [*]const [4]u8, surface: ?[*]const [4]u8) c_int {
-    if (index == 0 or index > 255) return bad("Materialnummer liegt nicht in 1..255");
+    if (index < 1 or index > dag.max_material) return bad("Material liegt nicht in 1..4095");
     if (faces == 0 or faces > 7) return bad("unbekannte Seiten");
     if (size < 4 or size > 4096 or !std.math.isPowerOfTwo(size)) return bad("Kantenlänge muss eine Zweierpotenz von 4 bis 4096 sein");
     return result(setTexture(c, index, faces, size, color[0 .. @as(usize, size) * size], if (surface) |s| s[0 .. @as(usize, size) * size] else null));
@@ -149,7 +149,7 @@ fn setTexture(c: *Context, index: u32, faces: u32, size: u32, color: []const [4]
     for (0..3) |f| {
         if (faces >> @intCast(f) & 1 == 0) continue;
         const pair = [2]u64{ new[0].object, new[1].object };
-        try c.g.write(c.r.palette + 256 * 16 + index * @sizeOf(texture.Set) + f * 16, std.mem.asBytes(&pair));
+        try c.g.write(c.r.palette + (dag.max_material + 1) * 16 + index * @sizeOf(texture.Set) + f * 16, std.mem.asBytes(&pair));
     }
     // Abpraller sehen nur diese Farbe
     const old = &c.tints[index];
@@ -184,14 +184,14 @@ pub export fn pyr_raycast(c: *Context, origin: *const [3]f32, direction: *const 
     return 0;
 }
 
-pub export fn pyr_create_shape(c: *Context, positions: [*]const [3]f32, vertex_count: u32, indices: ?[*]const u32, normals: ?[*]const [3]f32, triangle_count: u32, materials: [*]const u8, out: *u32) c_int {
+pub export fn pyr_create_shape(c: *Context, positions: [*]const [3]f32, vertex_count: u32, indices: ?[*]const u32, normals: ?[*]const [3]f32, triangle_count: u32, materials: [*]const u16, out: *u32) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
     if (indices == null and @as(u64, triangle_count) * 3 > vertex_count) return bad("zu wenige Eckpunkte");
     out.* = c.world.createShape(positions[0..vertex_count], if (indices) |i| i[0 .. @as(usize, triangle_count) * 3] else null, if (normals) |n| n[0..vertex_count] else null, materials[0..triangle_count]) catch |e| return code(e);
     return 0;
 }
-pub export fn pyr_create_mesh(c: *Context, positions: [*]const [3]f32, vertex_count: u32, indices: ?[*]const u32, normals: ?[*]const [3]f32, triangle_count: u32, materials: [*]const u8, out: *u32) c_int {
+pub export fn pyr_create_mesh(c: *Context, positions: [*]const [3]f32, vertex_count: u32, indices: ?[*]const u32, normals: ?[*]const [3]f32, triangle_count: u32, materials: [*]const u16, out: *u32) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
     if (indices == null and @as(u64, triangle_count) * 3 > vertex_count) return bad("zu wenige Eckpunkte");
@@ -199,18 +199,18 @@ pub export fn pyr_create_mesh(c: *Context, positions: [*]const [3]f32, vertex_co
     return 0;
 }
 /// `segments` null: jeder Punkt eine Kugel
-fn roundArguments(points: [*]const [4]f32, point_count: u32, segments: ?[*]const u32, count: u32, materials: [*]const u8) ?struct { []const [4]f32, ?[]const u32, []const u8 } {
+fn roundArguments(points: [*]const [4]f32, point_count: u32, segments: ?[*]const u32, count: u32, materials: [*]const u16) ?struct { []const [4]f32, ?[]const u32, []const u16 } {
     if (segments == null and count != point_count) return null;
     return .{ points[0..point_count], if (segments) |s| s[0..count] else null, materials[0..count] };
 }
-pub export fn pyr_create_round_shape(c: *Context, points: [*]const [4]f32, point_count: u32, segments: ?[*]const u32, count: u32, materials: [*]const u8, out: *u32) c_int {
+pub export fn pyr_create_round_shape(c: *Context, points: [*]const [4]f32, point_count: u32, segments: ?[*]const u32, count: u32, materials: [*]const u16, out: *u32) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
     const a = roundArguments(points, point_count, segments, count, materials) orelse return bad("ohne Strecken braucht jeder Punkt ein Material");
     out.* = c.world.createRoundShape(a[0], a[1], a[2]) catch |e| return code(e);
     return 0;
 }
-pub export fn pyr_create_round_mesh(c: *Context, points: [*]const [4]f32, point_count: u32, segments: ?[*]const u32, count: u32, materials: [*]const u8, out: *u32) c_int {
+pub export fn pyr_create_round_mesh(c: *Context, points: [*]const [4]f32, point_count: u32, segments: ?[*]const u32, count: u32, materials: [*]const u16, out: *u32) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
     const a = roundArguments(points, point_count, segments, count, materials) orelse return bad("ohne Strecken braucht jeder Punkt ein Material");

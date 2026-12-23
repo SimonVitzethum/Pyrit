@@ -105,11 +105,11 @@ fn voxels() !void {
     var kinds: [12]u32 = undefined;
     kinds[0] = 0;
     for (kinds[1..], 1..) |*k, i| {
-        var v: [4096]u8 = undefined;
+        var v: [4096]u16 = undefined;
         for (&v, 0..) |*x, j| {
             const a = [3]f32{ @floatFromInt(j & 15), @floatFromInt(j >> 4 & 15), @floatFromInt(j >> 8) };
             const d = (a[0] - 7.5) * (a[0] - 7.5) + (a[1] - 7.5) * (a[1] - 7.5) + (a[2] - 7.5) * (a[2] - 7.5);
-            const m: u8 = @intCast(1 + (j / 5 + i) % 7);
+            const m: u16 = @intCast(1 + (j / 5 + i) % 7);
             x.* = if (i < 5 or d < @as(f32, @floatFromInt(i * i))) m else 0;
         }
         ok(p.pyr_create_cell(ctx, &v, k));
@@ -227,7 +227,7 @@ fn textures() void {
     std.debug.assert(p.pyr_set_texture(ctx, 1, 8, n, &pixels, null) == 2);
     std.debug.assert(p.pyr_set_texture(ctx, 1, 1, 48, &pixels, null) == 2);
     var cell: u32 = 0;
-    const v: [4096]u8 = @splat(1);
+    const v: [4096]u16 = @splat(1);
     ok(p.pyr_create_cell(ctx, &v, &cell));
     ok(p.pyr_set_cells(ctx, &.{ 16, 16, 16 }, &.{ 1, 1, 1 }, &.{cell}));
     ok(p.pyr_commit(ctx, null));
@@ -295,7 +295,7 @@ fn shapes() !void {
     // zwei Kugeln, die auf 16^3 Voxel vergröbert gleich sind
     for (0..4) |i| {
         const s: f32 = if (i % 2 == 0) 0.45 else 0.451;
-        const mats: [1600]u8 = @splat(3);
+        const mats: [1600]u16 = @splat(3);
         soup.clearRetainingCapacity();
         try sphere(&soup, &.{ s, 0, 0, 0.5, 0, s, 0, 0.5, 0, 0, s, 0.5 });
         const n: u32 = @intCast(soup.items.len);
@@ -305,7 +305,7 @@ fn shapes() !void {
     var good = kinds[0] != kinds[1] and kinds[0] == again[0] and kinds[1] == again[1];
     soup.items[0][0] = 2;
     good = good and p.pyr_create_shape(ctx, soup.items.ptr, 3, null, null, 1, &.{3}, &again[0]) == 2;
-    const v: [4096]u8 = @splat(5);
+    const v: [4096]u16 = @splat(5);
     ok(p.pyr_create_cell(ctx, &v, &kinds[2]));
 
     const n = 12;
@@ -420,7 +420,7 @@ fn rounds() !void {
     const balls = [_][4]f32{ .{ 0.3, 0.3, 0.3, 0.25 }, .{ 0.7, 0.6, 0.6, 0.2 } };
     const wire = [_][4]f32{ .{ 0.2, 0.7, 0.2, 0.12 }, .{ 0.8, 0.6, 0.7, 0.04 }, .{ 0.8, 0.2, 0.8, 0.15 } };
     const t = [12]f32{ 1.5, 0.6, 0.0, 21.5, -0.4, 1.0, 0.25, 9.5, 0.15, 0.0, -1.5, 23 };
-    const mats: [100000]u8 = @splat(1);
+    const mats: [100000]u16 = @splat(1);
     const a = try gpa.alloc(f32, w * h * 3);
     defer gpa.free(a);
     const b = try gpa.alloc(f32, w * h * 3);
@@ -482,7 +482,7 @@ fn meshes() !void {
     const t = [12]f32{ 3.0, 1.2, 0.0, 30, -0.8, 1.0, 0.5, 16, 0.3, 0.0, -4.0, 30 };
     var soup: std.ArrayList([3]f32) = .empty;
     defer soup.deinit(std.heap.c_allocator);
-    const mats: [2000]u8 = @splat(1);
+    const mats: [2000]u16 = @splat(1);
     const cam = look(.{ 24, 22, 14 }, .{ 30, 16, 30 });
     var a: [w * h][4]u8 = undefined;
     var id: u32 = 0;
@@ -516,7 +516,7 @@ fn meshes() !void {
 
 fn reference() !void {
     var cell: u32 = 0;
-    const v: [4096]u8 = @splat(2);
+    const v: [4096]u16 = @splat(2);
     ok(p.pyr_create_cell(ctx, &v, &cell));
     var floor: [64 * 64]u32 = @splat(cell);
     ok(p.pyr_set_cells(ctx, &.{ 0, 8, 0 }, &.{ 64, 1, 64 }, &floor));

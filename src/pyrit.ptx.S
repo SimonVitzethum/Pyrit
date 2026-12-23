@@ -155,6 +155,9 @@
 #define UNOCT16(x, y, z, src) { .reg .s32 iu;  shl.b32 iu, src, 16;  shr.s32 iu, iu, 16;  cvt.rn.f32.s32 x, iu; \
     mov.b32 iu, src;  shr.s32 iu, iu, 16;  cvt.rn.f32.s32 y, iu; \
     mul.f32 x, x, 3.05185095e-5;  mul.f32 y, y, 3.05185095e-5;  OCTFOLD(x, y, z) }
+#define UNOCT12(x, y, z, src) { .reg .s32 iu;  shl.b32 iu, src, 20;  shr.s32 iu, iu, 20;  cvt.rn.f32.s32 x, iu; \
+    shl.b32 iu, src, 8;  shr.s32 iu, iu, 20;  cvt.rn.f32.s32 y, iu; \
+    mul.f32 x, x, 4.88519785e-4;  mul.f32 y, y, 4.88519785e-4;  OCTFOLD(x, y, z) }
 // distance of two packed normals; a: value in bits 0-15, b: value in bits 16-31
 #define NDIFF(d, a, b) { .reg .s32 x_, y_;  .reg .u32 t_, e_;  bfe.u32 t_, b, 16, 8;  mov.b32 x_, t_;  bfe.u32 t_, a, 0, 8; \
     mov.b32 y_, t_;  sub.s32 x_, x_, y_;  abs.s32 x_, x_;  mov.b32 e_, x_;  bfe.u32 t_, b, 24, 8;  mov.b32 x_, t_; \
@@ -166,7 +169,7 @@
       CROSS(u0, u1, u2, c0, c1, c2, a0, a1, a2)  DOT(t1, u0, u1, u2, nx, ny, nz) \
       CROSS(u0, u1, u2, a0, a1, a2, b0, b1, b2)  DOT(t2, u0, u1, u2, nx, ny, nz) \
       mov.f32 nx, t0;  mov.f32 ny, t1;  mov.f32 nz, t2;  NORMALIZE(nx, ny, nz) }
-// One hit path for every geometry. Per triangle: {normal oct16, material + smooth normals}.
+// One hit path for every geometry. Per triangle: normal (24 bits), material (16), smooth normals (24).
 // Material 0 = ask the DAG; the upper bits then number the cell (or, with bit 23, section). Leaves the true normal in n and the smooth one in s_n; both
 // face the ray. MASK 1: everything but water, 3: all.
 #define CLOSEST(MASK) { .reg .u32 h_, pr, ii, on, sg_, sm, o0, o1, o2, b0_, b1_;  .reg .u64 a_;  .reg .f32 dc, sn;  .reg .pred q_; \
@@ -176,11 +179,12 @@
     call (pr), _optix_hitobject_get_primitive_idx, (); \
     call (ii), _optix_hitobject_get_instance_id, (); \
     and.b32 sg_, ii, 0x8000000;  and.b32 ii, ii, 0x7ffffff; \
-    add.u32 pr, pr, ii;  CP(a_, P_ATTR)  mad.wide.u32 a_, pr, 8, a_;  ld.global.v2.u32 {on, trimat}, [a_]; \
+    add.u32 pr, pr, ii;  CP(a_, P_ATTR)  mad.wide.u32 a_, pr, 8, a_;  ld.global.v2.u32 {on, sm}, [a_]; \
+    and.b32 trimat, sm, 255;  shl.b32 trimat, trimat, 8;  shr.u32 o0, on, 24;  or.b32 trimat, trimat, o0;  and.b32 on, on, 0xffffff;  shr.u32 sm, sm, 8;  mov.u32 num, sm; \
     { .reg .f32 px, py, pz, pr_, qx_, qy_, qz_, qr_; \
       .reg .f32 a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, i0, i1, i2, det, vx_, vy_, vz_, l2, al, k_, h_l;  .reg .u32 in_; \
-    setp.eq.u32 q_, on, 0x80008000;  @q_ bra BALL;  setp.eq.u32 q_, on, 0x80008001;  @q_ bra TUBE; \
-    UNOCT16(nx, ny, nz, on)  bra NORMAL1; \
+    setp.eq.u32 q_, on, 0x800800;  @q_ bra BALL;  setp.eq.u32 q_, on, 0x800801;  @q_ bra TUBE; \
+    UNOCT12(nx, ny, nz, on)  bra NORMAL1; \
     /* sphere or swept sphere: normal from the nearest point of the axis, in object space */ \
   BALL: \
       call (px, py, pz, pr_), _optix_hitobject_get_sphere_data, (); \
@@ -210,7 +214,6 @@
   NORMAL0: NORMALIZE(nx, ny, nz) \
   NORMAL1: } \
     mov.f32 snx, nx;  mov.f32 sny, ny;  mov.f32 snz, nz; \
-    shr.u32 sm, trimat, 8;  and.b32 trimat, trimat, 255;  mov.u32 num, sm; \
     setp.eq.u32 q_, sm, 0;  setp.eq.or.u32 q_, trimat, 0, q_;  @q_ bra FLAT; \
     { .reg .f32 bu, bv, bw, x_, y_, z_;  .reg .u32 zero_, one_;  mov.u32 zero_, 0;  mov.u32 one_, 1; \
       call (b0_), _optix_hitobject_get_attribute, (zero_);  call (b1_), _optix_hitobject_get_attribute, (one_); \
@@ -260,7 +263,7 @@
     mad.wide.u32 a, cnt, 4, a;  ld.global.u32 ptr, [a+8]; \
     sub.u32 s, s, 2;  setp.ne.u32 q, s, 0;  @q bra DAGL; \
     and.b32 ix, vx, 3;  bfi.b32 ix, vy, ix, 2, 2;  bfi.b32 ix, vz, ix, 4, 2; \
-    mad.wide.u32 a, ptr, 4, pool;  cvt.u64.u32 bel, ix;  add.u64 a, a, bel;  ld.global.u8 mat, [a]; \
+    mad.wide.u32 a, ptr, 4, pool;  mad.wide.u32 a, ix, 2, a;  ld.global.u16 mat, [a]; \
     setp.ne.u32 q, mat, 0;  @q bra DAGE; \
   DAGR: add.u32 att, att, 1;  setp.gt.u32 q, att, 7;  @q bra DAGE; \
     ACROSS(vx, bx, ox, nx, 1)  ACROSS(vy, by, oy, ny, 2)  ACROSS(vz, bz, oz, nz, 4)  bra DAGS; \
@@ -565,7 +568,7 @@ SOLID:
         .reg .u32 fc;
         .reg .pred q, level, xs, metal;
         .reg .f32 s, t, ds, dt, w, l, co, a0, a1, b0, b1, bx, by, bz, rough, f0, fr, fg, fb, nv, nl, nh, k, a2, hx, hy, hz;
-        CP(ta, P_PAL)  add.u64 ta, ta, 4096;  mad.wide.u32 ta, mat, 48, ta;
+        CP(ta, P_PAL)  add.u64 ta, ta, 65536;  mad.wide.u32 ta, mat, 48, ta;
         setp.gt.f32 q, ny, 0.5;  selp.u32 fc, 1, 0, q;  setp.lt.f32 q, ny, -0.5;  selp.u32 fc, 2, fc, q;
         mad.wide.u32 ta, fc, 16, ta;  ld.global.v2.u64 {tc, ts}, [ta];
         setp.eq.u64 q, tc, 0;  @q bra TEXEND;

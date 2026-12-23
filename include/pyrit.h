@@ -84,7 +84,7 @@ int pyr_create(const PyrInfo *info, PyrContext **out);
 void pyr_destroy(PyrContext *ctx);
 int pyr_resize(PyrContext *ctx, uint32_t width, uint32_t height);
 
-/* index 1..255 */
+/* index 1..4095 */
 int pyr_set_material(PyrContext *ctx, uint32_t index, const PyrMaterial *material);
 
 /* Texture for a material, after pyr_set_material; one tile per world unit. faces: 1 sides,
@@ -97,13 +97,13 @@ int pyr_set_texture(PyrContext *ctx, uint32_t material, uint32_t faces, uint32_t
                     const uint8_t *color, const uint8_t *surface);
 
 /* Registers 16^3 voxels (x + 16*(y + 16*z)); equal content yields equal storage. Handle 0 = empty cell. */
-int pyr_create_cell(PyrContext *ctx, const uint8_t voxels[4096], uint32_t *cell);
+int pyr_create_cell(PyrContext *ctx, const uint16_t voxels[4096], uint32_t *cell);
 /* A cell of any shape: a triangle mesh inside 0..1 on each axis, arguments as in
  * pyr_create_mesh. The handle works like one from pyr_create_cell: each shape is stored
  * once and instanced wherever pyr_set_cells puts it. Voxel functions see it rounded to
  * 16^3 voxels; pyr_set_voxels inside such a cell turns that cell into voxels. */
 int pyr_create_shape(PyrContext *ctx, const float *positions, uint32_t vertex_count,
-                     const uint32_t *indices, const float *normals, uint32_t triangle_count, const uint8_t *materials, uint32_t *cell);
+                     const uint32_t *indices, const float *normals, uint32_t triangle_count, const uint16_t *materials, uint32_t *cell);
 /* Writes a box of cells, handles in x + size[0]*(y + size[1]*z) order. */
 int pyr_set_cells(PyrContext *ctx, const int32_t origin[3], const int32_t size[3], const uint32_t *cells);
 /* Writes single voxels anywhere, independent of cells. */
@@ -112,20 +112,20 @@ int pyr_get_voxel(PyrContext *ctx, int32_t x, int32_t y, int32_t z, uint32_t *ma
 /* First voxel along a ray (CPU, voxels only). *found is 0 or 1. */
 int pyr_raycast(PyrContext *ctx, const float origin[3], const float direction[3], float max_t, PyrHit *hit, int *found);
 
-/* Any triangle mesh. materials: one byte per triangle. indices may be NULL (triangle
+/* Any triangle mesh. materials: one per triangle. indices may be NULL (triangle
  * soup). normals: one per vertex for smooth shading, or NULL for flat triangles. */
 int pyr_create_mesh(PyrContext *ctx, const float *positions, uint32_t vertex_count,
-                    const uint32_t *indices, const float *normals, uint32_t triangle_count, const uint8_t *materials, uint32_t *mesh);
+                    const uint32_t *indices, const float *normals, uint32_t triangle_count, const uint16_t *materials, uint32_t *mesh);
 /* Round shapes without triangles. points: centre and radius. segments NULL: every point is a
  * sphere (count = point_count). Otherwise segment i joins point segments[i] and the one after
  * it, round ends included, the radius changing evenly: hair, wires, branches, spikes. One
  * material per sphere or segment, no water. RTX 50 cards intersect both in hardware. */
 int pyr_create_round_mesh(PyrContext *ctx, const float *points, uint32_t point_count, const uint32_t *segments,
-                          uint32_t count, const uint8_t *materials, uint32_t *mesh);
+                          uint32_t count, const uint16_t *materials, uint32_t *mesh);
 /* The same as a cell of the grid, inside 0..1 on each axis but for a rim of 1/4, so
  * that rods can run on into the next cell; see pyr_create_shape. */
 int pyr_create_round_shape(PyrContext *ctx, const float *points, uint32_t point_count, const uint32_t *segments,
-                           uint32_t count, const uint8_t *materials, uint32_t *cell);
+                           uint32_t count, const uint16_t *materials, uint32_t *cell);
 /* Fails while instances of the mesh exist. */
 int pyr_destroy_mesh(PyrContext *ctx, uint32_t mesh);
 /* transform: row-major 3x4, any invertible matrix */
