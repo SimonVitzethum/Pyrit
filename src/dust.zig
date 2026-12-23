@@ -38,6 +38,7 @@ pub const Dust = struct {
     lists: gpu.Ptr = 0,
     tiles: gpu.Ptr = 0,
     tiles_bytes: usize = 0,
+    tiles_count: usize = 0,
     sprites: gpu.Ptr = 0,
     images: [most_sprites]texture.Image = @splat(.{}),
     old: std.ArrayList(texture.Image) = .empty, // ersetzt; ein Bild könnte sie noch lesen
@@ -125,8 +126,12 @@ pub const Dust = struct {
         p.dust_words = (d.count + 31) / 32;
         p.dust_wide = (p.width + tile - 1) / tile;
         const n = @as(usize, p.dust_wide) * ((p.height + tile - 1) / tile);
-        const bytes = n * (p.dust_words * 4 + 8);
-        if (bytes > d.tiles_bytes) {
+        // je Kachel: welche Wörter belegt sind, der Kopf ihrer Liste, dann ein Bit je Teilchen. Die Bits sind
+        // zwischen zwei Bildern alle null, ihr Zeilenmaß darf sich ändern; der feste Teil steht davor.
+        const front = n * (most / 32 / 32 * 4 + 8);
+        const bytes = front + n * p.dust_words * 4;
+        if (bytes > d.tiles_bytes or n != d.tiles_count) {
+            d.tiles_count = n;
             g.free(&d.tiles);
             d.tiles_bytes = 0;
             d.tiles = try g.allocZero(bytes + bytes / 2);
@@ -137,7 +142,7 @@ pub const Dust = struct {
         p.dust_light = d.light;
         p.dust_memory = d.memory;
         p.dust_seen = d.seen;
-        p.dust_tiles = d.tiles;
+        p.dust_tiles = d.tiles + front;
         p.dust_lists = d.lists;
         p.dust_room = list_room - 1;
         p.sprites = d.sprites;

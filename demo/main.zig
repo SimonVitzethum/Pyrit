@@ -396,6 +396,10 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
     var cpu: f64 = 0;
     var dusty: f64 = 0;
     const step = o.speed / 160;
+    if (herd) |*h| for (0..2) |_| { // zum Start versammeln, zählt nicht mit
+        try h.step(overland(w, @as(f32, @floatFromInt(if (edit) frames else 0)) * step).eye, 0);
+        try h.wait();
+    };
     for (pictures, whole, 0..) |*t, *a, i| {
         const cam = overland(w, @as(f32, @floatFromInt(if (edit) frames + i else i)) * step); // liest Höhen, zählt nicht mit
         const x = cam.eye[0] + cam.forward[0] * 40;
@@ -462,6 +466,20 @@ fn tour(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options, n
 }
 
 /// Rendert eine ruhige Ansicht und schreibt sie als PPM.
+/// Der Boden, auf den ein Blick trifft
+fn aim(w: *worldm.World, eye: V3, forward: V3) !?V3 {
+    if (w.land) |l| {
+        const q = (try l.pick(eye, forward, 300) orelse return null)[1];
+        return .{ @as(f32, @floatFromInt(q[0])) + 0.5, @floatFromInt(q[1]), @as(f32, @floatFromInt(q[2])) + 0.5 };
+    }
+    var t: f32 = 0;
+    while (t < 300) : (t += 1.0 / 16.0) {
+        const q = eye + forward * @as(V3, @splat(t));
+        if (q[1] <= w.height(q[0], q[2])) return q;
+    }
+    return null;
+}
+
 fn picture(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options, path: []const u8) !void {
     var cam = if (o.spin) panorama(o.at) else flight(w, o.at);
     if (o.view) |v| {
@@ -473,16 +491,16 @@ fn picture(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
     const goal: V3 = cam.eye;
     const ahead = cam.forward;
     const side = worldm.norm(.{ -cam.forward[2], 0, cam.forward[0] });
-    if (o.fire) if (w.land) |l| if (try l.pick(goal, ahead, 300)) |q| {
-        dust.fire = .{ @as(f32, @floatFromInt(q[1][0])) + 0.5, @as(f32, @floatFromInt(q[1][1])) + 0.1, @as(f32, @floatFromInt(q[1][2])) + 0.5 };
+    if (o.fire) if (try aim(w, goal, ahead)) |q| {
+        dust.fire = q + V3{ 0, 0.1, 0 };
     };
     var ms: f64 = 0;
     for (0..o.frames) |i| {
         var s: p.RenderStats = undefined;
         cam.eye = goal - side * @as(V3, @splat(o.move * @as(f32, @floatFromInt(o.frames - 1 - i))));
-        if (o.crater != 0 and i + o.since == o.frames) if (w.land) |l| if (try l.pick(goal, ahead, 300)) |q| { // kurz vor Schluss
-            try dust.blast(.{ @floatFromInt(q[0][0]), @floatFromInt(q[0][1]), @floatFromInt(q[0][2]) }, @floatFromInt(o.crater));
-            try w.blast(.{ q[0][0] * 16, q[0][1] * 16, q[0][2] * 16 }, o.crater * 16);
+        if (o.crater != 0 and i + o.since == o.frames) if (try aim(w, goal, ahead)) |q| { // kurz vor Schluss
+            try dust.blast(q, @floatFromInt(o.crater));
+            try w.blast(.{ @intFromFloat(q[0] * 16), @intFromFloat(q[1] * 16), @intFromFloat(q[2] * 16) }, o.crater * 16);
             try check(p.pyr_commit(ctx, null));
         };
         const yaw = o.turn * @as(f32, @floatFromInt(o.frames - 1 - i));

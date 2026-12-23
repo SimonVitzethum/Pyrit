@@ -18,3 +18,6 @@ blender -b --factory-startup -P cycles.py -- data/shapes.bin <camera> shapes.npy
 ```
 
 `python3 shapes.py data/round.bin round` writes thin parts as round segments instead of triangles (Pyrit only).
+
+`python3 glass.py data/glass.bin` writes the glass scene for the same two commands, with
+`--view 256,3.0,265,-1.5708,-0.12` and 512 samples.

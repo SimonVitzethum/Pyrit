@@ -206,7 +206,7 @@ int pyr_create_mesh(PyrContext *ctx, const float *positions, uint32_t vertex_cou
 /* Round shapes without triangles. points: centre and radius. segments NULL: every point is a
  * sphere (count = point_count). Otherwise segment i joins point segments[i] and the one after
  * it, round ends included, the radius changing evenly: hair, wires, branches, spikes. One
- * material per sphere or segment, no water. RTX 50 cards intersect both in hardware. */
+ * material per sphere or segment, no water or glass. RTX 50 cards intersect both in hardware. */
 int pyr_create_round_mesh(PyrContext *ctx, const float *points, uint32_t point_count, const uint32_t *segments,
                           uint32_t count, const uint16_t *materials, uint32_t *mesh);
 /* The same as a cell of the grid, inside 0..1 on each axis but for a rim of 1/4, so
@@ -228,7 +228,7 @@ int pyr_create_facet_mesh(PyrContext *ctx, const PyrFacet *facets, uint32_t coun
  * pyr_commit needed. Pyrit recognises a body by its id (below 2^24, best small numbers): from
  * where it was in the previous list it knows how each point moved, so that nothing smears.
  * An animation is one mesh per pose; if both poses are facet meshes with the same number of
- * triangles, each triangle goes its own way. Only triangle meshes, no water. They cannot be
+ * triangles, each triangle goes its own way. Only triangle meshes, no water or glass. They cannot be
  * destroyed while this list or the one before it uses them. count 0: nothing moves. */
 typedef struct {
     uint32_t mesh;

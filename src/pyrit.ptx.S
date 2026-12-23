@@ -1370,6 +1370,8 @@ ENTRY(dust)
     .reg .pred hit, p, vis, f1;
     INDEX(px, py)
     mad.lo.u32 i, py, 512, px;  CU(count, P_DUSTN)  setp.ge.u32 p, i, count;  @p ret;
+    // only what `collect` left in a list
+    CP(a, P_DUSTS)  mad.wide.u32 a, i, 64, a;  ld.global.u32 tu, [a+52];  CU(w0, P_FRAME)  not.b32 w0, w0;  setp.ne.u32 p, tu, w0;  @p ret;
     CP(as, P_AS)  CP(am, P_MOVERS)
     CP(a, P_DUST)  mad.wide.u32 a, i, 64, a;  ld.global.v4.f32 {x0, y0, z0, r0}, [a];  ld.global.v4.f32 {cr, cg, cb, r0}, [a+32];  ld.global.f32 glow, [a+48];  ld.global.u32 id, [a+60];
     CU(rng, P_FRAME)  mad.lo.u32 rng, rng, 747796405, 2891336453;  xor.b32 rng, rng, i;  RNDU(tu)  mov.u32 rng, tu;
@@ -1895,8 +1897,8 @@ FIXED:
 // part, share of its light | depth over which it fades into what is behind
 ENTRY(project)
 {
-    .reg .u32 px, py, i, count, tu, pw, ph, wide, words, tx, ty, x0, x1, y0, y1, tile, bit, sprite;
-    .reg .u64 a, o, t;
+    .reg .u32 px, py, i, count, tu, pw, ph, wide, words, tx, ty, x0, x1, y0, y1, tile, bit, over, sprite;
+    .reg .u64 a, o, t, few;
     .reg .f32 x, y, z, size, ax, ay, az, angle, alpha, soft, ur, vr, dx, dy, dz, cx, cy, s, w, h, gx, gy, l, half, along, across, core, share, ex, ey, r0, r1, r2, ux, uy, uz, vx, vy, vz;
     .reg .pred p;
     INDEX(px, py)
@@ -1937,10 +1939,14 @@ ROUND:
     st.global.v4.f32 [o], {cx, cy, dz, soft};  st.global.v4.f32 [o+16], {gx, gy, along, across};  st.global.f32 [o+32], alpha;  st.global.u32 [o+36], sprite;  st.global.f32 [o+40], core;  st.global.f32 [o+44], share;  st.global.f32 [o+48], half;
     shr.u32 x0, x0, 5;  shr.u32 x1, x1, 5;  shr.u32 y0, y0, 5;  shr.u32 y1, y1, 5;
     CU(wide, P_DUSTW)  CU(words, P_DUSTB)  CP(t, P_DUSTT)
-    and.b32 tu, i, 31;  mov.u32 bit, 1;  shl.b32 bit, bit, tu;  shr.u32 tu, i, 5;  mad.wide.u32 t, tu, 4, t;
+    and.b32 tu, i, 31;  mov.u32 bit, 1;  shl.b32 bit, bit, tu;  shr.u32 tu, i, 5;
+    // which words of a tile hold anything, 256 words of 32 bits, before the lists' heads and those before the bits themselves
+    add.u32 ty, ph, 31;  shr.u32 ty, ty, 5;  mul.lo.u32 ty, ty, wide;  mul.wide.u32 few, ty, 1032;  sub.u64 few, t, few;
+    shr.u32 ty, tu, 5;  mad.wide.u32 few, ty, 4, few;  and.b32 ty, tu, 31;  mov.u32 over, 1;  shl.b32 over, over, ty;
+    mad.wide.u32 t, tu, 4, t;
     mov.u32 ty, y0;
 ROW: mov.u32 tx, x0;
-TILE: mad.lo.u32 tile, ty, wide, tx;  mul.lo.u32 tile, tile, words;  mad.wide.u32 a, tile, 4, t;  atom.global.or.b32 tu, [a], bit;
+TILE: mad.lo.u32 tile, ty, wide, tx;  mad.wide.u32 a, tile, 1024, few;  atom.global.or.b32 tu, [a], over;  mul.lo.u32 tile, tile, words;  mad.wide.u32 a, tile, 4, t;  atom.global.or.b32 tu, [a], bit;
     add.u32 tx, tx, 1;  setp.le.u32 p, tx, x1;  @p bra TILE;
     add.u32 ty, ty, 1;  setp.le.u32 p, ty, y1;  @p bra ROW;
     ret;
@@ -1949,33 +1955,46 @@ TILE: mad.lo.u32 tile, ty, wide, tx;  mul.lo.u32 tile, tile, words;  mad.wide.u3
 // one list per tile, in the order of the bits: near to far, without what the world hides anyway
 ENTRY(collect)
 {
-    .reg .u32 px, py, tile, wide, words, w, x, n, m, off, i, j, b, tu, pw, ph, x0, y0, x1, y1, tall;
-    .reg .u64 t, a, list, seen, head, G;
-    .reg .f32 far, z, r0;
+    .reg .u32 px, py, tile, wide, words, w, x, n, m, off, i, j, b, tu, pw, ph, x0, y0, x1, y1, tall, s, o, row, u1, u2, u3;
+    .reg .u64 t, a, list, seen, head, few, G;
+    .reg .f32 far, z, z1, z2, z3, r0;
     .reg .pred p;
     INDEX(px, py)
     CU(wide, P_DUSTW)  CU(words, P_DUSTB)  CP(t, P_DUSTT)  CP(list, P_DUSTI)  CP(seen, P_DUSTS)  CP(G, P_G)
     mad.lo.u32 tile, py, wide, px;  CU(ph, P_H)  CU(pw, P_W)  add.u32 tall, ph, 31;  shr.u32 tall, tall, 5;
-    mul.lo.u32 n, wide, tall;  mul.wide.u32 head, n, words;  shl.b64 head, head, 2;  add.u64 head, t, head;  mad.wide.u32 head, tile, 8, head;
+    mul.lo.u32 n, wide, tall;  mul.wide.u32 head, n, 8;  sub.u64 head, t, head;  mul.wide.u32 few, n, 1024;  sub.u64 few, head, few;  mad.wide.u32 head, tile, 8, head;  mad.wide.u32 few, tile, 1024, few;
+    add.u32 row, words, 31;  shr.u32 row, row, 5;
     mul.wide.u32 a, tile, words;  shl.b64 a, a, 2;  add.u64 t, t, a;
-    mov.u32 n, 0;  mov.u32 w, 0;
-COUNT: mad.wide.u32 a, w, 4, t;  ld.global.u32 x, [a];  popc.b32 x, x;  add.u32 n, n, x;  add.u32 w, w, 1;  setp.lt.u32 p, w, words;  @p bra COUNT;
+    mov.u32 n, 0;  mov.u32 s, 0;
+COUNTS: mad.wide.u32 a, s, 4, few;  ld.global.u32 o, [a];  setp.eq.u32 p, o, 0;  @p bra COUNTED;
+COUNT: sub.u32 b, o, 1;  not.b32 tu, o;  and.b32 tu, tu, b;  popc.b32 tu, tu;  and.b32 o, o, b;  mad.lo.u32 w, s, 32, tu;
+    mad.wide.u32 a, w, 4, t;  ld.global.u32 x, [a];  popc.b32 x, x;  add.u32 n, n, x;  setp.ne.u32 p, o, 0;  @p bra COUNT;
+COUNTED: add.u32 s, s, 1;  setp.lt.u32 p, s, row;  @p bra COUNTS;
     mov.u32 m, 0;  mov.u32 off, 0;  setp.eq.u32 p, n, 0;  @p bra DONE;
     // the farthest thing in this tile
     shl.b32 x0, px, 5;  shl.b32 y0, py, 5;  add.u32 x1, x0, 32;  min.u32 x1, x1, pw;  add.u32 y1, y0, 32;  min.u32 y1, y1, ph;  mov.f32 far, 0.0;  mov.u32 j, y0;
 FY: mov.u32 i, x0;
-FX: mad.lo.u32 tu, j, pw, i;  mad.wide.u32 a, tu, 16, G;  ld.global.f32 z, [a];  max.f32 far, far, z;  add.u32 i, i, 1;  setp.lt.u32 p, i, x1;  @p bra FX;
+FX: mad.lo.u32 tu, j, pw, i;  mad.wide.u32 a, tu, 16, G;  ld.global.f32 z, [a];
+    sub.u32 b, x1, 1;  mul.lo.u32 tu, j, pw;
+    add.u32 u1, i, 1;  min.u32 u1, u1, b;  add.u32 u1, tu, u1;  mad.wide.u32 a, u1, 16, G;  ld.global.f32 z1, [a];
+    add.u32 u2, i, 2;  min.u32 u2, u2, b;  add.u32 u2, tu, u2;  mad.wide.u32 a, u2, 16, G;  ld.global.f32 z2, [a];
+    add.u32 u3, i, 3;  min.u32 u3, u3, b;  add.u32 u3, tu, u3;  mad.wide.u32 a, u3, 16, G;  ld.global.f32 z3, [a];
+    max.f32 z, z, z1;  max.f32 z2, z2, z3;  max.f32 z, z, z2;  max.f32 far, far, z;  add.u32 i, i, 4;  setp.lt.u32 p, i, x1;  @p bra FX;
     add.u32 j, j, 1;  setp.lt.u32 p, j, y1;  @p bra FY;
     atom.global.add.u32 off, [list], n;  add.u32 off, off, 1;  CU(tu, P_DUSTC)
     setp.ge.u32 p, off, tu;  @p mov.u32 off, tu;  sub.u32 tu, tu, off;  min.u32 n, n, tu;   // full: what is far away goes first
-    mov.u32 w, 0;
-WORD: mad.wide.u32 a, w, 4, t;  ld.global.u32 x, [a];  setp.eq.u32 p, x, 0;  @p bra NEXT;  st.global.u32 [a], 0;
+    mov.u32 s, 0;
+WORDS: mad.wide.u32 a, s, 4, few;  ld.global.u32 o, [a];  setp.eq.u32 p, o, 0;  @p bra NEXTS;  st.global.u32 [a], 0;
+WORD: sub.u32 b, o, 1;  not.b32 tu, o;  and.b32 tu, tu, b;  popc.b32 tu, tu;  and.b32 o, o, b;  mad.lo.u32 w, s, 32, tu;
+    mad.wide.u32 a, w, 4, t;  ld.global.u32 x, [a];  st.global.u32 [a], 0;
 BIT: setp.ge.u32 p, m, n;  @p bra NEXT;
     sub.u32 b, x, 1;  not.b32 tu, x;  and.b32 tu, tu, b;  popc.b32 tu, tu;  and.b32 x, x, b;  mad.lo.u32 i, w, 32, tu;
     mad.wide.u32 a, i, 64, seen;  ld.global.f32 z, [a+8];  ld.global.f32 r0, [a+48];  sub.f32 z, z, r0;  setp.gt.f32 p, z, far;  @p bra SKIP;
     add.u32 tu, off, m;  mad.wide.u32 a, tu, 4, list;  st.global.u32 [a], i;  add.u32 m, m, 1;
+    mad.wide.u32 a, i, 64, seen;  CU(tu, P_FRAME)  not.b32 tu, tu;  st.global.u32 [a+52], tu;              // to be lit
 SKIP: setp.ne.u32 p, x, 0;  @p bra BIT;
-NEXT: add.u32 w, w, 1;  setp.lt.u32 p, w, words;  @p bra WORD;
+NEXT: setp.ne.u32 p, o, 0;  @p bra WORD;
+NEXTS: add.u32 s, s, 1;  setp.lt.u32 p, s, row;  @p bra WORDS;
 DONE:
     st.global.v2.u32 [head], {off, m};
     ret;
@@ -1991,7 +2010,7 @@ ENTRY(blend)
     PIXEL
     CP(X, P_X)  mad.wide.u32 a, pix, 8, X;  ld.global.v2.u32 {w0, w1}, [a];
     CU(wide, P_DUSTW)  CU(words, P_DUSTB)  CP(a, P_DUSTT)  shr.u32 tile, py, 5;  mul.lo.u32 tile, tile, wide;  shr.u32 tu, px, 5;  add.u32 tile, tile, tu;
-    add.u32 tu, ph, 31;  shr.u32 tu, tu, 5;  mul.lo.u32 tu, tu, wide;  mul.wide.u32 list, tu, words;  shl.b64 list, list, 2;  add.u64 a, a, list;  mad.wide.u32 a, tile, 8, a;
+    add.u32 tu, ph, 31;  shr.u32 tu, tu, 5;  mul.lo.u32 tu, tu, wide;  mul.wide.u32 list, tu, 8;  sub.u64 a, a, list;  mad.wide.u32 a, tile, 8, a;
     ld.global.v2.u32 {off, n}, [a];  setp.eq.u32 p, n, 0;  @p bra COPY;
     CP(list, P_DUSTI)  mad.wide.u32 list, off, 4, list;  CP(seen, P_DUSTS)  CP(lit, P_DUSTL)  CP(images, P_SPRITES)  CP(G, P_G)
     // what is behind, with its neighbours: this picture was seen through a random spot of the pixel

@@ -42,11 +42,13 @@ pub const Swarm = struct {
     time: f32 = 0,
     named: u32 = 0,
     sprite: u32 = 0,
+    known: std.AutoHashMapUnmanaged(u16, u32) = .empty, // Bild je Material
     count: u32 = 0,
 
     pub fn deinit(s: *Swarm) void {
         s.motes.deinit(s.gpa);
         s.list.deinit(s.gpa);
+        s.known.deinit(s.gpa);
     }
 
     fn add(s: *Swarm, m: Mote) !void {
@@ -78,6 +80,11 @@ pub const Swarm = struct {
             if (m != 0) break m;
         } else return 0;
         if (pack.water[m]) return 0;
+        const known = try s.known.getOrPut(s.gpa, m);
+        if (known.found_existing) return known.value_ptr.*;
+        errdefer _ = s.known.remove(m);
+        known.value_ptr.* = 0;
+        if (s.sprite == 1000) return 0;
         const image = &pack.images[pack.materials[m - 1].faces[0]][0];
         const n = std.math.sqrt(image.len);
         var out: [256][4]u8 = undefined;
@@ -85,7 +92,8 @@ pub const Swarm = struct {
             const q = image[(i / 16 + n / 4) * n + i % 16 + n / 4];
             o.* = .{ q[0], q[1], q[2], 255 };
         }
-        s.sprite = s.sprite % 64 + 1;
+        s.sprite += 1;
+        known.value_ptr.* = s.sprite;
         try check(p.pyr_set_sprite(s.ctx, s.sprite, 16, &out));
         return s.sprite;
     }
@@ -159,13 +167,14 @@ pub const Swarm = struct {
                 m.v *= splat(@exp(-m.drag * dt));
                 m.at += m.v * splat(dt);
                 m.turn += m.spin * dt;
-                if (m.sprite != 0 and m.v[1] < 0) { // Splitter bleiben liegen
-                    const ground = s.world.height(m.at[0], m.at[2]) + m.size / 2;
-                    if (m.at[1] < ground and m.at[1] > ground - 1) {
-                        m.at[1] = ground;
+                if (m.sprite != 0 and m.v[1] < 0) if (s.world.land) |l| { // Splitter bleiben liegen
+                    const b = [3]i32{ @intFromFloat(@floor(m.at[0])), @intFromFloat(@floor(m.at[1] - m.size / 2)), @intFromFloat(@floor(m.at[2])) };
+                    const k = try l.get(b);
+                    if (k != 0 and l.t.solid[k]) {
+                        m.at[1] = @as(f32, @floatFromInt(b[1] + 1)) + m.size / 2;
                         m.lies = true;
                     }
-                }
+                };
             }
             m.size = @max(m.size + m.grow * dt, 0.01);
             const left = 1 - m.age / m.life;

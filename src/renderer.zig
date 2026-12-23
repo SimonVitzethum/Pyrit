@@ -334,7 +334,7 @@ pub const Renderer = struct {
             try r.dust.prepare(r.g, &p);
             p.in = done;
             p.out = r.hdr;
-            for ([_]gpu.Program{ .dust, .project, .collect, .blend }) |x| add(&passes, &n, x, p);
+            for ([_]gpu.Program{ .project, .collect, .dust, .blend }) |x| add(&passes, &n, x, p);
             done = r.hdr;
         }
         if (s.glow > 0) {
