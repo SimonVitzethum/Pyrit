@@ -80,8 +80,9 @@ pub inline fn gridIndex(x: usize, y: usize, z: usize) usize { // 0 = Rand
     return x + (edge + 2) * (y + (edge + 2) * z);
 }
 
-/// Flächen aller `solid`-Elemente, die der Nachbar nicht verdeckt.
-pub fn surface(m: *Mesh, gpa: Allocator, solid: *const Grid, hides: *const Cover, scale: f32, origin: [3]f32) !void {
+/// Flächen aller `solid`-Elemente, die der Nachbar nicht verdeckt. Hört auf, sobald `m`
+/// mehr als `most` Dreiecke hat.
+pub fn surface(m: *Mesh, gpa: Allocator, solid: *const Grid, hides: *const Cover, scale: f32, origin: [3]f32, most: usize) !void {
     for (0..3) |a| {
         const b = (a + 1) % 3;
         const c = (a + 2) % 3;
@@ -98,6 +99,7 @@ pub fn surface(m: *Mesh, gpa: Allocator, solid: *const Grid, hides: *const Cover
                 any |= row.*;
             }
             if (any == 0) continue;
+            if (m.len() > most) return;
             for (0..edge) |k| while (rows[k] != 0) {
                 const j = @ctz(rows[k]);
                 const w = @ctz(~(rows[k] >> @intCast(j)));
@@ -134,7 +136,7 @@ test "Oberfläche: Flächeninhalt stimmt mit gezählten Außenflächen überein"
         defer m.deinit(gpa);
         var hides: Cover = undefined;
         for (&hides, g) |*h, s| h.* = if (s) covered else 0;
-        try surface(&m, gpa, &g, &hides, 1, .{ 0, 0, 0 });
+        try surface(&m, gpa, &g, &hides, 1, .{ 0, 0, 0 }, std.math.maxInt(usize));
         var area: f64 = 0;
         for (m.triangles.items) |t| {
             var d: [2][3]f32 = undefined;

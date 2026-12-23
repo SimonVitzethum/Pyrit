@@ -107,6 +107,11 @@ const mask_of = [2]u32{ 1, 2 };
 /// Kennzeichen eines Abschnitts in der Nummer am Dreieck
 const node_section = 1 << 23;
 
+/// Zellen mit höchstens so vielen Dreiecken stehen im Netz ihres Abschnitts statt als Instanz
+const small_limit = 32;
+/// `side`: Seite der Zelle, in der das Dreieck liegt (wie mesher.Cover), sonst 6
+const Small = struct { triangle: mesher.Triangle, attribute: mesher.Attribute, side: u8 };
+
 const Cell = struct {
     /// Ganz gefüllte Zellen verdecken die Flächen ihrer Nachbarn
     kind: enum { mixed, solid, clear },
@@ -118,6 +123,9 @@ const Cell = struct {
     handle: u32 = 0,
     number: u32 = 0, // Platz in `nodes`, solange nicht `bare`
     shared: Pair = .{ .{}, .{} },
+    small: ?[]const Small = null, // Netz, wenn es klein ist: erst die `solid` deckenden Dreiecke
+    solid: u32 = 0,
+    sized: bool = false, // `small` ist entschieden
     state: enum { bare, queued, built } = .bare, // `shared` fehlt, ist vorgemerkt oder angelegt
 };
 
@@ -194,6 +202,7 @@ pub const World = struct {
 
     mesh: mesher.Mesh = .{}, // Arbeitsspeicher
     shared_list: std.ArrayList(Use) = .empty,
+    small_list: std.ArrayList(struct { use: Use, hidden: u8 }) = .empty,
     batch: Batch = .{},
 
     pub fn init(gpa: Allocator, g: *Gpu, size: [3]u32) Error!World {
@@ -230,7 +239,10 @@ pub const World = struct {
             gpa.free(s.shared);
         }
         var it = w.cells.valueIterator();
-        while (it.next()) |c| for (&c.shared) |*x| w.g.freeAccel(&x.accel);
+        while (it.next()) |c| {
+            for (&c.shared) |*x| w.g.freeAccel(&x.accel);
+            if (c.small) |m| gpa.free(m);
+        }
         for (w.meshes.items) |*m| if (m.*) |*x| w.g.freeAccel(&x.geometry.accel);
         for (w.retired.items) |*x| w.g.freeAccel(&x.accel);
         w.g.freeAccel(&w.scene);
@@ -245,7 +257,7 @@ pub const World = struct {
         w.attributes.free.deinit(gpa);
         w.slots.free.deinit(gpa);
         w.numbers.free.deinit(gpa);
-        inline for (.{ "nodes", "nodes_dirty", "handles", "unused", "dirty", "instances", "instances_dirty", "meshes", "shapes", "lights", "retired", "shared_list" }) |f| @field(w, f).deinit(gpa);
+        inline for (.{ "nodes", "nodes_dirty", "handles", "unused", "dirty", "instances", "instances_dirty", "meshes", "shapes", "lights", "retired", "shared_list", "small_list" }) |f| @field(w, f).deinit(gpa);
         w.* = undefined;
     }
 
@@ -932,7 +944,10 @@ pub const World = struct {
             if (c.refs != 0 or c.state != .bare) { // noch in der sichtbaren Szene
                 w.unused.items[kept] = id;
                 kept += 1;
-            } else if (c.handle == 0) _ = w.cells.remove(id);
+            } else if (c.handle == 0) {
+                if (c.small) |m| w.gpa.free(m);
+                _ = w.cells.remove(id);
+            }
         }
         w.unused.shrinkRetainingCapacity(kept);
         if (w.dag.words.items.len > w.dag_limit) w.collect() catch {
@@ -1095,27 +1110,36 @@ pub const World = struct {
             mixed = mixed or kind == .mixed;
             water = water or c.*;
         }
-        const start = b.flat.len();
-        try mesher.surface(&b.flat, gpa, &solid, &cover, 1, .{ 0, 0, 0 });
-        const middle = b.flat.len();
-        if (water) {
-            for (&cover, clear) |*q, c| q.* |= if (c) mesher.covered else 0;
-            try mesher.surface(&b.flat, gpa, &clear, &cover, 1, .{ 0, 0, 0 });
-        }
-        try b.counts.append(gpa, @intCast(middle - start));
-        try b.counts.append(gpa, @intCast(b.flat.len() - middle));
-        for (b.flat.attributes.items[start..]) |*x| x.material = (node_section | (index + 1)) << 8;
         w.shared_list.clearRetainingCapacity();
+        w.small_list.clearRetainingCapacity();
         if (mixed) for (0..16) |z| for (0..16) |y| for (0..16) |x| {
             const at = mesher.gridIndex(x + 1, y + 1, z + 1);
             const id = ids[at];
             if (id == 0 or filled[at]) continue;
-            // rundum verdeckt: kein Strahl kommt hierher
-            const open = for (mesher.stride, 0..) |d, a| {
-                if (cover[at - d] >> @intCast(2 * a + 1) & 1 == 0 or cover[at + d] >> @intCast(2 * a) & 1 == 0) break true;
-            } else false;
-            if (!open) continue;
-            try w.shared_list.append(gpa, .{ .id = id, .at = @intCast(x + 16 * (y + 16 * z)) });
+            var hidden_sides: u8 = 0;
+            for (mesher.stride, 0..) |d, a| {
+                hidden_sides |= (cover[at - d] >> @intCast(2 * a + 1) & 1) << @intCast(2 * a);
+                hidden_sides |= (cover[at + d] >> @intCast(2 * a) & 1) << @intCast(2 * a + 1);
+            }
+            if (hidden_sides == mesher.covered) continue; // rundum verdeckt: kein Strahl kommt hierher
+            const use = Use{ .id = id, .at = @intCast(x + 16 * (y + 16 * z)) };
+            const c = w.cells.getPtr(id).?;
+            if (!c.sized) try w.measure(c, id);
+            if (c.small == null) try w.shared_list.append(gpa, use) else try w.small_list.append(gpa, .{ .use = use, .hidden = hidden_sides });
+        };
+        const start = b.flat.len();
+        try mesher.surface(&b.flat, gpa, &solid, &cover, 1, .{ 0, 0, 0 }, std.math.maxInt(usize));
+        try w.addSmall(0);
+        const middle = b.flat.len();
+        if (water) {
+            for (&cover, clear) |*q, c| q.* |= if (c) mesher.covered else 0;
+            try mesher.surface(&b.flat, gpa, &clear, &cover, 1, .{ 0, 0, 0 }, std.math.maxInt(usize));
+        }
+        try w.addSmall(1);
+        try b.counts.append(gpa, @intCast(middle - start));
+        try b.counts.append(gpa, @intCast(b.flat.len() - middle));
+        for (b.flat.attributes.items[start..]) |*x| if (x.material == 0) {
+            x.material = (node_section | (index + 1)) << 8;
         };
         if (w.shared_list.items.len == 0) return;
         try b.cells.ensureUnusedCapacity(gpa, w.shared_list.items.len);
@@ -1131,6 +1155,45 @@ pub const World = struct {
         }
     }
 
+    /// Hängt die deckenden (0) oder durchsichtigen (1) Dreiecke der kleinen Zellen an.
+    fn addSmall(w: *World, part: usize) Error!void {
+        const m = &w.batch.flat;
+        for (w.small_list.items) |q| {
+            const c = w.cells.getPtr(q.use.id).?;
+            const list = if (part == 0) c.small.?[0..c.solid] else c.small.?[c.solid..];
+            const o = [3]f32{ @floatFromInt(q.use.at & 15), @floatFromInt(q.use.at >> 4 & 15), @floatFromInt(q.use.at >> 8) };
+            for (list) |x| {
+                if (@as(u32, q.hidden) >> @intCast(x.side) & 1 != 0) continue;
+                var t = x.triangle;
+                for (&t) |*corner| for (corner, o) |*v, d| {
+                    v.* += d;
+                };
+                try m.triangles.append(w.gpa, t);
+                try m.attributes.append(w.gpa, x.attribute);
+            }
+        }
+    }
+
+    /// Entscheidet, ob eine Zelle klein genug für das Netz des Abschnitts ist.
+    fn measure(w: *World, c: *Cell, id: u32) Error!void {
+        const m = &w.mesh;
+        m.clear();
+        const middle = try w.addCell(m, id, small_limit);
+        const round = c.shape != 0 and w.shapes.items[c.shape - 1].mesh.points.items.len != 0;
+        if (!round and m.len() <= small_limit) {
+            const list = try w.gpa.alloc(Small, m.len());
+            for (list, m.triangles.items, m.attributes.items) |*x, t, a| {
+                x.* = .{ .triangle = t, .attribute = a, .side = 6 };
+                for (0..3) |k| for ([2]f32{ 0, 1 }, 0..) |v, up| {
+                    if (t[0][k] == v and t[1][k] == v and t[2][k] == v) x.side = @intCast(2 * k + up);
+                };
+            }
+            c.small = list;
+            c.solid = @intCast(middle);
+        }
+        c.sized = true;
+    }
+
     /// Vernetzt einen Teil der vorgemerkten Zellen; mehrere davon laufen nebeneinander.
     const Worker = struct {
         w: *const World,
@@ -1142,7 +1205,7 @@ pub const World = struct {
         fn run(k: *Worker) void {
             for (k.ids, 0..) |id, i| {
                 const start = k.mesh.len();
-                const middle = k.w.addCell(&k.mesh, id) catch {
+                const middle = k.w.addCell(&k.mesh, id, std.math.maxInt(usize)) catch {
                     k.failed = true;
                     return;
                 };
@@ -1282,12 +1345,17 @@ pub const World = struct {
     }
 
     /// Hängt das Netz einer Zelle an; ab der zurückgegebenen Stelle ist es durchsichtig.
-    fn addCell(w: *const World, m_out: *mesher.Mesh, id: u32) Error!usize {
+    /// Bricht ab, sobald es mehr als `most` Dreiecke hat.
+    fn addCell(w: *const World, m_out: *mesher.Mesh, id: u32, most: usize) Error!usize {
         const shape = w.cells.get(id).?.shape;
         if (shape != 0) {
             const s = &w.shapes.items[shape - 1];
             const start = m_out.len();
             if (s.mesh.points.items.len != 0) return start; // baut buildBatch einzeln
+            if (s.mesh.len() > most) {
+                try m_out.attributes.appendSlice(w.gpa, s.mesh.attributes.items[0 .. most + 1]);
+                return start;
+            }
             try m_out.triangles.appendSlice(w.gpa, s.mesh.triangles.items);
             try m_out.attributes.appendSlice(w.gpa, s.mesh.attributes.items);
             return if (s.clear) start else m_out.len();
@@ -1308,9 +1376,9 @@ pub const World = struct {
             filled[at] = if (m != 0) mesher.covered else 0;
             water = water or clear[at];
         };
-        try mesher.surface(m_out, w.gpa, &solid, &cover, 1.0 / 16.0, .{ 0, 0, 0 });
+        try mesher.surface(m_out, w.gpa, &solid, &cover, 1.0 / 16.0, .{ 0, 0, 0 }, most);
         const middle = m_out.len();
-        if (water) try mesher.surface(m_out, w.gpa, &clear, &filled, 1.0 / 16.0, .{ 0, 0, 0 });
+        if (water) try mesher.surface(m_out, w.gpa, &clear, &filled, 1.0 / 16.0, .{ 0, 0, 0 }, most);
         return middle;
     }
 
