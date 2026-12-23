@@ -1678,12 +1678,14 @@ pub const World = struct {
                     return a.start < b.start;
                 }
             }.less);
+            // Kleine Lücken gehen mit, außer darin wartet etwas, das noch nicht zu sehen sein darf
+            const gap: u32 = if (w.later_instances.items.len == 0) 64 else 0;
             var i: usize = 0;
             while (i < list.len) {
                 const start = list[i].start;
                 var until = start + list[i].len;
                 i += 1;
-                while (i < list.len and list[i].start <= until + 64) : (i += 1) until = @max(until, list[i].start + list[i].len);
+                while (i < list.len and list[i].start <= until + gap) : (i += 1) until = @max(until, list[i].start + list[i].len);
                 until = @min(until, @as(u32, @intCast(n)));
                 if (start < until) try w.g.write(w.instances_gpu.ptr + @as(u64, start) * size, std.mem.sliceAsBytes(w.instances.items[start..until]));
             }

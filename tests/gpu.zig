@@ -79,6 +79,7 @@ pub fn main() !void {
 
     try field();
     try beside();
+    try travel();
 
     ok(p.pyr_create(&.{ .cells = land, .width = w, .height = h }, &c));
     ctx = c.?;
@@ -302,6 +303,86 @@ fn field() !void {
     report("Feld wie Netz", off[1][0] < 0.003 and there > 0.3, "höchstens {d:.3} % der Pixel verschieden, {d:.0} % belegt", .{ off[1][0] * 100, there * 100 });
     report("Feld nach Änderung", off[1][2] < 0.003, "höchstens {d:.3} % der Pixel verschieden", .{off[1][2] * 100});
     report("Feld mit Dreiecken davor", off[2][1] < 0.003 and off[2][2] < 0.003 and off[2][3] < 0.003, "höchstens {d:.3} %, gleich nach großer Änderung {d:.3} %, später {d:.3} %", .{ off[2][1] * 100, off[2][2] * 100, off[2][3] * 100 });
+}
+
+/// Flug über ein Feld, die Dreiecke wandern mit und immer wieder ändert sich etwas, alles neben dem
+/// Zeichnen: jedes Bild muss aussehen wie das Feld allein
+fn travel() !void {
+    const gpa = std.heap.c_allocator;
+    const long = 24; // Abschnitte
+    const frames = 200;
+    const pictures = try gpa.create([2][frames][w * h]u8);
+    defer gpa.destroy(pictures);
+    for (pictures, 0..) |*out, mode| {
+        var kept = std.heap.ArenaAllocator.init(gpa);
+        defer kept.deinit();
+        var c: ?*p.Context = null;
+        ok(p.pyr_create(&.{ .cells = if (mode == 0) .{ 16, 16, 16 } else .{ 128, 48, 64 }, .width = w, .height = h }, &c));
+        ctx = c.?;
+        defer p.pyr_destroy(ctx);
+        ok(p.pyr_set_sun(ctx, &.{ 0, 1, 0 }, &.{ 0, 0, 0 }));
+        ok(p.pyr_set_environment(ctx, 64, &@as([64 * 64][4]f32, @splat(@splat(0)))));
+        var kinds: [9]u32 = @splat(0);
+        for (kinds[1..], 1..) |*k, i| {
+            if (i < 7) ok(p.pyr_set_material(ctx, @intCast(i), &.{ .color = .{ @floatFromInt(@intFromBool(i % 3 == 1)), @floatFromInt(@intFromBool(i % 3 == 2)), @floatFromInt(@intFromBool(i % 3 == 0)) }, .emission = 20 }));
+            var v: [4096]u16 = undefined;
+            for (&v, 0..) |*m, q| m.* = switch (i) {
+                7 => @intCast(1 + ((q & 15) / 4 + (q >> 8) / 4) % 6),
+                8 => if ((q >> 4 & 15) < 5 or (q & 15) / 3 == (q >> 8) / 3) 2 else 0,
+                else => @intCast(i),
+            };
+            ok(p.pyr_create_cell(ctx, &v, k));
+        }
+        const parts: [9]u8 = @splat(1);
+        ok(p.pyr_open_field(ctx, &.{ 0, -16, 0 }, &.{ long * 16, 48, 64 }, kinds[1..], 8));
+        const sections = try gpa.alloc(p.Section, long * 12);
+        defer gpa.free(sections);
+        const put = struct {
+            fn f(room: std.mem.Allocator, all: []p.Section, i: usize) !void {
+                const s = [3]u32{ @intCast(i / 12), @intCast(i % 3), @intCast(i / 3 % 4) };
+                const to = try room.alignedAlloc(u8, .@"8", p.section_bytes);
+                const n = p.pyr_pack_section(&parts, 8, &all[i], to.ptr);
+                ok(p.pyr_set_sections(ctx, &.{s}, &.{if (n == 0) null else to.ptr}, 1, 0));
+            }
+        }.f;
+        for (sections, 0..) |*v, i| {
+            for (v, 0..) |*m, q| {
+                const x: i32 = @intCast(i / 12 * 16 + (q & 15));
+                const z: i32 = @intCast(i / 3 % 4 * 16 + (q >> 8));
+                const y = @as(i32, @intCast(i % 3 * 16 + (q >> 4 & 15))) - 16;
+                const b = block(x, y, z);
+                m.* = if (b != 0 and block(x, y + 1, z) == 0) 5 + b % 4 else b;
+            }
+            try put(kept.allocator(), sections, i);
+        }
+        ok(p.pyr_commit(ctx, null));
+        var prng = std.Random.DefaultPrng.init(4);
+        const r = prng.random();
+        for (out, 0..) |*picture, i| {
+            const x = 40 + @as(f32, @floatFromInt(i)) * 1.5;
+            const cam = look(.{ x, 16, 32 }, .{ x + 20, 0, 32 + 14 * @sin(x * 0.05) });
+            ok(p.pyr_begin_render(ctx, &cam, &.{ .flags = 6, .glow = 0 }));
+            if (i % 3 == 0) {
+                const at = @as(usize, @intFromFloat(x + 14 + r.float(f32) * 20)) / 16 * 12 + r.uintLessThan(usize, 12);
+                for (&sections[at], 0..) |*m, q| if ((q ^ q >> 4) & 15 < 5) {
+                    m.* = if (i % 2 == 0 or m.* == 0) 0 else 7;
+                };
+                try put(kept.allocator(), sections, at);
+                ok(p.pyr_commit(ctx, null));
+            }
+            if (mode == 1) ok(p.pyr_follow(ctx, &cam.eye, 0.4, null));
+            ok(p.pyr_finish_render(ctx, null));
+            ok(p.pyr_read_image(ctx, @ptrCast(&img), @sizeOf(@TypeOf(img))));
+            for (picture, 0..) |*q, k| q.* = @intCast(classify(k));
+        }
+    }
+    var worst: usize = 0;
+    for (0..frames) |i| {
+        var wrong: usize = 0;
+        for (pictures[0][i], pictures[1][i]) |a, b| wrong += @intFromBool(a != b);
+        worst = @max(worst, wrong);
+    }
+    report("Flug mit Änderungen neben dem Zeichnen", worst < w * h * 3 / 1000, "höchstens {d:.3} % der Pixel verschieden", .{@as(f64, @floatFromInt(worst)) * 100 / (w * h)});
 }
 
 /// Wandernder Ausschnitt und Fernabschnitte
