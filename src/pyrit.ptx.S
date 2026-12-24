@@ -222,6 +222,11 @@
 #else
 #define MOVING(...)
 #endif
+#ifdef TEXTURES
+#define TEXTURED(...) __VA_ARGS__
+#else
+#define TEXTURED(...)
+#endif
 #ifdef GLASS                                                  // bodies that bend light; the rest pays nothing for them
 #define BENDING(...) __VA_ARGS__
 #else
@@ -282,7 +287,7 @@
 // Material 0 = ask the DAG; the upper bits then number the cell (or, with bit 23, section). Leaves the true normal in n and the smooth one in s_n; both
 // face the ray. MASK 1: everything but water, 3: all.
 #define CLOSEST(MASK) { .reg .u32 h_, pr, ii, on, sg_, sm, o0, o1, o2, b0_, b1_;  .reg .u64 a_;  .reg .f32 dc, sn;  .reg .pred q_; \
-    .reg .f32 far_;  mov.f32 far_, 1e5;  mov.u32 mover, 0;  BENDING(.reg .u32 a_l;  mov.u32 coarse, 0;) \
+    .reg .f32 far_;  mov.f32 far_, 1e5;  mov.u32 mover, 0;  mov.u32 pr, 0;  mov.u32 ii, 0;  mov.u32 b0_, 0;  mov.u32 b1_, 0;  BENDING(.reg .u32 a_l;  mov.u32 coarse, 0;) \
     /* first what moves: its hit is kept in registers and limits the ray through all the rest */ \
   MOVING( \
     AMONG(q_, ox, oy, oz, dx, dy, dz, 1e5)  @q_ bra STILL; \
@@ -565,23 +570,21 @@
 #endif
 
 // slope of the water surface at (ox, oz): sum of travelling sines, calmer with distance. Where the surface
-// itself is tilted they run downhill: twice, each starting over while only the other one shows
+// itself is tilted, small ones run downhill: twice, each starting over while only the other one shows
 #define WAVE(kx, kz, om, amp) mul.f32 w_, wx_, kx;  fma.rn.f32 w_, wz_, kz, w_;  fma.rn.f32 w_, tm, om, w_;  cos.approx.f32 w_, w_; \
     mul.f32 w_, w_, amp;  mul.f32 w_, w_, much_;  fma.rn.f32 gx, w_, kx, gx;  fma.rn.f32 gz, w_, kz, gz;
 #define SWELL \
     WAVE(0.55, 0.31, 0.9, 0.024)  WAVE(-0.42, 0.93, 1.25, 0.018)  WAVE(1.63, -0.74, 1.7, 0.009)  WAVE(0.81, 2.17, 2.1, 0.0065) \
     WAVE(-3.1, 1.9, 2.7, 0.0032)  WAVE(3.7, 3.3, 3.2, 0.0024)  WAVE(-2.3, -5.6, 3.6, 0.0018)
 #define SHALLOWS WAVE(9.1, 4.3, 4.0, 0.004)  WAVE(-6.7, 11.3, 4.4, 0.0032)  WAVE(3.9, -14.7, 5.0, 0.0024)
-#define WAVES(LV) { .reg .f32 w_, tm, gx, gz, f_, wx_, wz_, much_, sx_, sz_, t_;  .reg .pred q_;  CF(tm, P_TIME)  mov.f32 gx, 0.0;  mov.f32 gz, 0.0; \
-    div.approx.f32 sx_, nx, ny;  div.approx.f32 sz_, nz, ny;  mov.f32 wx_, ox;  mov.f32 wz_, oz;  mov.f32 much_, 1.0; \
-    abs.f32 f_, sx_;  abs.f32 t_, sz_;  add.f32 f_, f_, t_;  setp.lt.f32 q_, f_, 0.004;  @q_ bra LV; \
-    mul.f32 t_, tm, 0.5;  cvt.rmi.f32.f32 f_, t_;  sub.f32 t_, t_, f_;  sub.f32 f_, 0.5, t_;  mul.f32 f_, f_, 5.0; \
-    fma.rn.f32 wx_, sx_, f_, ox;  fma.rn.f32 wz_, sz_, f_, oz;  fma.rn.f32 much_, t_, 2.0, -1.0;  abs.f32 much_, much_;  sub.f32 much_, 1.0, much_; \
-    SWELL  SHALLOWS \
-    add.f32 t_, t_, 0.5;  cvt.rmi.f32.f32 f_, t_;  sub.f32 t_, t_, f_;  sub.f32 f_, 0.5, t_;  mul.f32 f_, f_, 5.0; \
-    fma.rn.f32 wx_, sx_, f_, ox;  fma.rn.f32 wz_, sz_, f_, oz;  sub.f32 much_, 1.0, much_; \
-    SHALLOWS \
-    LV: SWELL \
+// moves the ripples by the phase t_ and weighs them so that the jump at its end is never seen
+#define DOWNHILL cvt.rmi.f32.f32 f_, t_;  sub.f32 t_, t_, f_;  sub.f32 f_, 0.5, t_;  mul.f32 f_, f_, 5.0; \
+    fma.rn.f32 wx_, sx_, f_, ox;  fma.rn.f32 wz_, sz_, f_, oz;  fma.rn.f32 much_, t_, 2.0, -1.0;  abs.f32 much_, much_; \
+    sub.f32 much_, 1.0, much_;  mul.f32 much_, much_, tilt_;  SHALLOWS
+#define WAVES { .reg .f32 w_, tm, gx, gz, f_, wx_, wz_, much_, sx_, sz_, t_, tilt_;  CF(tm, P_TIME)  mov.f32 gx, 0.0;  mov.f32 gz, 0.0; \
+    div.approx.f32 sx_, nx, ny;  div.approx.f32 sz_, nz, ny;  mov.f32 wx_, ox;  mov.f32 wz_, oz;  mov.f32 much_, 1.0;  SWELL \
+    abs.f32 f_, sx_;  abs.f32 t_, sz_;  add.f32 f_, f_, t_;  mul.f32 f_, f_, 8.0;  min.f32 tilt_, f_, 1.0; \
+    mul.f32 t_, tm, 0.5;  DOWNHILL  add.f32 t_, t_, 0.5;  DOWNHILL \
     fma.rn.f32 f_, tsum, 0.012, 1.0;  rcp.approx.f32 f_, f_;  mul.f32 gx, gx, f_;  mul.f32 gz, gz, f_; \
     sub.f32 nx, sx_, gx;  mov.f32 ny, 1.0;  sub.f32 nz, sz_, gz;  NORMALIZE(nx, ny, nz) }
 
@@ -663,6 +666,12 @@ ENTRY(render)
     .reg .f32 c0r, c0g, c0b, c0v, c1r, c1g, c1b, c1v, c2r, c2g, c2b, c2v, gr, gg, gb, a1r, a1g, a1b, ns1, sr, sg, sb, sv;
     .reg .pred hit, p, vis, rest, haspp, f0, f1, f2;
 
+    // some ways through the kernel read these before a hit has set them; bench/uninit.py finds such registers
+    TEXTURED(mov.f32 glr, 0.0;  mov.f32 glg, 0.0;  mov.f32 glb, 0.0;)
+    setp.ne.u32 haspp, 0, 0;  mov.u32 num, 0;  mov.u32 trimat, 0;  mov.u32 mprim, 0;
+    mov.f32 ppx, 0.0;  mov.f32 ppy, 0.0;  mov.f32 pz, 0.0;  mov.f32 th, 0.0;  mov.f32 nx, 0.0;  mov.f32 ny, 0.0;  mov.f32 nz, 0.0;  mov.f32 snx, 0.0;  mov.f32 sny, 0.0;
+    mov.f32 snz, 0.0;  mov.f32 c0r, 0.0;  mov.f32 c0g, 0.0;  mov.f32 c0b, 0.0;  mov.f32 hr, 0.0;  mov.f32 hg, 0.0;  mov.f32 hb, 0.0;  mov.f32 mvu, 0.0;  mov.f32 mvv, 0.0;
+    BENDING(mov.u32 leaves, 0;  mov.f32 gsr, 0.0;  mov.f32 gsg, 0.0;  mov.f32 gsb, 0.0;)
     INDEX(px, py)
 #ifdef DUST
     // the rows below the picture belong to the particles
@@ -897,7 +906,7 @@ WATER:
     setp.lt.f32 p, ny, 0.2;
     @p bra CALM;
     mov.f32 level_, oy;
-    WAVES(CALMER)
+    WAVES
 CALM:
     DOT(r0, dx, dy, dz, nx, ny, nz)
     min.f32 r0, r0, -0.01;
@@ -1102,6 +1111,7 @@ NOSUN:
     // the sun through glass is coloured by it; its visibility stays white in the filter, the difference goes here
     setp.eq.u32 p, tu, 0;  setp.eq.or.f32 p, sv0, 0.0, p;  @p bra UNTINTED;
     { .reg .f32 ox_, oy_, oz_, dx_, dy_, dz_, nx_, ny_, nz_, ar_, ag_, ab_, aw_, tr_, tg_, tb_, ix_, iy_, iz_, out_;  .reg .u32 n_, in_;
+      mov.f32 ix_, 0.0;  mov.f32 iy_, 0.0;  mov.f32 iz_, 0.0;
       mov.f32 ox_, ox;  mov.f32 oy_, oy;  mov.f32 oz_, oz;  mov.f32 dx_, dx;  mov.f32 dy_, dy;  mov.f32 dz_, dz;  mov.f32 nx_, nx;  mov.f32 ny_, ny;  mov.f32 nz_, nz;
       mov.f32 ar_, ar;  mov.f32 ag_, ag;  mov.f32 ab_, ab;  mov.f32 aw_, aw;  mov.f32 tr_, 1.0;  mov.f32 tg_, 1.0;  mov.f32 tb_, 1.0;  mov.u32 n_, 0;  mov.u32 in_, 0;  mov.f32 out_, 1.0;
       mov.f32 dx, sx;  mov.f32 dy, sy;  mov.f32 dz, sz;
@@ -1550,6 +1560,7 @@ PARTICLE: {
     .reg .f32 ox, oy, oz, dx, dy, dz, nx, ny, nz, snx, sny, snz, th, ar, ag, ab, aw, r0, r1, r2, r3, r4, qx, qy, qz, gr, gg, gb, mvu, mvv;
     .reg .f32 sx, sy, sz, scr, scg, scb, c2r, c2g, c2b, c2v, lr, lg, lb, lv, sr, sg, sb, k, cr, cg, cb, glow, fr, fg, fb, x0, y0, z0;
     .reg .pred hit, p, vis, f1;
+    mov.f32 nx, 0.0;  mov.f32 ny, 0.0;  mov.f32 nz, 0.0;  mov.f32 snx, 0.0;  mov.f32 sny, 0.0;  mov.f32 snz, 0.0;  mov.u32 trimat, 0;  mov.u32 num, 0;  mov.u32 leaves, 0;  mov.f32 th, 0.0;  mov.f32 scr, 0.0;  mov.f32 scg, 0.0;  mov.f32 scb, 0.0;
     INDEX(px, py)
     CU(i, P_H)  sub.u32 i, py, i;  CU(count, P_W)  mad.lo.u32 i, i, count, px;  CU(count, P_DUSTN)  setp.ge.u32 p, i, count;  @p ret;
     // only what `collect` left in a list, or what a mirror showed in the picture before
@@ -1633,6 +1644,7 @@ ENTRY(cast)
     .reg .f32 ox, oy, oz, dx, dy, dz, nx, ny, nz, snx, sny, snz, th, ar, ag, ab, aw, r0, r1, r2, r3, mvu, mvv, sx, sy, sz;
     .reg .f32 cx, cy, cz, R, ax, ay, az, bx, by, bz, wx, wy, wz, tr, tg, tb, gsr, gsg, gsb, eta, eps, f0_, u, v;
     .reg .pred hit, p, vis;
+    mov.f32 nx, 0.0;  mov.f32 ny, 0.0;  mov.f32 nz, 0.0;  mov.f32 snx, 0.0;  mov.f32 sny, 0.0;  mov.f32 snz, 0.0;  mov.u32 trimat, 0;  mov.u32 num, 0;  mov.u32 leaves, 0;  mov.f32 th, 0.0;  mov.f32 gsr, 0.0;  mov.f32 gsg, 0.0;  mov.f32 gsb, 0.0;
     INDEX(px, py)
     CP(as, P_AS)  mov.u64 am, 0;  CP(h, P_LENS)  ld.global.u64 to, [h+32];  mad.lo.u32 tu, py, LATTICE, px;  mad.wide.u32 to, tu, 32, to;
     mov.u32 tu, 0;  st.global.u32 [to+12], tu;

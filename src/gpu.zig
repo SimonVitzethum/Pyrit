@@ -518,7 +518,9 @@ pub const Gpu = struct {
         g.kernel = kernel;
     }
 
-    fn build(g: *Gpu, ptx: []const u8, dusty: bool) Error!void {
+    fn build(g: *Gpu, source: []const u8, dusty: bool) Error!void {
+        const ptx = exact(source) catch return noRoom();
+        defer gpa.free(ptx);
         var log: [4096]u8 = @splat(0);
         var n: usize = log.len;
         const ft = &g.ox.ft;
@@ -534,7 +536,8 @@ pub const Gpu = struct {
         const round = &g.round_modules[@intFromBool(dusty)];
         const field_module = &g.field_modules[@intFromBool(dusty)];
         if (field_module.* == null) {
-            const field = @embedFile("field_ptx");
+            const field = exact(@embedFile("field_ptx")) catch return noRoom();
+            defer gpa.free(field);
             n = log.len;
             try g.checkOx(ft.optixModuleCreate(g.optix_context, &.{}, &po, field.ptr, field.len, &log, &n, field_module), &log);
         }
@@ -586,7 +589,8 @@ pub const Gpu = struct {
 
     /// Durchläufe ohne Strahlen sind gewöhnliche CUDA-Kernel
     fn loadKernels(g: *Gpu) Error!void {
-        const ptx = @embedFile("image_ptx") ++ "\x00";
+        const ptx = exact(@embedFile("image_ptx")) catch return noRoom();
+        defer gpa.free(ptx);
         var log: [4096]u8 = @splat(0);
         const options = [_]c_int{ cuda.jit_error_log_buffer, cuda.jit_error_log_buffer_size };
         const values = [_]?*anyopaque{ &log, @ptrFromInt(log.len) };
@@ -1006,3 +1010,56 @@ pub const Growing = struct {
         b.* = .{ .most = b.most };
     }
 };
+
+fn noRoom() Error {
+    setMessage("Arbeitsspeicher reicht nicht", .{});
+    return error.Gpu;
+}
+/// PTX mit allen Kommazahlen als Bitmuster (0.5 -> 0f3F000000). Der Treiber liest sie sonst mit dem
+/// Dezimalzeichen des Prozesses: Wo jemand `setlocale` gerufen hat (Java tut es) und ein Komma gilt, wird aus 0.5
+/// stillschweigend 0, und das Ergebnis landet auch noch im Cache für alle anderen Programme.
+fn exact(source: []const u8) error{OutOfMemory}![:0]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, source.len + source.len / 4);
+    var i: usize = 0;
+    while (i < source.len) {
+        const c = source[i];
+        if (std.mem.startsWith(u8, source[i..], ".version")) { // ist keine Zahl, sondern eine Fassung
+            const end = std.mem.indexOfScalarPos(u8, source, i, '\n') orelse source.len;
+            try out.appendSlice(gpa, source[i..end]);
+            i = end;
+            continue;
+        }
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '$' and c != '%') {
+            try out.append(gpa, c);
+            i += 1;
+            continue;
+        }
+        var end = i;
+        var float = false;
+        const digit = std.ascii.isDigit(c);
+        while (end < source.len) : (end += 1) {
+            const x = source[end];
+            if (digit and (x == '.' or ((x == '-' or x == '+') and float and source[end - 1] == 'e') or (x == 'e' and !std.mem.startsWith(u8, source[i..], "0x") and !std.mem.startsWith(u8, source[i..], "0f")))) {
+                float = true;
+            } else if (!std.ascii.isAlphanumeric(x) and x != '_' and x != '$') break;
+        }
+        end = @max(end, i + 1);
+        const word = source[i..end];
+        if (float) {
+            if (std.fmt.parseFloat(f32, word)) |v| {
+                const minus = std.mem.endsWith(u8, out.items, "-");
+                if (minus) out.items.len -= 1;
+                try out.print(gpa, "0f{X:0>8}", .{@as(u32, @bitCast(if (minus) -v else v))});
+            } else |_| try out.appendSlice(gpa, word);
+        } else try out.appendSlice(gpa, word);
+        i = end;
+    }
+    return out.toOwnedSliceSentinel(gpa, 0);
+}
+test "Kommazahlen im PTX werden Bitmuster" {
+    const got = try exact(".version 8.0\n mov.f32 a1e5, -0.5;  add.f32 r1, r1, 1e5;  mul.f32 x, 2.5e-3, 0f3F800000;  and.b32 y, y, 0x1e;  ld.global.v4.f32 {a, b}, [c+16];  L1: bra L1;");
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings(".version 8.0\n mov.f32 a1e5, 0fBF000000;  add.f32 r1, r1, 0f47C35000;  mul.f32 x, 0f3B23D70A, 0f3F800000;  and.b32 y, y, 0x1e;  ld.global.v4.f32 {a, b}, [c+16];  L1: bra L1;", got);
+}
