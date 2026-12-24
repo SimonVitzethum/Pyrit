@@ -279,7 +279,10 @@ fn field() !void {
         parts[10] = 2;
         parts[11] = 3;
         if (as_field == 0) ok(p.pyr_set_window(ctx, &.{ 0, -16, 0 }));
-        if (as_field == 1) ok(p.pyr_open_field(ctx, &.{ 0, -16, 0 }, &@bitCast(cells), kinds[1..], 11));
+        if (as_field == 1) { // was die Nummern heißen, erfährt das Feld erst danach
+            ok(p.pyr_open_field(ctx, &.{ 0, -16, 0 }, &@bitCast(cells), &@as([11]u32, @splat(0)), 11));
+            for (kinds[1..], 1..) |k, i| ok(p.pyr_set_field_cell(ctx, @intCast(i), k));
+        }
         for (0..2) |change| {
             const grid = try gpa.alloc(u32, 64 * 48 * 64);
             defer gpa.free(grid);

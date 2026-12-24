@@ -1191,6 +1191,22 @@ pub const World = struct {
         try w.g.write(f.kinds_gpu, std.mem.sliceAsBytes(kinds));
         w.field = f;
     }
+    /// Tauscht, was Nummer `k` im Feld bedeutet
+    pub fn setFieldCell(w: *World, k: u32, cell_handle: u32) Error!void {
+        const f = if (w.field) |*f| f else return invalid("es gibt kein Feld", .{});
+        if (k == 0 or k >= f.handles.len) return invalid("das Feld kennt die Nummer {d} nicht", .{k});
+        var kind = try w.fieldKind(f, cell_handle);
+        for (&kind.what, 0..) |*q, side| {
+            if (q[1] == fieldm.full) continue;
+            q[1] = @intCast(2 * k + side);
+            var v: dagm.Voxels = @splat(0);
+            if (q[0] >> 12 != 0) w.dag.readCell(w.nodes.items[q[0] >> 12], &v);
+            try w.g.write(f.shapes_gpu + q[1] * @sizeOf(fieldm.Shape), std.mem.asBytes(&fieldm.shapeOf(&v)));
+        }
+        try w.g.write(f.kinds_gpu + k * @sizeOf(fieldm.Kind), std.mem.asBytes(&kind));
+        f.handles[k] = cell_handle;
+        if (f.filler == 0 and kind.what[0][1] == fieldm.full) f.filler = cell_handle;
+    }
     fn fieldKind(w: *World, f: *fieldm.Field, cell_handle: u32) Error!fieldm.Kind {
         var out = fieldm.Kind{};
         if (cell_handle == 0) return out;

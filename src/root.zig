@@ -272,6 +272,14 @@ pub export fn pyr_open_field(c: *Context, origin: *const [3]i32, size: *const [3
     defer c.g.pop();
     return result(c.world.openField(origin.*, size.*, cells[0..count]));
 }
+pub export fn pyr_set_field_cell(c: *Context, index: u32, cell: u32) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    return result(c.world.setFieldCell(index, cell));
+}
+pub export fn pyr_unpack_section(section: [*]align(8) const u8, cells: *field.Section) void {
+    field.unpack(section, cells);
+}
 pub export fn pyr_pack_section(parts: [*]const u8, count: u32, cells: *const field.Section, out: [*]align(8) u8) usize {
     return field.pack(parts[0 .. count + 1], cells, out[0..field.most_bytes]);
 }

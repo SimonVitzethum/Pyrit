@@ -164,6 +164,9 @@ int pyr_set_distant(PyrContext *ctx, uint32_t level, const int32_t at[3], PyrDis
  * Nothing is loaded when the camera moves. Origin and size in units, multiples of 16; cells: the
  * handles that sections name by their place in it, counted from 1 (0: empty). One per context. */
 int pyr_open_field(PyrContext *ctx, const int32_t origin[3], const uint32_t size[3], const uint32_t *cells, uint32_t count);
+/* What number `index` (1..count) means from now on. A field may be opened with zeros in `cells` and learn
+ * each cell when it is first needed; for numbers that no section names yet this never shows. */
+int pyr_set_field_cell(PyrContext *ctx, uint32_t index, uint32_t cell);
 #define PYR_UNSEEN 0xffffu       /* a cell nobody can see, whatever it is */
 #define PYR_INNER 0x8000u        /* added to a number: not to be seen, but its content counts, as inside water */
 #define PYR_SECTION_BYTES 27632ull  /* what pyr_pack_section needs at most */
@@ -171,6 +174,8 @@ int pyr_open_field(PyrContext *ctx, const int32_t origin[3], const uint32_t size
  * for k from 0 (empty) to count. Needs no context, runs in any thread. out is aligned to 8 bytes.
  * Returns the length, 0 if there is nothing to see. */
 size_t pyr_pack_section(const uint8_t *parts, uint32_t count, const uint16_t cells[4096], void *out);
+/* The numbers of a packed section again, with PYR_UNSEEN and PYR_INNER. Runs in any thread. */
+void pyr_unpack_section(const void *section, uint16_t cells[4096]);
 /* Sets sections, at in units of 16 from the origin of the field; NULL empties one. The packed data
  * stays yours and must stay readable until it is replaced. hidden: only what nobody can see changes,
  * so nothing is in a hurry. Visible after a commit. */
