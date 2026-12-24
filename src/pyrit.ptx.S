@@ -564,14 +564,26 @@
 #define DUSTY(...)
 #endif
 
-// slope of the water surface at (ox, oz): sum of travelling sines, calmer with distance
-#define WAVE(kx, kz, om, amp) mul.f32 w_, ox, kx;  fma.rn.f32 w_, oz, kz, w_;  fma.rn.f32 w_, tm, om, w_;  cos.approx.f32 w_, w_; \
-    mul.f32 w_, w_, amp;  fma.rn.f32 gx, w_, kx, gx;  fma.rn.f32 gz, w_, kz, gz;
-#define WAVES { .reg .f32 w_, tm, gx, gz, f_;  CF(tm, P_TIME)  mov.f32 gx, 0.0;  mov.f32 gz, 0.0; \
+// slope of the water surface at (ox, oz): sum of travelling sines, calmer with distance. Where the surface
+// itself is tilted they run downhill: twice, each starting over while only the other one shows
+#define WAVE(kx, kz, om, amp) mul.f32 w_, wx_, kx;  fma.rn.f32 w_, wz_, kz, w_;  fma.rn.f32 w_, tm, om, w_;  cos.approx.f32 w_, w_; \
+    mul.f32 w_, w_, amp;  mul.f32 w_, w_, much_;  fma.rn.f32 gx, w_, kx, gx;  fma.rn.f32 gz, w_, kz, gz;
+#define SWELL \
     WAVE(0.55, 0.31, 0.9, 0.024)  WAVE(-0.42, 0.93, 1.25, 0.018)  WAVE(1.63, -0.74, 1.7, 0.009)  WAVE(0.81, 2.17, 2.1, 0.0065) \
-    WAVE(-3.1, 1.9, 2.7, 0.0032)  WAVE(3.7, 3.3, 3.2, 0.0024)  WAVE(-2.3, -5.6, 3.6, 0.0018) \
+    WAVE(-3.1, 1.9, 2.7, 0.0032)  WAVE(3.7, 3.3, 3.2, 0.0024)  WAVE(-2.3, -5.6, 3.6, 0.0018)
+#define SHALLOWS WAVE(9.1, 4.3, 4.0, 0.004)  WAVE(-6.7, 11.3, 4.4, 0.0032)  WAVE(3.9, -14.7, 5.0, 0.0024)
+#define WAVES(LV) { .reg .f32 w_, tm, gx, gz, f_, wx_, wz_, much_, sx_, sz_, t_;  .reg .pred q_;  CF(tm, P_TIME)  mov.f32 gx, 0.0;  mov.f32 gz, 0.0; \
+    div.approx.f32 sx_, nx, ny;  div.approx.f32 sz_, nz, ny;  mov.f32 wx_, ox;  mov.f32 wz_, oz;  mov.f32 much_, 1.0; \
+    abs.f32 f_, sx_;  abs.f32 t_, sz_;  add.f32 f_, f_, t_;  setp.lt.f32 q_, f_, 0.004;  @q_ bra LV; \
+    mul.f32 t_, tm, 0.5;  cvt.rmi.f32.f32 f_, t_;  sub.f32 t_, t_, f_;  sub.f32 f_, 0.5, t_;  mul.f32 f_, f_, 5.0; \
+    fma.rn.f32 wx_, sx_, f_, ox;  fma.rn.f32 wz_, sz_, f_, oz;  fma.rn.f32 much_, t_, 2.0, -1.0;  abs.f32 much_, much_;  sub.f32 much_, 1.0, much_; \
+    SWELL  SHALLOWS \
+    add.f32 t_, t_, 0.5;  cvt.rmi.f32.f32 f_, t_;  sub.f32 t_, t_, f_;  sub.f32 f_, 0.5, t_;  mul.f32 f_, f_, 5.0; \
+    fma.rn.f32 wx_, sx_, f_, ox;  fma.rn.f32 wz_, sz_, f_, oz;  sub.f32 much_, 1.0, much_; \
+    SHALLOWS \
+    LV: SWELL \
     fma.rn.f32 f_, tsum, 0.012, 1.0;  rcp.approx.f32 f_, f_;  mul.f32 gx, gx, f_;  mul.f32 gz, gz, f_; \
-    neg.f32 nx, gx;  mov.f32 ny, 1.0;  neg.f32 nz, gz;  NORMALIZE(nx, ny, nz) }
+    sub.f32 nx, sx_, gx;  mov.f32 ny, 1.0;  sub.f32 nz, sz_, gz;  NORMALIZE(nx, ny, nz) }
 
 // how the waves above gather the sun on the ground at (X, Y, Z), YS the level of the water: K = 1 without waves.
 // The surface point that lights it is where x = xs - D t + a grad h(xs), t the way of the sun in calm water; there the
@@ -882,10 +894,10 @@ WATER:
     fma.rn.f32 r0, scr, 0.35, r0;  fma.rn.f32 r1, scg, 0.35, r1;  fma.rn.f32 r2, scb, 0.35, r2;
     mul.f32 c0r, ar, r0;  mul.f32 c0g, ag, r1;  mul.f32 c0b, ab, r2;
     BENDING(mov.u32 within, 0;)
-    setp.lt.f32 p, ny, 0.9;
+    setp.lt.f32 p, ny, 0.2;
     @p bra CALM;
     mov.f32 level_, oy;
-    WAVES
+    WAVES(CALMER)
 CALM:
     DOT(r0, dx, dy, dz, nx, ny, nz)
     min.f32 r0, r0, -0.01;

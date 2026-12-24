@@ -40,6 +40,7 @@ pub const Context = struct {
     world: worldm.World,
     r: renderer.Renderer,
     textures: std.ArrayList([2]texture.Image) = .empty,
+    loose: std.ArrayList(struct { [2]u64, [3]f32 }) = .empty, // aus pyr_add_texture
     sets: [dag.max_material + 1]texture.Set = @splat(@splat(@splat(0))), // Texturen je Material und Seite
     tints: [dag.max_material + 1][3][3]f32 = @splat(@splat(@splat(0))), // mittlere Farbe je Material und Seite
 };
@@ -89,6 +90,7 @@ fn create(info: *const Info, out: *?*Context) !void {
     c.world = try worldm.World.init(gpa, &c.g, info.cells);
     errdefer c.world.deinit();
     c.textures = .empty;
+    c.loose = .empty;
     c.tints = @splat(@splat(@splat(0)));
     c.sets = @splat(@splat(@splat(0)));
     c.r = try renderer.Renderer.init(&c.g, info.width, info.height);
@@ -108,6 +110,7 @@ pub export fn pyr_destroy(ctx: ?*Context) void {
     c.g.sync() catch {};
     for (c.textures.items) |*t| for (t) |*i| texture.destroy(&c.g, i);
     c.textures.deinit(gpa);
+    c.loose.deinit(gpa);
     c.r.deinit();
     c.world.deinit();
     c.g.pop();
@@ -193,6 +196,32 @@ fn setTexture(c: *Context, index: u32, faces: u32, data: []const u8) !void {
     errdefer for (&new) |*i| texture.destroy(&c.g, i);
     try place(c, index, faces, .{ new[0].object, new[1].object }, x.mean);
     c.textures.appendAssumeCapacity(new); // ersetzte Bilder bleiben bis zum Ende: ein Bild könnte noch laufen
+}
+pub export fn pyr_add_texture(c: *Context, data: [*]const u8, bytes: usize, out: *u32) c_int {
+    if (!texture.check(data[0..bytes])) return bad("keine komprimierte Textur");
+    return result(addTexture(c, data[0..bytes], out));
+}
+fn addTexture(c: *Context, data: []const u8, out: *u32) !void {
+    try c.g.push();
+    defer c.g.pop();
+    try c.g.enable(1);
+    try c.textures.ensureUnusedCapacity(gpa, 1);
+    try c.loose.ensureUnusedCapacity(gpa, 1);
+    const x = try texture.load(&c.g, data);
+    c.textures.appendAssumeCapacity(x.images);
+    c.loose.appendAssumeCapacity(.{ .{ x.images[0].object, x.images[1].object }, x.mean });
+    out.* = @intCast(c.loose.items.len);
+}
+pub export fn pyr_use_texture(c: *Context, index: u32, faces: u32, id: u32) c_int {
+    if (index < 1 or index > dag.max_material) return bad("Material liegt nicht in 1..4095");
+    if (faces == 0 or faces > 7) return bad("unbekannte Seiten");
+    if (id == 0 or id > c.loose.items.len) return bad("unbekannte Textur");
+    const settle = c.r.settle; // Bilder einer Bewegung: das Licht muss nicht neu gelernt werden
+    defer c.r.settle = settle;
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    const x = c.loose.items[id - 1];
+    return result(place(c, index, faces, x[0], x[1]));
 }
 pub export fn pyr_share_texture(c: *Context, index: u32, faces: u32, from: u32, from_face: u32) c_int {
     if (index < 1 or index > dag.max_material or from < 1 or from > dag.max_material) return bad("Material liegt nicht in 1..4095");
@@ -310,11 +339,11 @@ pub export fn pyr_raycast(c: *Context, origin: *const [3]f32, direction: *const 
     return 0;
 }
 
-pub export fn pyr_create_shape(c: *Context, positions: [*]const [3]f32, vertex_count: u32, indices: ?[*]const u32, normals: ?[*]const [3]f32, triangle_count: u32, materials: [*]const u16, out: *u32) c_int {
+pub export fn pyr_create_shape(c: *Context, positions: [*]const [3]f32, vertex_count: u32, indices: ?[*]const u32, normals: ?[*]const [3]f32, triangle_count: u32, materials: [*]const u16, voxels: ?*const dag.Voxels, out: *u32) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
     if (indices == null and @as(u64, triangle_count) * 3 > vertex_count) return bad("zu wenige Eckpunkte");
-    out.* = c.world.createShape(positions[0..vertex_count], if (indices) |i| i[0 .. @as(usize, triangle_count) * 3] else null, if (normals) |n| n[0..vertex_count] else null, materials[0..triangle_count]) catch |e| return code(e);
+    out.* = c.world.createShape(positions[0..vertex_count], if (indices) |i| i[0 .. @as(usize, triangle_count) * 3] else null, if (normals) |n| n[0..vertex_count] else null, materials[0..triangle_count], voxels) catch |e| return code(e);
     return 0;
 }
 pub export fn pyr_create_mesh(c: *Context, positions: [*]const [3]f32, vertex_count: u32, indices: ?[*]const u32, normals: ?[*]const [3]f32, triangle_count: u32, materials: [*]const u16, out: *u32) c_int {

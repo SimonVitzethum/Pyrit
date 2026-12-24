@@ -117,6 +117,10 @@ int pyr_set_texture(PyrContext *ctx, uint32_t material, uint32_t faces, uint32_t
 size_t pyr_texture_bytes(uint32_t size, int has_surface);
 int pyr_compress_texture(uint32_t size, const uint8_t *color, const uint8_t *surface, void *out);
 int pyr_set_compressed_texture(PyrContext *ctx, uint32_t material, uint32_t faces, const void *data, size_t bytes);
+/* A texture of its own, id from 1, for pictures that take turns: pyr_use_texture shows it at once and
+ * costs next to nothing. Lives as long as the context. */
+int pyr_add_texture(PyrContext *ctx, const void *data, size_t bytes, uint32_t *id);
+int pyr_use_texture(PyrContext *ctx, uint32_t material, uint32_t faces, uint32_t id);
 /* Uses the texture that from_face (1, 2 or 4) of another material has, without storing it again. */
 int pyr_share_texture(PyrContext *ctx, uint32_t material, uint32_t faces, uint32_t from_material, uint32_t from_face);
 
@@ -124,10 +128,11 @@ int pyr_share_texture(PyrContext *ctx, uint32_t material, uint32_t faces, uint32
 int pyr_create_cell(PyrContext *ctx, const uint16_t voxels[4096], uint32_t *cell);
 /* A cell of any shape: a triangle mesh inside 0..1 on each axis, arguments as in
  * pyr_create_mesh. The handle works like one from pyr_create_cell: each shape is stored
- * once and instanced wherever pyr_set_cells puts it. Voxel functions see it rounded to
- * 16^3 voxels; pyr_set_voxels inside such a cell turns that cell into voxels. */
+ * once and instanced wherever pyr_set_cells puts it. Voxel functions, and fields far away, see
+ * `voxels`, or if that is NULL the triangles rounded to 16^3. Transparent and other
+ * materials may be mixed here; pyr_set_voxels inside such a cell turns that cell into voxels. */
 int pyr_create_shape(PyrContext *ctx, const float *positions, uint32_t vertex_count,
-                     const uint32_t *indices, const float *normals, uint32_t triangle_count, const uint16_t *materials, uint32_t *cell);
+                     const uint32_t *indices, const float *normals, uint32_t triangle_count, const uint16_t *materials, const uint16_t *voxels, uint32_t *cell);
 /* Writes a box of cells, handles in x + size[0]*(y + size[1]*z) order. */
 int pyr_set_cells(PyrContext *ctx, const int32_t origin[3], const int32_t size[3], const uint32_t *cells);
 /* Endless worlds: the world of pyr_create is a window that can move. origin: its first cell,

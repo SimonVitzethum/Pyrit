@@ -148,7 +148,7 @@ const Distant = struct { geometry: Pair = .{ .{}, .{} }, slots: Ranges.Range = .
 pub const max_level = 10;
 
 /// Vorgegebenes Netz einer Zelle in [0, 1]^3; `mesh.smooth` liegt schon auf der GPU
-const Shape = struct { mesh: mesher.Mesh, clear: bool, handle: u32, hash: u64 };
+const Shape = struct { mesh: mesher.Mesh, middle: usize, handle: u32, hash: u64 };
 
 const FreeMesh = struct { geometry: Geometry, mask: u32, instances: u32 = 0, moving: bool = false, corners: gpu.Ptr = 0, count: u32 = 0, box: [2][3]f32 = .{ @splat(0), @splat(0) }, lenses: []const caustic.Body = &.{} };
 /// Liegt so auch auf der GPU: mit `corners` (Dreiecke der vorigen Haltung) bildet `matrix` sie in die
@@ -355,12 +355,13 @@ pub const World = struct {
     /// Zelle aus einem Netz in [0, 1]^3. Im DAG steht sie vergröbert auf 16^3 Voxel (für
     /// `getVoxel` und `raycast`) mit eigener Kennung: ähnliche Formen bleiben verschieden,
     /// gleiche gibt es nur einmal.
-    pub fn createShape(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u16) Error!u32 {
+    pub fn createShape(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u16, voxels: ?*const dagm.Voxels) Error!u32 {
+        if (voxels) |x| for (x) |m| if (m > dagm.max_material) return invalid("Material {d} > {d}", .{ m, dagm.max_material });
         const mask = try w.readMesh(positions, indices, normals, materials);
-        var v: dagm.Voxels = @splat(0);
+        var v: dagm.Voxels = if (voxels) |x| x.* else @splat(0);
         for (w.mesh.triangles.items, w.mesh.attributes.items) |t, a| {
             for (t) |q| for (q) |x| if (!(x >= -1e-4 and x <= 1.0001)) return invalid(sticks_out, .{});
-            rasterize(&v, t, a.material);
+            if (voxels == null) rasterize(&v, t, a.material);
         }
         return w.addShape(&v, mask);
     }
@@ -402,6 +403,7 @@ pub const World = struct {
         const gpa = w.gpa;
         var hash = std.hash.Wyhash.init(0);
         inline for (.{ "triangles", "attributes", "smooth", "points", "segments" }) |f| hash.update(std.mem.sliceAsBytes(@field(w.mesh, f).items));
+        hash.update(std.mem.asBytes(v));
         const h = hash.final();
         for (w.shapes.items) |s| {
             if (s.hash != h) continue;
@@ -426,7 +428,9 @@ pub const World = struct {
         errdefer w.smooth.give(gpa, r) catch {};
         const n = try w.handle(id, c);
         c.shape = tag;
-        w.shapes.appendAssumeCapacity(.{ .mesh = mesh, .clear = mask & 2 != 0, .handle = n, .hash = h });
+        w.shapes.appendAssumeCapacity(.{ .mesh = mesh, .middle = for (mesh.attributes.items, 0..) |a, i| {
+            if (w.clear[a.material]) break i;
+        } else mesh.len(), .handle = n, .hash = h });
         return n;
     }
 
@@ -877,7 +881,9 @@ pub const World = struct {
         const mesh = &w.mesh;
         mesh.clear();
         var mask: u32 = 0;
-        for (materials, 0..) |m, i| {
+        // erst Undurchsichtiges, dann Durchsichtiges
+        for ([2]bool{ false, true }) |side| for (materials, 0..) |m, i| {
+            if (m <= dagm.max_material and w.clear[m] != side) continue;
             var t: mesher.Triangle = undefined;
             var corner: [3]u32 = undefined;
             for (&t, &corner, 0..) |*p, *c, k| {
@@ -896,8 +902,7 @@ pub const World = struct {
             if (mesh.len() == before) continue; // entartet
             if (normals != null) try mesh.smooth.append(w.gpa, corner);
             mask |= maskOf(@intFromBool(w.clear[m]), w.isGlass(m));
-        }
-        if (mask & 3 == 3) return invalid("Durchsichtiges und anderes Material brauchen getrennte Netze", .{});
+        };
         if (mesh.len() == 0) return invalid("Netz ohne Fläche", .{});
         return mask;
     }
@@ -924,7 +929,9 @@ pub const World = struct {
     }
 
     pub fn createMesh(w: *World, positions: []const [3]f32, indices: ?[]const u32, normals: ?[]const [3]f32, materials: []const u16) Error!u32 {
-        return w.addMesh(try w.readMesh(positions, indices, normals, materials));
+        const mask = try w.readMesh(positions, indices, normals, materials);
+        if (mask & 3 == 3) return invalid("Durchsichtiges und anderes Material brauchen getrennte Netze", .{});
+        return w.addMesh(mask);
     }
 
     pub fn createRoundMesh(w: *World, points: []const [4]f32, segments: ?[]const u32, materials: []const u16) Error!u32 {
@@ -2514,7 +2521,7 @@ pub const World = struct {
             }
             try m_out.triangles.appendSlice(w.gpa, s.mesh.triangles.items);
             try m_out.attributes.appendSlice(w.gpa, s.mesh.attributes.items);
-            return if (s.clear) start else m_out.len();
+            return start + s.middle;
         }
         var v: dagm.Voxels = undefined;
         w.dag.readCell(id, &v);

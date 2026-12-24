@@ -741,12 +741,12 @@ fn shapes() !void {
         soup.clearRetainingCapacity();
         try sphere(&soup, &.{ s, 0, 0, 0.5, 0, s, 0, 0.5, 0, 0, s, 0.5 });
         const n: u32 = @intCast(soup.items.len);
-        ok(p.pyr_create_shape(ctx, soup.items.ptr, n, null, normal.items.ptr, n / 3, &mats, if (i < 2) &kinds[i] else &again[i - 2]));
+        ok(p.pyr_create_shape(ctx, soup.items.ptr, n, null, normal.items.ptr, n / 3, &mats, null, if (i < 2) &kinds[i] else &again[i - 2]));
         if (i < 2) ok(p.pyr_create_mesh(ctx, soup.items.ptr, n, null, normal.items.ptr, n / 3, &mats, &mesh[i]));
     }
     var good = kinds[0] != kinds[1] and kinds[0] == again[0] and kinds[1] == again[1];
     soup.items[0][0] = 2;
-    good = good and p.pyr_create_shape(ctx, soup.items.ptr, 3, null, null, 1, &.{3}, &again[0]) == 2;
+    good = good and p.pyr_create_shape(ctx, soup.items.ptr, 3, null, null, 1, &.{3}, null, &again[0]) == 2;
     const v: [4096]u16 = @splat(5);
     ok(p.pyr_create_cell(ctx, &v, &kinds[2]));
 
@@ -885,7 +885,7 @@ fn rounds() !void {
             var mesh: u32 = 0;
             var id: u32 = 0;
             if (round == 0) {
-                ok(p.pyr_create_shape(ctx, soup.items.ptr, count * 3, null, normal.items.ptr, count, &mats, &cell));
+                ok(p.pyr_create_shape(ctx, soup.items.ptr, count * 3, null, normal.items.ptr, count, &mats, null, &cell));
                 ok(p.pyr_create_mesh(ctx, soup.items.ptr, count * 3, null, normal.items.ptr, count, &mats, &mesh));
             } else {
                 const q: []const [4]f32 = if (kind == 0) &balls else &wire;

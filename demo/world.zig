@@ -489,8 +489,9 @@ pub const World = struct {
             const mats = try gpa.alloc(u16, n);
             defer gpa.free(mats);
             @memset(mats, @intCast(words[i + 2 + n * 18]));
-            const create = if (words[i] != 0) &p.pyr_create_shape else &p.pyr_create_mesh;
-            try check(create(ctx, @ptrCast(floats[i + 2 ..].ptr), n * 3, null, @ptrCast(floats[i + 2 + n * 9 ..].ptr), n, mats.ptr, id));
+            const at: [*]const [3]f32 = @ptrCast(floats[i + 2 ..].ptr);
+            const normals: [*]const [3]f32 = @ptrCast(floats[i + 2 + n * 9 ..].ptr);
+            try check(if (words[i] != 0) p.pyr_create_shape(ctx, at, n * 3, null, normals, n, mats.ptr, null, id) else p.pyr_create_mesh(ctx, at, n * 3, null, normals, n, mats.ptr, id));
             i += 3 + n * 18;
         }
         for (0..count[2]) |_| {
@@ -1071,7 +1072,7 @@ const Plant = struct {
         const list = try m.a.alloc([3]f32, m.pos.items.len);
         for (list, m.pos.items) |*x, q| x.* = q;
         var id: u32 = 0;
-        try check(p.pyr_create_shape(ctx, list.ptr, @intCast(list.len), null, m.normal.items.ptr, @intCast(m.mats.items.len), m.mats.items.ptr, &id));
+        try check(p.pyr_create_shape(ctx, list.ptr, @intCast(list.len), null, m.normal.items.ptr, @intCast(m.mats.items.len), m.mats.items.ptr, null, &id));
         return id;
     }
 
