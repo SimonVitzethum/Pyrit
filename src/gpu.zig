@@ -629,6 +629,10 @@ pub const Gpu = struct {
         try g.check(g.cu.cuEventRecord(g.events[2], g.stream));
         g.drawing = true;
     }
+    /// Alles, was danach in `other` kommt, wartet auf der Karte auf das laufende Bild
+    pub fn follow(g: *Gpu, other: cuda.CUstream) Error!void {
+        if (g.drawing) try g.check(g.cu.cuStreamWaitEvent(other, g.events[2], 0));
+    }
     /// Wartet auf das Bild. Zeiten: erster Durchlauf, alle weiteren.
     pub fn finish(g: *Gpu) Error![2]f32 {
         if (!g.drawing) return .{ 0, 0 };

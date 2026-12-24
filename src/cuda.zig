@@ -90,6 +90,7 @@ pub const Driver = struct {
     cuStreamCreate: *const fn (*CUstream, c_uint) callconv(.c) CUresult,
     cuStreamDestroy_v2: *const fn (CUstream) callconv(.c) CUresult,
     cuStreamSynchronize: *const fn (CUstream) callconv(.c) CUresult,
+    cuCtxSynchronize: *const fn () callconv(.c) CUresult,
     cuStreamQuery: *const fn (CUstream) callconv(.c) CUresult,
     cuEventCreate: *const fn (*CUevent, c_uint) callconv(.c) CUresult,
     cuEventDestroy_v2: *const fn (CUevent) callconv(.c) CUresult,

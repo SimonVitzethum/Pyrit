@@ -309,6 +309,10 @@ int pyr_render(PyrContext *ctx, const PyrCamera *camera, const PyrSettings *sett
  * that nobody has waited for. */
 int pyr_begin_render(PyrContext *ctx, const PyrCamera *camera, const PyrSettings *settings);
 int pyr_finish_render(PyrContext *ctx, PyrRenderStats *stats);
+/* Everything that comes later in `stream` (CUstream of the same context) waits on the GPU for the picture of
+ * pyr_begin_render: so it can be copied or shown without the CPU waiting. pyr_image_pointer alternates between
+ * two buffers, ask for it after every pyr_begin_render; the last one is overwritten by the next picture but one. */
+int pyr_follow_render(PyrContext *ctx, void *stream);
 /* Unfiltered average of `frames` independent frames, for checking the renderer. */
 int pyr_render_reference(PyrContext *ctx, const PyrCamera *camera, const PyrSettings *settings, uint32_t frames);
 /* Light on visible surfaces, without albedo and direct sun: 3 floats per pixel. */

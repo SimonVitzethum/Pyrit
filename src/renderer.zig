@@ -55,6 +55,7 @@ pub const Renderer = struct {
     light: [4]gpu.Ptr = .{ 0, 0, 0, 0 }, // [2], [3]: Historie
     shade: [4]gpu.Ptr = .{ 0, 0, 0, 0 }, // Sicht auf die Sonne; [0], [1]: Historie
     image: gpu.Ptr = 0,
+    images: [2]gpu.Ptr = @splat(0), // abwechselnd: das letzte darf noch jemand lesen, während das nächste entsteht
     accumulation: gpu.Ptr = 0,
     hdr: gpu.Ptr = 0,
     mover_pixels: gpu.Ptr = 0,
@@ -110,7 +111,8 @@ pub const Renderer = struct {
         for (&r.glow) |*p| r.g.free(p);
         r.g.free(&r.mover_pixels);
         r.g.free(&r.hdr);
-        r.g.free(&r.image);
+        for (&r.images) |*p| r.g.free(p);
+        r.image = 0;
         r.g.free(&r.accumulation);
         r.params.width = 0;
         r.params.height = 0;
@@ -132,7 +134,8 @@ pub const Renderer = struct {
         for (&r.glow) |*p| p.* = try r.g.allocZero(@as(usize, r.params.glow_width) * r.params.glow_height * 8);
         r.mover_pixels = try r.g.allocZero((n + 1) * 24); // das dritte Feld liegt auf 16 Byte
         r.hdr = try r.g.allocZero(m * 8);
-        r.image = try r.g.allocZero(m * 4);
+        for (&r.images) |*p| p.* = try r.g.allocZero(m * 4);
+        r.image = r.images[0];
         r.params.width = small[0];
         r.params.height = small[1];
         r.full = .{ width, height };
@@ -286,6 +289,7 @@ pub const Renderer = struct {
         p.light = r.light[0];
         p.shade = r.shade[k];
         p.shade_other = r.shade[k ^ 1];
+        r.image = r.images[p.frame & 1];
         p.image = r.image;
         p.accumulation = r.accumulation;
         return p.*;

@@ -148,6 +148,7 @@ fn resize(c: *Context, width: u32, height: u32) !void {
     defer c.g.pop();
     _ = try c.g.finish();
     try c.g.sync();
+    try c.g.check(c.g.cu.cuCtxSynchronize()); // wer das Bild in einem eigenen Strom liest
     try c.r.resize(width, height);
 }
 
@@ -515,6 +516,12 @@ fn begin(c: *Context, camera: *const Camera, settings: *const Settings) !void {
     defer c.g.pop();
     try c.world.gatherLenses();
     try c.r.begin(&c.world, camera, settings);
+}
+/// stream: CUstream desselben Kontexts
+pub export fn pyr_follow_render(c: *Context, stream: ?*anyopaque) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    return result(c.g.follow(@ptrCast(stream)));
 }
 pub export fn pyr_finish_render(c: *Context, stats: ?*RenderStats) c_int {
     c.g.push() catch |e| return code(e);
