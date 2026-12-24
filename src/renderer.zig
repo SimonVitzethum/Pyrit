@@ -253,9 +253,9 @@ pub const Renderer = struct {
         p.sun[3] = world.near_box[1][1];
         p.movers = world.movers.accel_handle;
         p.mover_base = world.movers.base;
-        p.mover_motion = world.movers.motion_gpu.ptr;
+        p.mover_motion = world.movers.sets[world.movers.set].motion.ptr;
         p.mover_pixels = r.mover_pixels;
-        p.instances = if (world.movers.accel_handle != 0) world.movers.instances_gpu.ptr else world.instances_gpu.ptr;
+        p.instances = if (world.movers.accel_handle != 0) world.movers.sets[world.movers.set].instances.ptr else world.instances_gpu.ptr;
         p.lights = world.lights_gpu.ptr;
         p.light_count = world.light_count;
         p.light_grid = world.grid_gpu.ptr;

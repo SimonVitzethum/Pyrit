@@ -8,6 +8,7 @@ const field = @import("field.zig");
 pub const Section = field.Section;
 pub const unseen = field.unseen;
 pub const inner = field.inner;
+pub const Crew = gpu.Crew;
 pub const section_bytes = field.most_bytes;
 comptime {
     std.debug.assert(section_bytes == 27632); // PYR_SECTION_BYTES

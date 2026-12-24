@@ -163,17 +163,31 @@ const mover_direct = 1 << 31; // nur vom Auge aus zu sehen
 const mask_direct = 16;
 const mask_mover = 32;
 const Movers = struct {
-    instances: std.ArrayList(optix.Instance) = .empty,
-    motion: std.ArrayList(Motion) = .empty,
+    count: usize = 0,
     last: std.ArrayList(struct { transform: [12]f32 = @splat(0), stamp: u32 = 0, mesh: u32 = 0, corners: gpu.Ptr = 0, index: u32 = 0 }) = .empty, // nach Nummer
     meshes: std.ArrayList(u32) = .empty, // die darin vorkommen
     stamp: u32 = 1,
-    instances_gpu: gpu.Buffer = .{},
-    motion_gpu: gpu.Buffer = .{},
+    /// Eins zeigt das laufende Bild, ins andere kommt schon das nächste
+    sets: [2]struct {
+        instances: gpu.Buffer = .{}, // vorn die der Welt
+        motion: gpu.Buffer = .{},
+        base: usize = 0,
+        turn: u32 = 0, // Stand der Welt darin; 0: noch keiner
+    } = @splat(.{}),
+    set: u1 = 0,
+    shown: bool = false, // `sets[set]` gehört schon zu einem Bild
+    moved: gpu.Buffer = .{},
     accel: gpu.Buffer = .{},
     accel_handle: u64 = 0,
     base: u32 = 0, // so viele Instanzen der Welt stehen davor
     present: bool = false,
+    /// Wie alles stand, als die Szene zuletzt neu gebaut wurde
+    built: std.ArrayList(struct { handle: u64, at: [3]f32, per_size: f32 }) = .empty,
+    built_total: usize = 0,
+    built_world: u32 = 0,
+    adapt: bool = false, // seither nur wenig verschoben
+    how: gpu.Building = .once,
+    tree: u64 = 0,
 };
 
 pub const World = struct {
@@ -255,6 +269,7 @@ pub const World = struct {
     shown: gpu.Buffer = .{}, // Instanzen der sichtbaren Szene, und derer, die nebenher entsteht
     shown_next: gpu.Buffer = .{},
     shown_count: usize = 0,
+    shown_turn: u32 = 1, // zählt, wie oft sie gewechselt haben
     shown_next_count: usize = 0,
     field: ?fieldm.Field = null,
     following: bool = false, // der Ausschnitt gehört `follow`
@@ -329,8 +344,8 @@ pub const World = struct {
         w.g.freeAccel(&w.next);
         w.g.freeAccel(&w.scene);
         for ([_]*gpu.Growing{ &w.attributes_gpu, &w.smooth_gpu }) |b| b.deinit(w.g);
-        inline for (.{ "instances", "motion", "last", "meshes" }) |f| @field(w.movers, f).deinit(gpa);
-        for ([_]*gpu.Buffer{ &w.movers.instances_gpu, &w.movers.motion_gpu, &w.movers.accel, &w.shown, &w.shown_next, &w.dag_gpu, &w.nodes_gpu, &w.instances_gpu, &w.lights_gpu, &w.grid_gpu }) |b| b.deinit(w.g);
+        inline for (.{ "last", "meshes", "built" }) |f| @field(w.movers, f).deinit(gpa);
+        for ([_]*gpu.Buffer{ &w.movers.sets[0].instances, &w.movers.sets[1].instances, &w.movers.sets[0].motion, &w.movers.sets[1].motion, &w.movers.moved, &w.movers.accel, &w.shown, &w.shown_next, &w.dag_gpu, &w.nodes_gpu, &w.instances_gpu, &w.lights_gpu, &w.grid_gpu }) |b| b.deinit(w.g);
         gpa.free(w.sections);
         w.endSweep();
         w.dag.deinit();
@@ -1102,37 +1117,126 @@ pub const World = struct {
         m.stamp +%= 1;
         if (list.len == 0) return;
         try w.g.enable(2);
-        try m.instances.resize(w.gpa, list.len);
-        try m.motion.resize(w.gpa, list.len + 1); // vorn der Quader um alles
-        for (list, m.instances.items, m.motion.items[1..], 0..) |*x, *o, *d, index| {
-            const mesh = try w.getMesh(x.mesh);
-            if (mesh.geometry.hit != 0) return invalid("Bewegtes geht nur mit Dreiecken", .{});
-            if (!mesh.moving) {
-                try m.meshes.append(w.gpa, x.mesh);
-                mesh.moving = true;
+        var top: u32 = 0;
+        for (list) |x| top = @max(top, x.id & ~@as(u32, mover_direct));
+        if (top > most_movers) return invalid("Nummer {d} > {d}", .{ top, most_movers });
+        if (top >= m.last.items.len) try m.last.appendNTimes(w.gpa, .{}, top + 1 - m.last.items.len);
+        // jedes Netz kommt höchstens einmal in die Liste
+        try m.meshes.ensureTotalCapacity(w.gpa, w.meshes.items.len);
+        const size = list.len * @sizeOf(optix.Instance);
+        const moves = std.mem.alignForward(usize, size, 64);
+        const moves_size = (list.len + 1) * @sizeOf(Motion); // vorn der Quader um alles
+        if (m.shown) m.set ^= 1;
+        m.shown = false;
+        const set = &m.sets[m.set];
+        set.base = if (w.scene.handle != 0) w.shown_count else 0;
+        const start = set.base * @sizeOf(optix.Instance);
+        const before = set.instances.ptr;
+        try set.instances.reserve(w.g, start + size);
+        if (set.instances.ptr != before) set.turn = 0;
+        try set.motion.reserve(w.g, moves_size);
+        const staged = try w.g.stage(moves + moves_size);
+        const room = staged orelse try w.gpa.alignedAlloc(u8, .@"64", moves + moves_size);
+        defer if (staged == null) w.gpa.free(room);
+        const motion: []Motion = @alignCast(std.mem.bytesAsSlice(Motion, room[moves..]));
+        motion[0] = .{ .matrix = @splat(0), .corners = 0, .before = 0 };
+        var job = Placing{ .w = w, .list = list, .instances = @alignCast(std.mem.bytesAsSlice(optix.Instance, room[0..size])), .motion = motion[1..] };
+        w.g.crew.run(&job, Placing.some, list.len, 1024);
+        const bad = job.bad.load(.monotonic);
+        if (bad != std.math.maxInt(u32)) {
+            const mesh = try w.getMesh(list[bad].mesh);
+            return if (mesh.geometry.hit != 0) invalid("Bewegtes geht nur mit Dreiecken", .{}) else invalid("Matrix ist nicht umkehrbar", .{});
+        }
+        // Verschoben um einen guten Teil der eigenen Größe: dann lohnt ein neuer Baum
+        m.adapt = m.adapt and m.built.items.len == list.len and !job.other.load(.monotonic) and job.drift.load(.monotonic) < list.len * Placing.drift_unit / 2;
+        if (!m.adapt) {
+            try m.built.resize(w.gpa, list.len);
+            w.g.crew.run(&job, Placing.remember, list.len, 4096);
+        }
+        if (staged != null) try w.g.launch(room, &.{ .{ .at = 0, .bytes = size, .to = set.instances.ptr + start }, .{ .at = moves, .bytes = moves_size, .to = set.motion.ptr } }) else {
+            try w.g.write(set.instances.ptr + start, room[0..size]);
+            try w.g.write(set.motion.ptr, room[moves..]);
+        }
+        m.count = list.len;
+        m.present = true;
+    }
+    /// Der Teil von `setMovers`, der sich auf Fäden verteilt
+    const Placing = struct {
+        w: *World,
+        list: []const Mover,
+        instances: []optix.Instance,
+        motion: []Motion,
+        bad: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
+        other: std.atomic.Value(bool) = .init(false), // andere Netze als im Baum
+        drift: std.atomic.Value(u64) = .init(0), // Weg seit dem letzten Bau in eigenen Größen
+        lock: std.atomic.Mutex = .unlocked,
+
+        const drift_unit = 1024;
+
+        fn some(q: *Placing, from: usize, to: usize) void {
+            for (from..to) |i| if (!q.one(i)) {
+                _ = q.bad.fetchMin(@intCast(i), .monotonic);
+                return;
+            };
+            const m = &q.w.movers;
+            if (!m.adapt or m.built.items.len != q.list.len) return;
+            var drift: f32 = 0;
+            for (from..to) |i| {
+                const b = &m.built.items[i];
+                const x = &q.list[i];
+                if (b.handle != q.w.meshes.items[x.mesh].?.geometry.accel.handle) return q.other.store(true, .monotonic);
+                const d = [3]f32{ x.transform[3] - b.at[0], x.transform[7] - b.at[1], x.transform[11] - b.at[2] };
+                const way = @sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) * b.per_size;
+                // ein einzelner weit weg zieht einen Ast quer durch die Szene
+                if (way > 30) return q.other.store(true, .monotonic);
+                drift += way;
             }
+            _ = q.drift.fetchAdd(@intFromFloat(drift * drift_unit), .monotonic);
+        }
+        fn remember(q: *Placing, from: usize, to: usize) void {
+            for (q.list[from..to], q.w.movers.built.items[from..to]) |*x, *b| {
+                const mesh = &q.w.meshes.items[x.mesh].?;
+                const t = &x.transform;
+                var size: f32 = 0;
+                for (0..3) |i| {
+                    const e = (mesh.box[1][i] - mesh.box[0][i]) * @sqrt(t[i] * t[i] + t[4 + i] * t[4 + i] + t[8 + i] * t[8 + i]);
+                    size += e * e;
+                }
+                b.* = .{ .handle = mesh.geometry.accel.handle, .at = .{ t[3], t[7], t[11] }, .per_size = 1 / @max(@sqrt(size), 1e-6) };
+            }
+        }
+        fn use(q: *Placing, i: u32, mesh: *FreeMesh) void {
+            if (@atomicLoad(bool, &mesh.moving, .monotonic) or @atomicRmw(bool, &mesh.moving, .Xchg, true, .monotonic)) return;
+            while (!q.lock.tryLock()) std.atomic.spinLoopHint();
+            q.w.movers.meshes.appendAssumeCapacity(i);
+            q.lock.unlock();
+        }
+        fn one(q: *Placing, index: usize) bool {
+            const w = q.w;
+            const m = &w.movers;
+            const x = &q.list[index];
+            const o = &q.instances[index];
+            const d = &q.motion[index];
+            const mesh = if (x.mesh < w.meshes.items.len and w.meshes.items[x.mesh] != null) &w.meshes.items[x.mesh].? else return false;
+            if (mesh.geometry.hit != 0) return false;
+            q.use(x.mesh, mesh);
             const direct = x.id & mover_direct != 0;
             const id = x.id & ~@as(u32, mover_direct);
-            if (id > most_movers) return invalid("Nummer {d} > {d}", .{ id, most_movers });
             const t = &x.transform;
             const c = [9]f32{ t[5] * t[10] - t[6] * t[9], t[2] * t[9] - t[1] * t[10], t[1] * t[6] - t[2] * t[5], t[6] * t[8] - t[4] * t[10], t[0] * t[10] - t[2] * t[8], t[2] * t[4] - t[0] * t[6], t[4] * t[9] - t[5] * t[8], t[1] * t[8] - t[0] * t[9], t[0] * t[5] - t[1] * t[4] };
             const det = t[0] * c[0] + t[1] * c[3] + t[2] * c[6];
-            if (!(@abs(det) > 0) or !std.math.isFinite(det + t[3] + t[7] + t[11])) return invalid("Matrix ist nicht umkehrbar", .{});
+            if (!(@abs(det) > 0) or !std.math.isFinite(det + t[3] + t[7] + t[11])) return false;
             o.* = .{ .transform = t.*, .instanceId = mesh.geometry.attributes.start, .sbtOffset = 0, .visibilityMask = if (direct) mask_direct else mask_mover, .traversableHandle = mesh.geometry.accel.handle };
-            if (id >= m.last.items.len) try m.last.appendNTimes(w.gpa, .{}, id + 1 - m.last.items.len);
             const l = &m.last.items[id];
             const known = l.stamp == m.stamp -% 1;
             defer l.* = .{ .transform = t.*, .stamp = m.stamp, .mesh = x.mesh, .corners = mesh.corners, .index = @intCast(index) };
             d.* = .{ .matrix = undefined, .corners = 0, .before = if (known) l.index + 1 else std.math.maxInt(u32) };
             if (known and l.corners != 0) if (w.meshes.items[l.mesh]) |*b| if (b.corners == l.corners and b.count == mesh.count) {
                 // andere Haltung desselben Körpers: jedes Dreieck hat seinen eigenen Weg
-                if (!b.moving) {
-                    try m.meshes.append(w.gpa, l.mesh);
-                    b.moving = true;
-                }
+                q.use(l.mesh, b);
                 d.matrix = l.transform;
                 d.corners = b.corners;
-                continue;
+                return true;
             };
             const old = if (known) &l.transform else t; // neu: steht
             for (0..3) |i| {
@@ -1144,25 +1248,41 @@ pub const World = struct {
                 }
                 d.matrix[4 * i + 3] = shift;
             }
+            return true;
         }
-        m.motion.items[0] = .{ .matrix = @splat(0), .corners = 0, .before = 0 };
-        try m.motion_gpu.reserve(w.g, m.motion.items.len * @sizeOf(Motion));
-        try w.g.write(m.motion_gpu.ptr, std.mem.sliceAsBytes(m.motion.items));
-        m.present = true;
-    }
+    };
     /// Welt und Bewegtes in einer Szene, für jedes Bild neu: so genügt jedem Strahl ein Durchlauf.
     /// Zwei Szenen nacheinander kosten bei jedem Strahl fast das Doppelte, der Neubau nur einmal.
     pub fn join(w: *World) Error!void {
         const m = &w.movers;
         m.accel_handle = 0;
-        const count = if (m.present) m.instances.items.len else 0;
+        const count = if (m.present) m.count else 0;
         if (count == 0) return;
         const base = if (w.scene.handle != 0) w.shown_count else 0;
         const size = @sizeOf(optix.Instance);
-        try m.instances_gpu.reserve(w.g, (base + count) * size);
-        if (base != 0) try w.g.check(w.g.cu.cuMemcpyDtoDAsync_v2(m.instances_gpu.ptr, w.shown.ptr, base * size, w.g.stream));
-        try w.g.write(m.instances_gpu.ptr + base * size, std.mem.sliceAsBytes(m.instances.items));
-        m.accel_handle = try w.g.buildFast(&m.accel, m.instances_gpu.ptr, base + count);
+        const set = &m.sets[m.set];
+        const copy = w.g.cu.cuMemcpyDtoDAsync_v2;
+        try w.g.receive();
+        m.shown = true;
+        if (set.base != base) {
+            // die Welt davor ist inzwischen eine andere: Platz machen
+            try m.moved.reserve(w.g, count * size);
+            try w.g.check(copy(m.moved.ptr, set.instances.ptr + set.base * size, count * size, w.g.stream));
+            try set.instances.reserve(w.g, (base + count) * size);
+            try w.g.check(copy(set.instances.ptr + base * size, m.moved.ptr, count * size, w.g.stream));
+            set.base = base;
+            set.turn = 0;
+        }
+        if (base != 0 and set.turn != w.shown_turn) try w.g.check(copy(set.instances.ptr, w.shown.ptr, base * size, w.g.stream));
+        set.turn = w.shown_turn;
+        const total = base + count;
+        const how: gpu.Building = if (total < 4096) .once else if (m.adapt and m.how != .once and m.built_total == total and m.built_world == w.shown_turn) .adapt else .keep;
+        m.accel_handle = try w.g.buildFast(&m.accel, set.instances.ptr, total, how, m.tree);
+        m.tree = m.accel_handle;
+        m.how = how;
+        m.built_total = total;
+        m.built_world = w.shown_turn;
+        m.adapt = true;
         m.base = @intCast(base);
     }
     /// Hält fest, woraus die Szene besteht, die gerade gebaut wird
@@ -1605,6 +1725,7 @@ pub const World = struct {
             w.next = .{};
             std.mem.swap(gpu.Buffer, &w.shown, &w.shown_next);
             w.shown_count = w.shown_next_count;
+            w.shown_turn +%= 1;
             out.scene = true;
             try w.publish(&out, w.retired_next);
         }
@@ -1767,6 +1888,7 @@ pub const World = struct {
         try w.g.buildInstances(&w.scene, w.instances_gpu.ptr, w.built, refit, false);
         try w.preserve(&w.shown);
         w.shown_count = w.built;
+        w.shown_turn +%= 1;
         w.stale = false;
     }
     /// Verteilt die Reserve für einen Neubau dorthin, wo schon etwas ist.

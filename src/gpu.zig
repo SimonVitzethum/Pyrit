@@ -3,6 +3,8 @@
 const std = @import("std");
 const cuda = @import("cuda.zig");
 const optix = @import("optix.zig");
+pub const Crew = @import("crew.zig").Crew;
+pub const Building = enum { once, keep, adapt };
 const mesher = @import("mesher.zig");
 const Ranges = @import("ranges.zig").Ranges;
 
@@ -188,6 +190,9 @@ pub const Gpu = struct {
     /// laufendes Bild liest, wird nur in `stream` geschrieben, also erst nach ihm; freigegeben wird
     /// es erst, wenn das Bild fertig ist. So darf zwischen `submit` und `finish` alles geschehen.
     side: cuda.CUstream = null,
+    haul: cuda.CUstream = null, // bringt Daten fürs nächste Bild, während die Karte noch zeichnet
+    hauled: cuda.CUevent = null,
+    hauling: bool = false,
     out: cuda.CUstream = null, // holt fertige Bilder ab
     order: [2]cuda.CUevent = @splat(null), // Instanzen liegen bereit; neue Szene fertig
     chore: Chore = .{},
@@ -197,6 +202,7 @@ pub const Gpu = struct {
     drawing: bool = false, // zwischen `submit` und `finish`
     busy: bool = false, // in `stream` könnte noch etwas laufen
     picture: u32 = 0,
+    crew: Crew = .{},
     ring: ?[*]u8 = null, // Zwischenlager für alles, was hinübergeht, während die GPU rechnet
     ring_head: usize = 0, // fortlaufend
     ring_tail: usize = 0,
@@ -250,9 +256,10 @@ pub const Gpu = struct {
         defer g.pop();
         try g.check(g.cu.cuStreamCreate(&g.stream, 0));
         // 1: hält sich nicht mit den Aufträgen auf, die sonst alles abwarten
-        for ([_]*cuda.CUstream{ &g.side, &g.out }) |x| try g.check(g.cu.cuStreamCreate(x, 1));
+        for ([_]*cuda.CUstream{ &g.side, &g.out, &g.haul }) |x| try g.check(g.cu.cuStreamCreate(x, 1));
         for (&g.events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         for (&g.order) |*e| try g.check(g.cu.cuEventCreate(e, 0));
+        try g.check(g.cu.cuEventCreate(&g.hauled, 0));
         for (&g.chore_events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         var ring: ?*anyopaque = null;
         try g.check(g.cu.cuMemHostAlloc(&ring, ring_size, 0));
@@ -273,7 +280,7 @@ pub const Gpu = struct {
 
     pub fn deinit(g: *Gpu) void {
         g.push() catch return;
-        for ([_]cuda.CUstream{ g.stream, g.side, g.out }) |x| if (x != null) {
+        for ([_]cuda.CUstream{ g.stream, g.side, g.out, g.haul }) |x| if (x != null) {
             _ = g.cu.cuStreamSynchronize(x);
         };
         g.busy = false;
@@ -298,12 +305,13 @@ pub const Gpu = struct {
         g.release(0);
         g.spare.deinit(gpa);
         g.sizes.deinit(gpa);
+        g.crew.stop();
         if (g.ring) |r| _ = g.cu.cuMemFreeHost(r);
         if (g.image_module != null) _ = g.cu.cuModuleUnload(g.image_module);
-        for (g.events ++ g.order ++ g.chore_events) |e| if (e != null) {
+        for (g.events ++ g.order ++ g.chore_events ++ [1]cuda.CUevent{g.hauled}) |e| if (e != null) {
             _ = g.cu.cuEventDestroy_v2(e);
         };
-        for ([_]cuda.CUstream{ g.stream, g.side, g.out }) |x| if (x != null) {
+        for ([_]cuda.CUstream{ g.stream, g.side, g.out, g.haul }) |x| if (x != null) {
             _ = g.cu.cuStreamDestroy_v2(x);
         };
         g.pop();
@@ -456,12 +464,38 @@ pub const Gpu = struct {
                 continue;
             }
             const from = g.ring.? + at;
-            @memcpy(from[0..n], bytes[0..n]);
+            g.crew.copy(from[0..n], bytes[0..n]);
             try g.check(g.cu.cuMemcpyHtoDAsync_v2(to, from, n, stream));
             g.ring_head += std.mem.alignForward(usize, n, 64);
             to += n;
             bytes = bytes[n..];
         }
+    }
+    /// Ein Stück des Rings zum Hineinschreiben, danach `launch`: spart den Umweg über eigenen
+    /// Speicher. null: so viel passt nicht hinein
+    pub fn stage(g: *Gpu, bytes: usize) Error!?[]align(64) u8 {
+        if (g.ring == null or bytes > ring_size / 2) return null;
+        const at = g.ring_head % ring_size;
+        if (at + bytes > ring_size) g.ring_head += ring_size - at;
+        if (g.ring_head + bytes - g.ring_tail > ring_size) {
+            try g.sync();
+        }
+        const from: [*]align(64) u8 = @alignCast(g.ring.? + g.ring_head % ring_size);
+        return from[0..bytes];
+    }
+    /// Schickt Teile von `staged` los: jeder ab `at` nach `to`. Läuft neben dem Bild her, das gerade
+    /// entsteht; `receive` lässt das nächste darauf warten.
+    pub fn launch(g: *Gpu, staged: []align(64) const u8, parts: []const struct { at: usize, bytes: usize, to: Ptr }) Error!void {
+        g.busy = true;
+        g.ring_head += std.mem.alignForward(usize, staged.len, 64);
+        for (parts) |x| try g.check(g.cu.cuMemcpyHtoDAsync_v2(x.to, staged.ptr + x.at, x.bytes, g.haul));
+        try g.check(g.cu.cuEventRecord(g.hauled, g.haul));
+        g.hauling = true;
+    }
+    pub fn receive(g: *Gpu) Error!void {
+        if (!g.hauling) return;
+        g.hauling = false;
+        try g.check(g.cu.cuStreamWaitEvent(g.stream, g.hauled, 0));
     }
     pub fn read(g: *Gpu, dst: []u8, src: Ptr) Error!void {
         if (dst.len != 0) try g.check(g.cu.cuMemcpyDtoH_v2(dst.ptr, src, dst.len));
@@ -476,6 +510,7 @@ pub const Gpu = struct {
     pub fn sync(g: *Gpu) Error!void {
         try g.check(g.cu.cuStreamSynchronize(g.stream));
         try g.check(g.cu.cuStreamSynchronize(g.side));
+        try g.check(g.cu.cuStreamSynchronize(g.haul));
         g.ring_tail = g.ring_head;
         g.busy = false;
         g.bury(true);
@@ -705,7 +740,7 @@ pub const Gpu = struct {
         try g.check(g.cu.cuEventSynchronize(g.events[2]));
         g.ring_tail = @max(g.ring_tail, g.ring_mark);
         // Oft ist auch sonst nichts mehr zu tun; dann geht alles wieder ohne Umweg
-        if (g.cu.cuStreamQuery(g.stream) == 0 and g.cu.cuStreamQuery(g.side) == 0) {
+        if (g.cu.cuStreamQuery(g.stream) == 0 and g.cu.cuStreamQuery(g.side) == 0 and g.cu.cuStreamQuery(g.haul) == 0) {
             g.ring_tail = g.ring_head;
             g.busy = false;
         }
@@ -927,18 +962,26 @@ pub const Gpu = struct {
         try g.checkOx(ft.optixAccelBuild(g.optix_context, g.stream, &opt, &in, 1, g.scratch.ptr, g.scratch.capacity, out.ptr, out.capacity, &handle, null, 0), "");
         const one = optix.Instance{ .transform = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 }, .instanceId = 0, .sbtOffset = hit_sphere, .visibilityMask = 1, .traversableHandle = handle };
         try g.write(instance, std.mem.asBytes(&one));
-        return g.buildFast(scene, instance, 1);
+        return g.buildFast(scene, instance, 1, .once, 0);
     }
-    /// Kleine Szene, die nur ein Bild lang gilt. Wartet nicht.
-    pub fn buildFast(g: *Gpu, out: *Buffer, memory: Ptr, count: usize) Error!u64 {
+    /// Szene für ein Bild; wartet nicht. `keep` lässt zu, sie beim nächsten Mal nur anzupassen
+    /// (`adapt`, `old` ist die vorige): dann dürfen sich nur Lage und Nummern der Instanzen
+    /// geändert haben, nicht ihre Zahl und nicht ihre Netze.
+    pub fn buildFast(g: *Gpu, out: *Buffer, memory: Ptr, count: usize, how: Building, old: u64) Error!u64 {
         const ft = &g.ox.ft;
-        const opt = optix.AccelBuildOptions{ .buildFlags = optix.build_flag_prefer_fast_build };
+        var opt = optix.AccelBuildOptions{ .buildFlags = optix.build_flag_prefer_fast_build };
+        if (how != .once) opt.buildFlags |= optix.build_flag_allow_update;
         const in = [1]optix.BuildInput{optix.BuildInput.instances(.{ .instances = memory, .numInstances = @intCast(count) })};
         var size = optix.AccelBufferSizes{};
         try g.checkOx(ft.optixAccelComputeMemoryUsage(g.optix_context, &opt, &in, 1, &size), "");
-        try out.reserve(g, size.outputSizeInBytes);
-        try g.scratch.reserve(g, size.tempSizeInBytes);
-        var handle: u64 = 0;
+        var handle = old;
+        if (how == .adapt) {
+            opt.operation = optix.build_operation_update;
+            try g.scratch.reserve(g, size.tempUpdateSizeInBytes);
+        } else {
+            try out.reserve(g, size.outputSizeInBytes);
+            try g.scratch.reserve(g, size.tempSizeInBytes);
+        }
         try g.checkOx(ft.optixAccelBuild(g.optix_context, g.stream, &opt, &in, 1, g.scratch.ptr, g.scratch.capacity, out.ptr, out.capacity, &handle, null, 0), "");
         return handle;
     }
