@@ -36,7 +36,7 @@ fn now() f64 {
     return @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).toNanoseconds())) / 1e6;
 }
 
-const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null, at: f32 = 0.75, view: ?[5]f32 = null, move: f32 = 0, region: i32 = 0, spin: bool = false, dump: ?[]const u8 = null, shapes: ?[]const u8 = null, minecraft: ?[]const u8 = null, texture: u32 = 512, speed: f32 = 40, storm: bool = false, crater: i32 = 0, turn: f32 = 0, beings: u32 = 0, reach: f32 = 256, rain: u32 = 0, snow: u32 = 0, fire: bool = false, since: u32 = 10, tnt: u32 = 0 };
+const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null, at: f32 = 0.75, view: ?[5]f32 = null, move: f32 = 0, region: i32 = 0, spin: bool = false, dump: ?[]const u8 = null, shapes: ?[]const u8 = null, minecraft: ?[]const u8 = null, texture: u32 = 512, speed: f32 = 40, storm: bool = false, crater: i32 = 0, turn: f32 = 0, beings: u32 = 0, reach: f32 = 256, rain: u32 = 0, snow: u32 = 0, fire: bool = false, since: u32 = 10, scale: f32 = 1, tnt: u32 = 0 };
 
 fn parse(args: []const [:0]const u8) !Options {
     var o = Options{};
@@ -102,6 +102,8 @@ fn parse(args: []const [:0]const u8) !Options {
             o.rain = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, a, "--snow")) {
             o.snow = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--scale")) {
+            o.scale = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, a, "--since")) {
             o.since = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, a, "--reach")) {
@@ -139,6 +141,7 @@ pub fn main(init: std.process.Init) !void {
     const t0 = now();
     const size: [3]u32 = if (o.minecraft != null) landm.Land.window else @bitCast(worldm.size);
     try check(p.pyr_create(&.{ .cells = .{ size[0], size[1], size[2] }, .width = o.width, .height = o.height }, &c));
+    try check(p.pyr_set_scale(c.?, o.scale));
     const ctx = c.?;
     defer p.pyr_destroy(ctx);
     var world = if (o.minecraft) |dir| try over(init.gpa, ctx, dir, o) else if (o.shapes) |path| try worldm.World.shapes(init.gpa, ctx, path) else try worldm.World.build(init.gpa, ctx, o.region, o.dump);

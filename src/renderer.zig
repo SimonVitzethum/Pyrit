@@ -45,6 +45,8 @@ fn vec4(a: V3) [4]f32 {
 pub const Renderer = struct {
     g: *Gpu,
     hurry: bool = false,
+    full: [2]u32 = .{ 0, 0 }, // Größe des fertigen Bildes; gerechnet wird mit `params.width` x `params.height`
+    scale: f32 = 1,
     took: f32 = 0, // Zeichenzeit des letzten Bildes in ms
     params: gpu.Params = .{}, // Kamera des letzten Bildes und feste Werte
     palette: gpu.Ptr = 0, // 4096 Farben, dahinter 4096 texture.Set
@@ -117,21 +119,27 @@ pub const Renderer = struct {
     pub fn resize(r: *Renderer, width: u32, height: u32) !void {
         r.freeImages();
         errdefer r.freeImages();
-        const n = @as(usize, width) * height;
+        const m = @as(usize, width) * height;
+        const small = [2]u32{ shrunk(width, r.scale), shrunk(height, r.scale) };
+        const n = @as(usize, small[0]) * small[1];
         for (&r.guide) |*p| p.* = try r.g.allocZero(n * 16);
         for (&r.reservoir) |*p| p.* = try r.g.allocZero(n * 8);
         for (&r.light) |*p| p.* = try r.g.allocZero(n * 8);
         for (&r.shade) |*p| p.* = try r.g.allocZero(n * 8);
-        for (&r.resolved) |*p| p.* = try r.g.allocZero(n * 8);
+        for (&r.resolved) |*p| p.* = try r.g.allocZero(m * 8);
         r.params.glow_width = (width + 7) / 8;
         r.params.glow_height = (height + 7) / 8;
         for (&r.glow) |*p| p.* = try r.g.allocZero(@as(usize, r.params.glow_width) * r.params.glow_height * 8);
         r.mover_pixels = try r.g.allocZero(n * 24);
-        r.hdr = try r.g.allocZero(n * 8);
-        r.image = try r.g.allocZero(n * 4);
-        r.params.width = width;
-        r.params.height = height;
+        r.hdr = try r.g.allocZero(m * 8);
+        r.image = try r.g.allocZero(m * 4);
+        r.params.width = small[0];
+        r.params.height = small[1];
+        r.full = .{ width, height };
         r.fresh = true;
+    }
+    fn shrunk(x: u32, scale: f32) u32 {
+        return std.math.clamp(@as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(x)) * scale))), 1, x);
     }
 
     /// Umgebung als oktaedrische Karte, oben in der Mitte; Alpha = Anteil der
@@ -219,6 +227,8 @@ pub const Renderer = struct {
         try r.setCamera(c);
         const p = &r.params;
         p.frame +%= 1;
+        p.other_width = r.full[0];
+        p.other_height = r.full[1];
         p.scene = world.scene.handle;
         p.attributes = world.attributes_gpu.ptr;
         p.dag = world.dag_gpu.ptr;
@@ -262,7 +272,8 @@ pub const Renderer = struct {
         p.meter = r.meter;
         p.time = s.time;
         // jedes Bild blickt durch eine andere Stelle des Pixels
-        const i = p.frame % 16 + 1;
+        // Je weniger Pixel gerechnet werden, desto mehr Stellen: jeder des fertigen Bildes soll drankommen
+        const i = p.frame % @as(u32, @intFromFloat(@round(16 / (r.scale * r.scale)))) + 1;
         p.jitter = if (s.flags & no_aa != 0) .{ 0, 0 } else .{ halton(i, 2) - 0.5, halton(i, 3) - 0.5 };
         p.bounces = s.bounces;
         p.light_samples = s.light_samples;
@@ -329,6 +340,7 @@ pub const Renderer = struct {
                     .collect => .{ q.dust_wide, (q.height + 31) / 32 },
                     // unter dem Bild holen sich die Teilchen ihr Licht
                     .render => .{ q.width, q.height + (q.dust_count + q.width - 1) / q.width },
+                    .resolve => .{ q.other_width, q.other_height },
                     else => .{ q.width, q.height },
                 };
                 list[at.*] = .{ .program = program, .width = area[0], .height = area[1], .params = q };
@@ -355,8 +367,11 @@ pub const Renderer = struct {
         p.in = r.hdr;
         p.history = r.resolved[k ^ 1];
         p.out = r.resolved[k];
-        add(&passes, &n, .resolve, p);
         if (s.adapt > 0) add(&passes, &n, .meter, p);
+        add(&passes, &n, .resolve, p);
+        // ab hier in der Größe des fertigen Bildes
+        std.mem.swap(u32, &p.width, &p.other_width);
+        std.mem.swap(u32, &p.height, &p.other_height);
         // Teilchen kommen über das fertige Bild; seine Historie bleibt ohne sie
         var done = r.resolved[k];
         if (r.dust.count != 0) {

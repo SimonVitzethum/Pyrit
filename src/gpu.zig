@@ -117,7 +117,8 @@ pub const Params = extern struct {
     sun_b: [4]f32 = @splat(0),
     glows: [4]Glow = @splat(.{}),
     lens: Ptr = 0, // Licht hinter Glaskörpern, siehe caustic.zig
-    pad2: u64 = 0,
+    other_width: u32 = 0, // `resolve`: Größe des fertigen Bildes; danach, `blend`: die der Strahlen
+    other_height: u32 = 0,
 };
 /// Licht aus leuchtenden Teilchen, für ein Bild zusammengefasst
 pub const Glow = extern struct { position: [3]f32 = @splat(0), radius2: f32 = 0, color: [3]f32 = @splat(0), pad: f32 = 0 };

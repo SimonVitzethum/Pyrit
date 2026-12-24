@@ -127,6 +127,17 @@ pub export fn pyr_memory(c: *Context, free: *u64, total: *u64) c_int {
     total.* = x[1];
     return 0;
 }
+pub export fn pyr_set_scale(c: *Context, scale: f32) c_int {
+    if (!(scale >= 0.25 and scale <= 1)) return bad("Anteil liegt nicht zwischen 1/4 und 1");
+    if (scale == c.r.scale) return 0;
+    const old = c.r.scale;
+    c.r.scale = scale;
+    resize(c, c.r.full[0], c.r.full[1]) catch |e| {
+        c.r.scale = old;
+        return code(e);
+    };
+    return 0;
+}
 pub export fn pyr_resize(c: *Context, width: u32, height: u32) c_int {
     return result(resize(c, width, height));
 }
@@ -520,13 +531,14 @@ fn reference(c: *Context, camera: *const Camera, settings: *const Settings, fram
 }
 
 fn pixels(c: *Context) usize {
-    return @as(usize, c.r.params.width) * c.r.params.height;
+    return @as(usize, c.r.full[0]) * c.r.full[1];
 }
 pub export fn pyr_read_light(c: *Context, from_reference: c_int, rgb: [*]f32, floats: usize) c_int {
-    if (floats < pixels(c) * 3) return bad("Puffer zu klein");
+    const n = @as(usize, c.r.params.width) * c.r.params.height; // Licht gibt es nur je Strahl
+    if (floats < n * 3) return bad("Puffer zu klein");
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
-    return result(c.r.readLight(gpa, from_reference != 0, rgb[0 .. pixels(c) * 3]));
+    return result(c.r.readLight(gpa, from_reference != 0, rgb[0 .. n * 3]));
 }
 pub export fn pyr_read_image(c: *Context, bgra8: [*]u8, bytes: usize) c_int {
     if (bytes < pixels(c) * 4) return bad("Puffer zu klein");
