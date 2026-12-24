@@ -64,7 +64,8 @@ zig build -Dworld=1024       # demo world with four times the area
 Demo controls: W/A/S/D fly, space up, shift down, ctrl faster, drag with the left
 button to look, right click removes a block, middle click places one, X blasts a
 sphere of voxels, F11 fullscreen, Esc quits. `--rain 50000` and `--snow 50000` add weather; for
-pictures there are also `--fire` and `--crater 3 --since 8`, an explosion 8 frames ago.
+pictures there are also `--fire` and `--crater 3 --since 8`, an explosion 8 frames ago, and
+`--tnt 100 --since 60`, a cube of 100 x 100 x 100 blocks of TNT 60 frames after it was lit.
 
 ## Measured
 
@@ -115,6 +116,7 @@ world, so nothing flickers. Against walking to the last voxel, brightness differ
 pyrit-demo --scan data world/region x z           # 32 x 32 regions from region (x, z)
 python bench/minecraft/world.py data client.jar pack.zip     # models and LabPBR textures
 python bench/minecraft/entities.py data client.jar           # animals and monsters, for --beings
+python bench/minecraft/particles.py data client.jar          # pictures of smoke and explosions
 pyrit-demo --bake data                            # the field, 2.5 minutes and 3.2 GB
 pyrit-demo --minecraft data --texture 512         # --near 768 --speed 40
 ```
@@ -159,6 +161,10 @@ Particles, one view with rain, picture time: 7.1 ms without, 7.3 ms with 10 000,
 7.5 ms with 200 000 drops. Setting 100 000 takes 3 ms on the CPU, beside the picture. What costs is
 area: large soft puffs in front of the eye, most of all if they are mirrored. The worst case tried, the
 thousand puffs of an explosion of 12 blocks radius over a lake that fills half the picture, goes up to 19 ms.
+
+A cube of 100 x 100 x 100 blocks of TNT going off (`--tnt 100`), with up to 8,000 of the lit blocks drawn at
+once, craters cut into the terrain, crumbs and smoke: 9.3 to 10.2 ms per frame on average, 99 % under 14.5 to
+18.7 ms, 1920 x 1080 at 80 W with another program on the GPU. `budget_ms` is set to 8 there.
 
 Every pixel traces one bounce; further ones come from the light cache.
 

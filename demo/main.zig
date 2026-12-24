@@ -27,6 +27,7 @@ const regions = @import("regions.zig");
 const landm = @import("land.zig");
 const herdm = @import("herd.zig");
 const dustm = @import("dust.zig");
+const tntm = @import("tnt.zig");
 const check = worldm.check;
 const print = std.debug.print;
 
@@ -35,7 +36,7 @@ fn now() f64 {
     return @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).toNanoseconds())) / 1e6;
 }
 
-const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null, at: f32 = 0.75, view: ?[5]f32 = null, move: f32 = 0, region: i32 = 0, spin: bool = false, dump: ?[]const u8 = null, shapes: ?[]const u8 = null, minecraft: ?[]const u8 = null, texture: u32 = 512, speed: f32 = 40, storm: bool = false, crater: i32 = 0, turn: f32 = 0, beings: u32 = 0, reach: f32 = 256, rain: u32 = 0, snow: u32 = 0, fire: bool = false, since: u32 = 10 };
+const Options = struct { bench: bool = false, width: u32 = 0, height: u32 = 0, frames: u32 = 480, out: ?[]const u8 = null, at: f32 = 0.75, view: ?[5]f32 = null, move: f32 = 0, region: i32 = 0, spin: bool = false, dump: ?[]const u8 = null, shapes: ?[]const u8 = null, minecraft: ?[]const u8 = null, texture: u32 = 512, speed: f32 = 40, storm: bool = false, crater: i32 = 0, turn: f32 = 0, beings: u32 = 0, reach: f32 = 256, rain: u32 = 0, snow: u32 = 0, fire: bool = false, since: u32 = 10, tnt: u32 = 0 };
 
 fn parse(args: []const [:0]const u8) !Options {
     var o = Options{};
@@ -91,6 +92,8 @@ fn parse(args: []const [:0]const u8) !Options {
             landm.Land.window[2] = n;
         } else if (std.mem.eql(u8, a, "--crater")) {
             o.crater = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--tnt")) {
+            o.tnt = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, a, "--turn")) {
             o.turn = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, a, "--beings")) {
@@ -161,6 +164,7 @@ pub fn main(init: std.process.Init) !void {
     print("HashDAG {d:.1} MB, {d} Abschnitte, {d} Dreiecke, {d} Instanzen, RT-Strukturen {d:.0} MB\n", .{ mb(st.dag_bytes), st.sections, st.triangles, st.instances, mb(st.gpu_bytes) });
     dust = .{ .gpa = init.gpa, .ctx = ctx, .world = &world, .weather = if (o.rain != 0) .rain else if (o.snow != 0) .snow else .none, .drops = o.rain + o.snow };
     defer dust.deinit();
+    try dust.open(o.minecraft);
     if (o.bench) try bench(init.gpa, ctx, &world, o);
     if (o.out) |path| try picture(init.gpa, ctx, &world, o, path);
     if (!o.bench and o.out == null) try interactive(ctx, &world);
@@ -227,7 +231,7 @@ fn panorama(s: f32) p.Camera {
 
 fn look(time: f32) p.Settings {
     if (worldm.plain) return .{ .exposure = 0.92 };
-    return .{ .exposure = 0.92, .adapt = 0.4, .time = time };
+    return .{ .exposure = 0.92, .adapt = 0.4, .time = time, .budget_ms = 8 };
 }
 
 const Stats = struct {
@@ -269,8 +273,8 @@ fn storm(gpa: std.mem.Allocator, ctx: *p.Context, eye: [3]f32, name: []const u8,
             try parts[1].append(gpa, now() - t1);
         }
         try check(p.pyr_follow(ctx, &eye, 1, &done));
-        if (herd) |*h| try h.step(eye, 1.0 / 160.0);
         try dust.step(eye, 1.0 / 160.0);
+        if (herd) |*h| try h.step(eye, 1.0 / 160.0);
         most = @max(most, dust.count);
         var s: p.RenderStats = undefined;
         try check(p.pyr_finish_render(ctx, &s));
@@ -321,7 +325,78 @@ const Storm = struct {
     }
 };
 
+/// Ein Würfel aus TNT `ahead` Blöcke vor `eye`
+fn stack(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options, eye: V3, forward: V3) !*tntm.Tnt {
+    const l = w.land orelse return error.Usage;
+    const flat = worldm.norm(.{ forward[0], 0, forward[2] });
+    const far = @as(f32, @floatFromInt(o.tnt)) * 1.35 + 12;
+    const q = eye + @as(V3, flat) * @as(V3, @splat(far));
+    const t = try tntm.Tnt.open(gpa, ctx, o.minecraft.?, l, .{ @intFromFloat(@floor(q[0])), @intFromFloat(l.height(q[0], q[2])), @intFromFloat(@floor(q[2])) }, o.tnt);
+    var done: c_int = 0;
+    try check(p.pyr_commit(ctx, null));
+    const at: [3]f32 = eye;
+    while (done == 0) try check(p.pyr_follow(ctx, &at, 200, &done));
+    try check(p.pyr_commit(ctx, null));
+    // Die Programme für Teilchen entstehen beim ersten Gebrauch: nicht erst mitten in der Explosion
+    try check(p.pyr_set_particles(ctx, &.{.{ .position = eye - forward, .size = 0.01, .color = @splat(0) }}, 1));
+    try check(p.pyr_render(ctx, &.{ .eye = eye, .forward = forward, .up = .{ 0, 1, 0 }, .fov_y = overland_fov }, &look(0), null));
+    return t;
+}
+/// Der ganze Brand eines Würfels aus TNT, jedes Bild mit allem gemessen
+fn chain(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options) !void {
+    var cam = overland(w, 100);
+    if (o.view) |v| {
+        cam.eye = .{ v[0], v[1] + w.height(v[0], v[2]), v[2] };
+        cam.forward = .{ @cos(v[4]) * @cos(v[3]), @sin(v[4]), @cos(v[4]) * @sin(v[3]) };
+    }
+    const tnt = try stack(gpa, ctx, w, o, cam.eye, cam.forward);
+    defer tnt.deinit();
+    const goal: V3 = cam.eye;
+    const side = worldm.norm(.{ -cam.forward[2], 0, cam.forward[0] });
+    var whole: std.ArrayList(f64) = .empty;
+    defer whole.deinit(gpa);
+    var drawn: std.ArrayList(f64) = .empty;
+    defer drawn.deinit(gpa);
+    var before: usize = 0;
+    var after: u32 = 0;
+    var cost: [4]f64 = @splat(0);
+    var i: u32 = 0;
+    while (after < 400) : (i += 1) {
+        cam.eye = goal + side * @as(V3, @splat(@as(f32, @floatFromInt(i)) * 0.03));
+        const start = now();
+        try check(p.pyr_begin_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 160)));
+        if (i >= 60) try tnt.step(&dust, cam.eye, 1.0 / 160.0, false);
+        const t1 = now();
+        try check(p.pyr_follow(ctx, &cam.eye, 1, null));
+        const t2 = now();
+        try dust.step(cam.eye, 1.0 / 160.0);
+        const t3 = now();
+        var s: p.RenderStats = undefined;
+        try check(p.pyr_finish_render(ctx, &s));
+        try drawn.append(gpa, s.trace_ms + s.filter_ms);
+        try whole.append(gpa, now() - start);
+        cost[0] += t1 - start;
+        cost[1] += t2 - t1;
+        cost[2] += t3 - t2;
+        cost[3] += s.trace_ms;
+        after += @intFromBool(tnt.over);
+        if (whole.items.len - before == 160 or after == 400) {
+            const a = sorted(whole.items[before..]);
+            const b = sorted(drawn.items[before..]);
+            print("  Bild {d:5}: alles {d:5.2} p99 {d:5.2} max {d:5.2}; zeichnen {d:5.2} max {d:5.2}, davon Pfade {d:5.2}; CPU: TNT {d:.2}, Netze {d:.2}, Teilchen {d:.2}; {d} gezündet, {d} übrig, {d} Teilchen, Takt {d:.0} ms\n", .{ i, a.mean(), a.at(0.99), a.at(1), b.mean(), b.at(1), cost[3] / 160, cost[0] / 160, cost[1] / 160, cost[2] / 160, tnt.primed.items.len, tnt.left, dust.count, tnt.now.ms });
+            before = whole.items.len;
+            cost = @splat(0);
+        }
+    }
+    var slow: usize = 0;
+    for (whole.items) |x| slow += @intFromBool(x > 10);
+    const a = sorted(whole.items);
+    const b = sorted(drawn.items);
+    print("{d} TNT, {d} Bilder: alles Mittel {d:.2}, p99 {d:.2}, max {d:.2} ms, {d} über 10; zeichnen {d:.2}, p99 {d:.2}, max {d:.2}; bis {d} gezündet, Takt bis {d:.0} ms\n", .{ o.tnt * o.tnt * o.tnt, whole.items.len, a.mean(), a.at(0.99), a.at(1), slow, b.mean(), b.at(0.99), b.at(1), tnt.most, tnt.slowest });
+}
+
 fn bench(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options) !void {
+    if (o.tnt != 0) return chain(gpa, ctx, w, o);
     if (o.storm) {
         const l = w.land.?;
         var eye = overland(w, 100).eye;
@@ -419,14 +494,14 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
             try edits.append(gpa, now() - t0);
         } else if (new) try check(p.pyr_commit(ctx, null));
         if (landm.Land.window[0] != 16) try check(p.pyr_follow(ctx, &cam.eye, 1, null));
+        const t1 = now();
+        try dust.step(cam.eye, 1.0 / 160.0);
+        dusty += now() - t1;
         if (herd) |*h| {
             const t0 = now();
             try h.step(cam.eye, 1.0 / 160.0);
             alive += now() - t0;
         }
-        const t1 = now();
-        try dust.step(cam.eye, 1.0 / 160.0);
-        dusty += now() - t1;
         cpu += now() - start;
         var s: p.RenderStats = undefined;
         try check(p.pyr_finish_render(ctx, &s));
@@ -494,6 +569,9 @@ fn picture(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
     if (o.fire) if (try aim(w, goal, ahead)) |q| {
         dust.fire = q + V3{ 0, 0.1, 0 };
     };
+    var tnt: ?*tntm.Tnt = if (o.tnt != 0) try stack(gpa, ctx, w, o, cam.eye, cam.forward) else null;
+    defer if (tnt) |t| t.deinit();
+    if (tnt) |_| cam.eye = goal;
     var ms: f64 = 0;
     for (0..o.frames) |i| {
         var s: p.RenderStats = undefined;
@@ -505,9 +583,10 @@ fn picture(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
         };
         const yaw = o.turn * @as(f32, @floatFromInt(o.frames - 1 - i));
         cam.forward = .{ ahead[0] * @cos(yaw) - ahead[2] * @sin(yaw), ahead[1], ahead[0] * @sin(yaw) + ahead[2] * @cos(yaw) };
+        if (tnt) |*t| if (i + o.since >= o.frames) try t.*.step(&dust, cam.eye, 1.0 / 60.0, true);
         if (w.land != null) try check(p.pyr_follow(ctx, &cam.eye, 1, null)); // vernetzt neu, was sich geändert hat
-        if (herd) |*h| try h.step(cam.eye, 1.0 / 160.0);
         try dust.step(cam.eye, 1.0 / 60.0);
+        if (herd) |*h| try h.step(cam.eye, 1.0 / 160.0);
         try check(p.pyr_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 60), &s));
         if (herd) |*h| try h.wait();
         ms += s.trace_ms + s.filter_ms;
@@ -575,6 +654,7 @@ fn interactive(ctx: *p.Context, world: *worldm.World) !void {
                 if (try l.pick(eye, forward, 200)) |q| {
                     if (W.blast) try dust.blast(.{ @floatFromInt(q[0][0]), @floatFromInt(q[0][1]), @floatFromInt(q[0][2]) }, 2.5);
                     if (W.blast) try world.blast(.{ q[0][0] * 16, q[0][1] * 16, q[0][2] * 16 }, 40);
+                    if (W.remove) try dust.shatter(.{ @floatFromInt(q[0][0]), @floatFromInt(q[0][1]), @floatFromInt(q[0][2]) });
                     if (W.remove) try world.setBlock(q[0], false);
                     if (W.place) try world.setBlock(q[1], true);
                     try check(p.pyr_commit(ctx, null));
@@ -611,8 +691,8 @@ fn interactive(ctx: *p.Context, world: *worldm.World) !void {
             if (landm.Land.window[0] != 16) try check(p.pyr_follow(ctx, &at, 1, null));
             if (try l.light(at[0], at[2])) try check(p.pyr_commit(ctx, null));
         }
-        if (herd) |*h| try h.step(eye, dt);
         try dust.step(eye, dt);
+        if (herd) |*h| try h.step(eye, dt);
         try check(p.pyr_finish_render(ctx, null));
         const k = try win.acquireBuffer();
         const bytes = @as(usize, width) * height * 4;

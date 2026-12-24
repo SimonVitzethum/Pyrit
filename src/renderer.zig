@@ -18,7 +18,7 @@ const World = @import("world.zig").World;
 const Gpu = gpu.Gpu;
 
 pub const Camera = extern struct { eye: [3]f32, forward: [3]f32, up: [3]f32, fov_y: f32 };
-pub const Settings = extern struct { bounces: u32 = 2, light_samples: u32 = 4, history: u32 = 48, filter_passes: u32 = 2, flags: u32 = 0, exposure: f32 = 1, glow: f32 = 0, adapt: f32 = 0, time: f32 = 0 };
+pub const Settings = extern struct { bounces: u32 = 2, light_samples: u32 = 4, history: u32 = 48, filter_passes: u32 = 2, flags: u32 = 0, exposure: f32 = 1, glow: f32 = 0, adapt: f32 = 0, time: f32 = 0, budget_ms: f32 = 0 };
 pub const RenderStats = extern struct { trace_ms: f32 = 0, filter_ms: f32 = 0 };
 pub const no_restir = 1;
 pub const reset = 2;
@@ -44,6 +44,8 @@ fn vec4(a: V3) [4]f32 {
 
 pub const Renderer = struct {
     g: *Gpu,
+    hurry: bool = false,
+    took: f32 = 0, // Zeichenzeit des letzten Bildes in ms
     params: gpu.Params = .{}, // Kamera des letzten Bildes und feste Werte
     palette: gpu.Ptr = 0, // 4096 Farben, dahinter 4096 texture.Set
     guide: [2]gpu.Ptr = .{ 0, 0 },
@@ -206,7 +208,7 @@ pub const Renderer = struct {
     }
 
     fn prepare(r: *Renderer, world: *const World, c: *const Camera, s: *const Settings) !gpu.Params {
-        if (s.bounces > 16 or s.light_samples < 1 or s.light_samples > 64 or s.history < 1 or s.history > 1024 or s.filter_passes < 2 or s.filter_passes > 6 or !std.math.isFinite(s.exposure + s.glow + s.adapt + s.time)) {
+        if (s.bounces > 16 or s.light_samples < 1 or s.light_samples > 64 or s.history < 1 or s.history > 1024 or s.filter_passes < 2 or s.filter_passes > 6 or !std.math.isFinite(s.exposure + s.glow + s.adapt + s.time + s.budget_ms) or s.budget_ms < 0) {
             gpu.setMessage("Einstellungen außerhalb der erlaubten Bereiche", .{});
             return error.Invalid;
         }
@@ -300,6 +302,8 @@ pub const Renderer = struct {
     /// Trägt ein Bild auf; `finish` wartet darauf.
     pub fn begin(r: *Renderer, world: *const World, c: *const Camera, s: *const Settings) !void {
         _ = try r.finish();
+        // Dauert es zu lange, holt sich nur noch ein Viertel der Pixel je Bild neues Licht statt der Hälfte
+        r.hurry = s.budget_ms > 0 and r.took > s.budget_ms * @as(f32, if (r.hurry) 0.8 else 1);
         var p = try r.prepare(world, c, s);
         // Nach Änderungen gilt altes Licht nur noch wenig, alte Lichtauswahl gar nicht
         if (r.scene_changed or r.lights_changed) r.settle = settle_frames;
@@ -307,7 +311,8 @@ pub const Renderer = struct {
         p.cache_history = if (r.settle != 0) 8 else 64;
         p.flags = @as(u32, if (s.flags & no_restir == 0 and !r.lights_changed) gpu.flag_restir else 0) |
             @as(u32, if (r.fresh or s.flags & reset != 0) gpu.flag_reset else 0) |
-            @as(u32, if (s.flags & no_aa != 0) gpu.flag_no_aa else 0);
+            @as(u32, if (s.flags & no_aa != 0) gpu.flag_no_aa else 0) |
+            @as(u32, if (r.hurry) gpu.flag_hurry else 0);
         const k = p.frame & 1;
         var passes: [Gpu.max_launches]gpu.Pass = undefined;
         var n: usize = 0;
@@ -319,8 +324,11 @@ pub const Renderer = struct {
                     .cast => .{ caustic.lattice, caustic.lattice },
                     .splat => .{ caustic.lattice - 1, caustic.lattice - 1 },
                     .settle => .{ caustic.edge, caustic.edge },
-                    .dust, .veil, .project => .{ dustm.row, (q.dust_count + dustm.row - 1) / dustm.row },
+                    .veil, .project => .{ dustm.row, (q.dust_count + dustm.row - 1) / dustm.row },
+                    .reach => .{ (q.width + 3) / 4, (q.height + 3) / 4 },
                     .collect => .{ q.dust_wide, (q.height + 31) / 32 },
+                    // unter dem Bild holen sich die Teilchen ihr Licht
+                    .render => .{ q.width, q.height + (q.dust_count + q.width - 1) / q.width },
                     else => .{ q.width, q.height },
                 };
                 list[at.*] = .{ .program = program, .width = area[0], .height = area[1], .params = q };
@@ -332,6 +340,7 @@ pub const Renderer = struct {
         if (r.dust.count != 0) {
             try r.dust.prepare(r.g, &p);
             if (p.veil != 0) add(&passes, &n, .veil, p);
+            for ([_]gpu.Program{ .reach, .project, .collect }) |x| add(&passes, &n, x, p);
         }
         add(&passes, &n, .render, p);
         for (0..s.filter_passes) |i| {
@@ -353,7 +362,7 @@ pub const Renderer = struct {
         if (r.dust.count != 0) {
             p.in = done;
             p.out = r.hdr;
-            for ([_]gpu.Program{ .project, .collect, .dust, .blend }) |x| add(&passes, &n, x, p);
+            add(&passes, &n, .blend, p);
             done = r.hdr;
         }
         if (s.glow > 0) {
@@ -378,6 +387,7 @@ pub const Renderer = struct {
     }
     pub fn finish(r: *Renderer) !RenderStats {
         const t = try r.g.finish();
+        if (t[0] > 0) r.took = t[0] + t[1];
         return .{ .trace_ms = t[0], .filter_ms = t[1] };
     }
 

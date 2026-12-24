@@ -318,7 +318,7 @@ pub const Land = struct {
         return true;
     }
 
-    fn chunk(s: *Land, at: [2]i32) !*regions.Chunk {
+    pub fn chunk(s: *Land, at: [2]i32) !*regions.Chunk {
         const e = try s.chunks.getOrPut(s.gpa, at);
         if (e.found_existing) return e.value_ptr.*;
         errdefer _ = s.chunks.remove(at);
@@ -490,6 +490,51 @@ pub const Land = struct {
         const at = [3]u32{ @bitCast(q[0] -% s.area.x * 32), @bitCast(q[1]), @bitCast(q[2] -% s.area.z * 32) };
         return if (at[0] >= edge * 32 or at[1] >= tall / 16 or at[2] >= edge * 32) null else at;
     }
+    /// Packt einen Abschnitt, der hier einen Rand von einem Block hat
+    pub fn squeeze(s: *const Land, pad: *const [18 * 18 * 18]u16, room: *align(8) [p.section_bytes]u8) usize {
+        var v: p.Section = undefined;
+        for (&v, 0..) |*o, i| {
+            const a = 1 + (i & 15) + 18 * (1 + (i >> 8) + 18 * (1 + (i >> 4 & 15)));
+            const k = pad[a];
+            o.* = k;
+            if (k == 0) continue;
+            const wet = s.t.parts[k] == 2;
+            const hidden = for ([6]usize{ a - 1, a + 1, a - 18, a + 18, a - 324, a + 324 }) |b| {
+                const m = pad[b];
+                if (!s.t.solid[m] and !(wet and s.t.parts[m] & 2 != 0)) break false;
+            } else true;
+            if (hidden) o.* = if (wet) k | p.inner else p.unseen;
+        }
+        return p.pyr_pack_section(s.t.parts.ptr, @intCast(s.t.parts.len - 1), &v, room);
+    }
+    /// Übernimmt Abschnitte, die jemand anders geändert und gepackt hat; `data` geht an `Land` über
+    pub fn replace(s: *Land, list: anytype) !void {
+        const n = list.len;
+        const at = try s.gpa.alloc([3]u32, n);
+        defer s.gpa.free(at);
+        const packs = try s.gpa.alloc(?[*]const u8, n);
+        defer s.gpa.free(packs);
+        var old: std.ArrayList([]align(8) u8) = .empty;
+        defer {
+            for (old.items) |d| s.gpa.free(d);
+            old.deinit(s.gpa);
+        }
+        var k: usize = 0;
+        for (list) |d| {
+            const all = try s.chunk(.{ d.at[0], d.at[2] });
+            @memcpy(all[@as(usize, @intCast(d.at[1])) * 4096 ..][0..4096], d.cells);
+            if (s.grounds.fetchRemove(.{ d.at[0], d.at[2] })) |e| s.gpa.destroy(e.value);
+            const q = s.place3(d.at) orelse {
+                if (d.data) |x| s.gpa.free(x);
+                continue;
+            };
+            at[k] = q;
+            packs[k] = if (d.data) |x| x.ptr else null;
+            k += 1;
+            if (try s.shown.fetchPut(s.gpa, d.at, d.data)) |e| if (e.value) |x| try old.append(s.gpa, x);
+        }
+        if (k != 0) try check(p.pyr_set_sections(s.ctx, at.ptr, packs.ptr, @intCast(k), 0));
+    }
     fn pack1(s: *const Land, q: [3]i32, out: *Pack) !void {
         // mit einem Rand von einem Block
         var pad: [18 * 18 * 18]u16 = @splat(0);
@@ -505,21 +550,8 @@ pub const Land = struct {
                 to[17] = out.around[side + 2][row];
             }
         }
-        var v: p.Section = undefined;
-        for (&v, 0..) |*o, i| {
-            const a = 1 + (i & 15) + 18 * (1 + (i >> 8) + 18 * (1 + (i >> 4 & 15)));
-            const k = pad[a];
-            o.* = k;
-            if (k == 0) continue;
-            const wet = s.t.parts[k] == 2;
-            const hidden = for ([6]usize{ a - 1, a + 1, a - 18, a + 18, a - 324, a + 324 }) |b| {
-                const m = pad[b];
-                if (!s.t.solid[m] and !(wet and s.t.parts[m] & 2 != 0)) break false;
-            } else true;
-            if (hidden) o.* = if (wet) k | p.inner else p.unseen;
-        }
         var room: [p.section_bytes]u8 align(8) = undefined;
-        const n = p.pyr_pack_section(s.t.parts.ptr, @intCast(s.t.parts.len - 1), &v, &room);
+        const n = s.squeeze(&pad, &room);
         // meist ist es genau das, was schon da ist
         if (s.ctx.world.field.?.packAt(q)) |d| {
             if (n != 0 and std.mem.eql(u8, d[0..n], room[0..n])) return;

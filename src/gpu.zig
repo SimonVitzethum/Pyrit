@@ -112,7 +112,7 @@ pub const Params = extern struct {
     dust_scene: u64 = 0, // die größeren als Kugeln, für Spiegel und Glas
     dust_index: Ptr = 0, // Kugel -> Teilchen
     glow_count: u32 = 0,
-    pad1: u32 = 0,
+    glow_least: f32 = 0.004, // schwächer beleuchten sie nichts mehr
     sun_a: [4]f32 = @splat(0), // zwei Achsen quer zur Sonne
     sun_b: [4]f32 = @splat(0),
     glows: [4]Glow = @splat(.{}),
@@ -137,8 +137,9 @@ pub const flag_accumulate = 2;
 pub const flag_no_seed = 4; // Historie nicht aus dem Lichtcache vorbelegen
 pub const flag_reset = 8;
 pub const flag_no_aa = 16;
+pub const flag_hurry = 32; // mehr Pixel leben ein paar Bilder lang von ihrer Historie
 
-pub const Program = enum(u32) { render, dust, cast, veil, splat, settle, project, collect, blend, filter, resolve, shrink, blur, meter, finish };
+pub const Program = enum(u32) { render, cast, veil, splat, settle, reach, project, collect, blend, filter, resolve, shrink, blur, meter, finish };
 const program_count = @typeInfo(Program).@"enum".field_names.len;
 pub const Pass = struct { program: Program, width: u32, height: u32, params: Params };
 
@@ -171,7 +172,7 @@ pub const Gpu = struct {
     module: optix.Module = null,
     round_modules: [2][2]optix.Module = @splat(@splat(null)), // Schnitt mit Kugeln und runden Strecken; ohne, mit Teilchen
     field_modules: [2]optix.Module = @splat(null),
-    groups: [8]optix.ProgramGroup = @splat(null), // Strahlenkernel, Fehlschuss, Treffer je Art
+    groups: [7]optix.ProgramGroup = @splat(null), // Strahlenkernel, Fehlschuss, Treffer je Art
     pipeline: optix.Pipeline = null,
     sbt: optix.ShaderBindingTable = undefined,
     sbt_memory: Ptr = 0,
@@ -431,7 +432,10 @@ pub const Gpu = struct {
     }
     /// Leert in der Reihenfolge von `write`.
     pub fn clear(g: *Gpu, dst: Ptr, bytes: usize) Error!void {
-        return g.check(g.cu.cuMemsetD8Async(dst, 0, bytes, g.stream));
+        return g.fill(dst, 0, bytes);
+    }
+    pub fn fill(g: *Gpu, dst: Ptr, value: u8, bytes: usize) Error!void {
+        return g.check(g.cu.cuMemsetD8Async(dst, value, bytes, g.stream));
     }
     /// Schreibt gleich: nur für Speicher, den kein laufendes Bild liest (`upload`).
     pub fn writeSide(g: *Gpu, dst: Ptr, bytes: []const u8) Error!void {
@@ -536,14 +540,13 @@ pub const Gpu = struct {
         }
         for (round, [2]c_uint{ optix.primitive_type_sphere, optix.primitive_type_round_linear }) |*m, t| if (m.* == null)
             try g.checkOx(ft.optixBuiltinISModuleGet(g.optix_context, &.{}, &po, &.{ .builtinISModuleType = t, .buildFlags = mesh_flags }, m), "");
-        var desc = [8]optix.ProgramGroupDesc{
+        var desc = [7]optix.ProgramGroupDesc{
             .{ .kind = optix.program_group_kind_raygen, .u = .{ .raygen = .{ .module = g.module, .entryFunctionName = "__raygen__render" } } },
             .{ .kind = optix.program_group_kind_miss, .u = .{ .miss = .{ .module = g.module, .entryFunctionName = "__miss__ms" } } },
             undefined,
             undefined,
             undefined,
             undefined,
-            .{ .kind = optix.program_group_kind_raygen, .u = .{ .raygen = .{ .module = g.module, .entryFunctionName = "__raygen__dust" } } },
             .{ .kind = optix.program_group_kind_raygen, .u = .{ .raygen = .{ .module = g.module, .entryFunctionName = "__raygen__cast" } } },
         };
         for (desc[2..6], [4]optix.Module{ null, round[0], round[1], field_module.* }) |*d, m|
@@ -559,7 +562,7 @@ pub const Gpu = struct {
         try g.checkOx(ft.optixPipelineCreate(g.optix_context, &po, &.{ .maxTraceDepth = 1, .maxTraversableGraphDepth = 2 }, &g.groups, g.groups.len, &log, &n, &g.pipeline), &log);
         var css: c_uint = 0;
         var sub: c_uint = 0;
-        var records: [8][32]u8 align(16) = undefined;
+        var records: [7][32]u8 align(16) = undefined;
         for (g.groups, &records) |p, *r| {
             var s = optix.StackSizes{};
             try g.checkOx(ft.optixProgramGroupGetStackSize(p, &s, g.pipeline), "");
@@ -592,7 +595,7 @@ pub const Gpu = struct {
             setMessage("CUDA: {s}\n{s}", .{ g.cu.errorString(e), std.mem.sliceTo(&log, 0) });
             return error.Gpu;
         }
-        inline for (@typeInfo(Program).@"enum".field_names[3..], g.kernels[3..]) |name, *k| try g.check(g.cu.cuModuleGetFunction(k, g.image_module, name));
+        inline for (@typeInfo(Program).@"enum".field_names[2..], g.kernels[2..]) |name, *k| try g.check(g.cu.cuModuleGetFunction(k, g.image_module, name));
     }
 
     /// Trägt alle Durchläufe auf, ohne zu warten.
@@ -606,10 +609,10 @@ pub const Gpu = struct {
             if (p.program == .render) {
                 try g.write(g.params, std.mem.asBytes(&p.params));
                 try g.checkOx(g.ox.ft.optixLaunch(g.pipeline, g.stream, g.params, @sizeOf(Params), &g.sbt, p.width, p.height, 1), "");
-            } else if (p.program == .dust or p.program == .cast) {
+            } else if (p.program == .cast) {
                 try g.write(g.params, std.mem.asBytes(&p.params));
                 var sbt = g.sbt;
-                sbt.raygenRecord = g.sbt_memory + @as(Ptr, if (p.program == .dust) 6 else 7) * 32;
+                sbt.raygenRecord = g.sbt_memory + 6 * 32;
                 try g.checkOx(g.ox.ft.optixLaunch(g.pipeline, g.stream, g.params, @sizeOf(Params), &sbt, p.width, p.height, 1), "");
             } else {
                 const Arguments = extern struct { params: Params align(16), size: [4]u32 };

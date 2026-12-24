@@ -106,6 +106,7 @@
 #define P_BALLS 680
 #define P_BALLOF 688
 #define P_GLOWN 696
+#define P_GLOWLEAST 700
 #define P_SUNA 704
 #define P_SUNB 720
 #define P_GLOWS 736
@@ -554,8 +555,8 @@
   GLNEXT: setp.ge.u32 p_, i_, n_;  @p_ bra GLEND;  mul.wide.u32 a_, i_, 32;  { .reg .u64 b_;  mov.u64 b_, params;  add.u64 a_, a_, b_; }  add.u32 i_, i_, 1; \
     ld.const.v4.f32 {x_, y_, z_, w_}, [a_+P_GLOWS];  ld.const.v4.f32 {e0_, e1_, e2_, f_}, [a_+P_GLOWS+16]; \
     sub.f32 x_, x_, ox;  sub.f32 y_, y_, oy;  sub.f32 z_, z_, oz;  DOT(d_, x_, y_, z_, x_, y_, z_)  DOT(c_, x_, y_, z_, nx, ny, nz)  setp.le.f32 p_, c_, 0.0;  @p_ bra GLNEXT; \
-    rsqrt.approx.f32 f_, d_;  mul.f32 c_, c_, f_;  add.f32 w_, w_, d_;  div.approx.f32 c_, c_, w_;  max.f32 f_, e0_, e1_;  max.f32 f_, f_, e2_;  mul.f32 f_, f_, c_;  add.f32 f_, f_, -0.004;  setp.le.f32 p_, f_, 0.0;  @p_ bra GLNEXT; \
-    mul.f32 w_, f_, 50.0;  min.f32 w_, w_, 1.0;  mul.f32 c_, c_, w_;                                       /* fades out, no edge */ \
+    rsqrt.approx.f32 f_, d_;  mul.f32 c_, c_, f_;  add.f32 w_, w_, d_;  div.approx.f32 c_, c_, w_;  max.f32 f_, e0_, e1_;  max.f32 f_, f_, e2_;  mul.f32 f_, f_, c_;  CF(w_, P_GLOWLEAST)  sub.f32 f_, f_, w_;  setp.le.f32 p_, f_, 0.0;  @p_ bra GLNEXT; \
+    div.approx.f32 w_, f_, w_;  mul.f32 w_, w_, 0.2;   min.f32 w_, w_, 1.0;  mul.f32 c_, c_, w_;                                       /* fades out, no edge */ \
     SHADOW(ox, oy, oz, x_, y_, z_, 0.95)  @!vis bra GLNEXT; \
     mul.f32 f_, c_, CR;  fma.rn.f32 R, f_, e0_, R;  mul.f32 f_, c_, CG;  fma.rn.f32 G, f_, e1_, G;  mul.f32 f_, c_, CB;  fma.rn.f32 B, f_, e2_, B;  bra GLNEXT; \
   GLEND: }
@@ -651,6 +652,10 @@ ENTRY(render)
     .reg .pred hit, p, vis, rest, haspp, f0, f1, f2;
 
     INDEX(px, py)
+#ifdef DUST
+    // the rows below the picture belong to the particles
+    { .reg .u32 h_;  .reg .pred p_;  CU(h_, P_H)  setp.ge.u32 p_, py, h_;  @p_ bra PARTICLE; }
+#endif
     CU(pw, P_W)  CU(ph, P_H)  CP(as, P_AS)  CP(am, P_MOVERS)  CU(flags, P_FLAGS)
     mad.lo.u32 pix, py, pw, px;
     CU(rng, P_FRAME)
@@ -1331,11 +1336,13 @@ PLACED:
     add.f32 ox, ox, ex;  add.f32 oy, oy, ey;  add.f32 oz, oz, ez;
     CACHEFIND(sl0, ck0, f0, cn0, c0r, c0g, c0b, c0v)
     sub.f32 ox, ox, ex;  sub.f32 oy, oy, ey;  sub.f32 oz, oz, ez;
-    shr.u32 tu, px, 3;  shr.u32 w0, py, 2;  add.u32 tu, tu, w0;  CU(w0, P_FRAME)  add.u32 tu, tu, w0;  and.b32 tu, tu, 1;
+    shr.u32 tu, px, 3;  shr.u32 w0, py, 2;  add.u32 tu, tu, w0;  CU(w0, P_FRAME)  add.u32 tu, tu, w0;
+    // in a hurry (the last frame took longer than wanted) three of four rest
+    and.b32 w1, flags, 32;  setp.ne.u32 p, w1, 0;  @p add.u32 tu, tu, w0;  @p shr.u32 w0, py, 2;  @p add.u32 tu, tu, w0;  selp.b32 w1, 3, 1, p;  and.b32 tu, tu, w1;
     // it must know the light: from its own past, or from a cell that has learnt enough
     setp.ge.f32 p, hw, 0.01;  setp.gt.or.u32 p, cn0, 32, p;  setp.gt.and.u32 rest, cn0, 3, p;
     setp.ge.f32 p, hw, 0.01;  setp.ge.and.f32 p, hl, 4.0, p;  or.pred rest, rest, p;
-    setp.ne.and.u32 rest, tu, 1, rest;  and.b32 tu, flags, 2;  setp.eq.and.u32 rest, tu, 0, rest;
+    setp.ne.and.u32 rest, tu, w1, rest;  and.b32 tu, flags, 2;  setp.eq.and.u32 rest, tu, 0, rest;
     @rest bra HISTORY;
     setp.eq.f32 p, W, 0.0;
     @p bra NOTORCH;
@@ -1522,21 +1529,20 @@ STORE:
     HALF2(w1, ib, hl)
     CP(a, P_IRR)  mad.wide.u32 a, pix, 8, a;  st.global.v2.u32 [a], {w0, w1};
     ret;
-}
-
+#ifdef DUST
 // ---------------- light for particles, one ray of each kind per picture: from anywhere, from the sun,
 // from one lamp. What a particle has seen before is kept under its id.
-ENTRY(dust)
-{
+PARTICLE: {
     .reg .u32 px, py, i, count, rng, trimat, mat, num, mover, mprim, coarse, leaves, id, left, n, w0, w1, w2, w3, ck1, cn1, tu;
     .reg .u64 as, am, a, m, sl1;
     .reg .f32 ox, oy, oz, dx, dy, dz, nx, ny, nz, snx, sny, snz, th, ar, ag, ab, aw, r0, r1, r2, r3, r4, qx, qy, qz, gr, gg, gb, mvu, mvv;
     .reg .f32 sx, sy, sz, scr, scg, scb, c2r, c2g, c2b, c2v, lr, lg, lb, lv, sr, sg, sb, k, cr, cg, cb, glow, fr, fg, fb, x0, y0, z0;
     .reg .pred hit, p, vis, f1;
     INDEX(px, py)
-    mad.lo.u32 i, py, 512, px;  CU(count, P_DUSTN)  setp.ge.u32 p, i, count;  @p ret;
-    // only what `collect` left in a list
-    CP(a, P_DUSTS)  mad.wide.u32 a, i, 64, a;  ld.global.u32 tu, [a+52];  CU(w0, P_FRAME)  not.b32 w0, w0;  setp.ne.u32 p, tu, w0;  @p ret;
+    CU(i, P_H)  sub.u32 i, py, i;  CU(count, P_W)  mad.lo.u32 i, i, count, px;  CU(count, P_DUSTN)  setp.ge.u32 p, i, count;  @p ret;
+    // only what `collect` left in a list, or what a mirror showed in the picture before
+    CP(a, P_DUST)  mad.wide.u32 a, i, 64, a;  ld.global.u32 id, [a+60];  mul.lo.u32 tu, id, 0x9E3779B1;  shr.u32 tu, tu, 13;  CP(m, P_DUSTM)  mad.wide.u32 m, tu, 4, m;  ld.global.u32 w1, [m+8388608];
+    CP(a, P_DUSTS)  mad.wide.u32 a, i, 64, a;  ld.global.u32 tu, [a+52];  CU(w0, P_FRAME)  not.b32 w0, w0;  add.u32 w2, w0, 1;  setp.ne.u32 p, tu, w0;  setp.ne.and.u32 p, w1, w2, p;  @p ret;
     CP(as, P_AS)  CP(am, P_MOVERS)
     CP(a, P_DUST)  mad.wide.u32 a, i, 64, a;  ld.global.v4.f32 {x0, y0, z0, r0}, [a];  ld.global.v4.f32 {cr, cg, cb, r0}, [a+32];  ld.global.f32 glow, [a+48];  ld.global.u32 id, [a+60];
     CU(rng, P_FRAME)  mad.lo.u32 rng, rng, 747796405, 2891336453;  xor.b32 rng, rng, i;  RNDU(tu)  mov.u32 rng, tu;
@@ -1546,6 +1552,8 @@ ENTRY(dust)
     ld.global.v4.u32 {w0, w1, w2, w3}, [m];  setp.eq.u32 p, w0, id;  setp.ne.and.u32 p, id, 0, p;  @!p bra NEW;
     CU(tu, P_FRAME)  shr.u32 w0, w3, 16;  sub.u32 tu, tu, w0;  and.b32 tu, tu, 0xffff;  setp.gt.u32 p, tu, 8;  @p bra NEW;
     UNHALF2(lr, lg, w1)  UNHALF2(lb, lv, w2)  and.b32 n, w3, 0xffff;
+    // known well enough: a new look every fourth picture, in turns
+    CU(tu, P_FRAME)  add.u32 tu, tu, id;  and.b32 tu, tu, 3;  setp.ne.u32 p, tu, 0;  setp.ge.and.u32 p, n, 4, p;  @p bra NAMELESS;
 NEW:
     setp.eq.u32 p, n, 0;  selp.b32 left, 8, 1, p;
     CV3(sx, sy, sz, P_SUN)  CV3(scr, scg, scb, P_SUNC)
@@ -1576,7 +1584,7 @@ RAY:
     DARK: }
     sub.u32 left, left, 1;  setp.ne.u32 p, left, 0;  @p bra RAY;
     { .reg .f32 v_, t_;  SHADOW(ox, oy, oz, sx, sy, sz, 1e5)  selp.f32 v_, 1.0, 0.0, vis;  VEIL(t_, x0, y0, z0)  mul.f32 v_, v_, t_;
-      add.u32 n, n, 1;  min.u32 n, n, 24;  cvt.rn.f32.u32 k, n;  rcp.approx.f32 k, k;
+      add.u32 n, n, 1;  min.u32 n, n, 16;  cvt.rn.f32.u32 k, n;  rcp.approx.f32 k, k;
       sub.f32 r0, sr, lr;  fma.rn.f32 lr, r0, k, lr;  sub.f32 r0, sg, lg;  fma.rn.f32 lg, r0, k, lg;  sub.f32 r0, sb, lb;  fma.rn.f32 lb, r0, k, lb;
       max.f32 k, k, 0.25;  sub.f32 r0, v_, lv;  fma.rn.f32 lv, r0, k, lv; }
     setp.eq.u32 p, id, 0;  @p bra NAMELESS;
@@ -1599,6 +1607,9 @@ NAMELESS:
     st.global.v4.f32 [a+32], {r0, r1, r2, r4};
     ret;
 }
+#endif
+}
+
 
 // ---------------- one ray of the lattice through a body of glass, from the sun to the ground behind it.
 // Leaves place (across and along the sun, in radii), what is left of the light, and by which kind of faces it went
@@ -1725,8 +1736,8 @@ LAND:
     mov.f32 u, 0.5;  mov.f32 b, 1.0;  mov.f32 e, 0.0;  tex.grad.2d.v4.f32.f32 {lr, lg, lb, lv}, [a, {u, u}], {b, e}, {e, b};                 // its mean colour
     mul.f32 cr, cr, lr;  mul.f32 cg, cg, lg;  mul.f32 cb, cb, lb;
 PLAIN:
-    CP(seen, P_DUSTS)  mad.wide.u32 a, i, 64, seen;  CU(h, P_FRAME)  not.b32 h, h;  st.global.u32 [a+52], h;
-    mul.lo.u32 h, id, 0x9E3779B1;  shr.u32 h, h, 13;  CP(a, P_DUSTM)  mad.wide.u32 a, h, 16, a;  ld.global.v4.u32 {q0, q1, q2, q3}, [a];
+    mul.lo.u32 h, id, 0x9E3779B1;  shr.u32 h, h, 13;  CP(a, P_DUSTM)  mad.wide.u32 a, h, 4, a;  CU(n, P_FRAME)  not.b32 n, n;  st.global.u32 [a+8388608], n;
+     CP(a, P_DUSTM)  mad.wide.u32 a, h, 16, a;  ld.global.v4.u32 {q0, q1, q2, q3}, [a];
     setp.ne.u32 p, q0, id;  setp.eq.or.u32 p, id, 0, p;  @p bra NEW;  UNHALF2(lr, lg, q1)  UNHALF2(lb, lv, q2)  bra LIT;
 NEW: SKYLOW(lr, lg, lb, 0.0, 1.0, 0.0)  mul.f32 lr, lr, 0.7;  mul.f32 lg, lg, 0.7;  mul.f32 lb, lb, 0.7;  mov.f32 lv, 1.0;
 LIT:
@@ -1752,6 +1763,33 @@ OUT:
 .visible .entry __closesthit__ch() { ret; }
 
 #else
+// how far each tile and what lies close around it reaches, in the picture before: 4 x 4 pixels at a time.
+// Stands before `filter`: behind it, the compiler of driver 620.85 crashes
+ENTRY(reach)
+{
+    .reg .u32 px, py, x, y, pw, ph, wide, tall, tu, x0, x1, y0, y1;
+    .reg .u64 a, G, far;
+    .reg .f32 z, m0, m1, m2, m3;
+    .reg .pred p;
+    INDEX(px, py)
+    CU(pw, P_W)  CU(ph, P_H)  shl.b32 x, px, 2;  shl.b32 y, py, 2;  setp.ge.u32 p, x, pw;  setp.ge.or.u32 p, y, ph, p;  @p ret;
+    CP(G, P_FRONT)
+#define FRONTROW(M, J) { .reg .f32 b_, c_, d_;  .reg .u32 i_, j_, e_;  add.u32 j_, y, J;  sub.u32 e_, ph, 1;  min.u32 j_, j_, e_;  mul.lo.u32 j_, j_, pw;  sub.u32 e_, pw, 1; \
+      add.u32 i_, j_, x;  mad.wide.u32 a, i_, 4, G;  ld.global.f32 M, [a];  add.u32 i_, x, 1;  min.u32 i_, i_, e_;  add.u32 i_, i_, j_;  mad.wide.u32 a, i_, 4, G;  ld.global.f32 b_, [a]; \
+      add.u32 i_, x, 2;  min.u32 i_, i_, e_;  add.u32 i_, i_, j_;  mad.wide.u32 a, i_, 4, G;  ld.global.f32 c_, [a];  add.u32 i_, x, 3;  min.u32 i_, i_, e_;  add.u32 i_, i_, j_;  mad.wide.u32 a, i_, 4, G;  ld.global.f32 d_, [a]; \
+      max.f32 M, M, b_;  max.f32 c_, c_, d_;  max.f32 M, M, c_; }
+    FRONTROW(m0, 0) FRONTROW(m1, 1) FRONTROW(m2, 2) FRONTROW(m3, 3)  max.f32 m0, m0, m1;  max.f32 m2, m2, m3;  max.f32 z, m0, m2;  max.f32 z, z, 0.0;
+    CU(wide, P_DUSTW)  add.u32 tall, ph, 31;  shr.u32 tall, tall, 5;  mul.lo.u32 tu, wide, tall;  CP(far, P_DUSTT)  mul.wide.u32 a, tu, 1036;  sub.u64 far, far, a;
+    // every tile within 16 pixels
+    max.u32 x0, x, 16;  sub.u32 x0, x0, 16;  shr.u32 x0, x0, 5;  add.u32 x1, x, 16;  shr.u32 x1, x1, 5;  sub.u32 tu, wide, 1;  min.u32 x1, x1, tu;
+    max.u32 y0, y, 16;  sub.u32 y0, y0, 16;  shr.u32 y0, y0, 5;  add.u32 y1, y, 16;  shr.u32 y1, y1, 5;  sub.u32 tu, tall, 1;  min.u32 y1, y1, tu;
+ROW: mov.u32 x, x0;
+TILE: mad.lo.u32 tu, y0, wide, x;  mad.wide.u32 a, tu, 4, far;  mov.b32 tu, z;  ld.global.u32 y, [a];  setp.le.u32 p, tu, y;  @p bra PAST;  atom.global.max.u32 y, [a], tu;
+PAST: add.u32 x, x, 1;  setp.le.u32 p, x, x1;  @p bra TILE;
+    add.u32 y0, y0, 1;  setp.le.u32 p, y0, y1;  @p bra ROW;
+    ret;
+}
+
 // Edge-aware a-trous filter on demodulated light; the last pass also composes
 ENTRY(filter)
 {
@@ -2244,6 +2282,7 @@ PAST: add.s32 x, x, 1;  setp.le.s32 p, x, x1;  @p bra SPOT;
 
 ENTRY(project)
 {
+    .reg .u32 seen;  .reg .u64 far;  .reg .f32 near, z0;
     .reg .u32 px, py, i, count, tu, pw, ph, wide, words, tx, ty, x0, x1, y0, y1, tile, bit, over, sprite;
     .reg .u64 a, o, t, few;
     .reg .f32 x, y, z, size, ax, ay, az, angle, alpha, soft, ur, vr, dx, dy, dz, cx, cy, s, w, h, gx, gy, l, half, along, across, core, share, ex, ey, r0, r1, r2, ux, uy, uz, vx, vy, vz;
@@ -2284,18 +2323,20 @@ ROUND:
     mul.f32 soft, soft, half;
     CP(o, P_DUSTS)  mad.wide.u32 o, i, 64, o;
     st.global.v4.f32 [o], {cx, cy, dz, soft};  st.global.v4.f32 [o+16], {gx, gy, along, across};  st.global.f32 [o+32], alpha;  st.global.u32 [o+36], sprite;  st.global.f32 [o+40], core;  st.global.f32 [o+44], share;  st.global.f32 [o+48], half;
+    shl.b32 tu, x1, 16;  or.b32 tu, tu, x0;  st.global.u32 [o+56], tu;  shl.b32 tu, y1, 16;  or.b32 tu, tu, y0;  st.global.u32 [o+60], tu;
     shr.u32 x0, x0, 5;  shr.u32 x1, x1, 5;  shr.u32 y0, y0, 5;  shr.u32 y1, y1, 5;
     CU(wide, P_DUSTW)  CU(words, P_DUSTB)  CP(t, P_DUSTT)
     and.b32 tu, i, 31;  mov.u32 bit, 1;  shl.b32 bit, bit, tu;  shr.u32 tu, i, 5;
     // which words of a tile hold anything, 256 words of 32 bits, before the lists' heads and those before the bits themselves
-    add.u32 ty, ph, 31;  shr.u32 ty, ty, 5;  mul.lo.u32 ty, ty, wide;  mul.wide.u32 few, ty, 1032;  sub.u64 few, t, few;
+    add.u32 ty, ph, 31;  shr.u32 ty, ty, 5;  mul.lo.u32 ty, ty, wide;  mul.wide.u32 few, ty, 1032;  sub.u64 few, t, few;  mul.wide.u32 far, ty, 4;  sub.u64 far, few, far;  sub.f32 near, dz, half;  mov.u32 seen, 0;
     shr.u32 ty, tu, 5;  mad.wide.u32 few, ty, 4, few;  and.b32 ty, tu, 31;  mov.u32 over, 1;  shl.b32 over, over, ty;
     mad.wide.u32 t, tu, 4, t;
     mov.u32 ty, y0;
 ROW: mov.u32 tx, x0;
-TILE: mad.lo.u32 tile, ty, wide, tx;  mad.wide.u32 a, tile, 1024, few;  atom.global.or.b32 tu, [a], over;  mul.lo.u32 tile, tile, words;  mad.wide.u32 a, tile, 4, t;  atom.global.or.b32 tu, [a], bit;
-    add.u32 tx, tx, 1;  setp.le.u32 p, tx, x1;  @p bra TILE;
+TILE: mad.lo.u32 tile, ty, wide, tx;  mad.wide.u32 a, tile, 4, far;  ld.global.f32 z0, [a];  setp.gt.f32 p, near, z0;  @p bra HIDDEN;  mov.u32 seen, 1;  mad.wide.u32 a, tile, 1024, few;  atom.global.or.b32 tu, [a], over;  mul.lo.u32 tile, tile, words;  mad.wide.u32 a, tile, 4, t;  atom.global.or.b32 tu, [a], bit;
+HIDDEN: add.u32 tx, tx, 1;  setp.le.u32 p, tx, x1;  @p bra TILE;
     add.u32 ty, ty, 1;  setp.le.u32 p, ty, y1;  @p bra ROW;
+    setp.eq.u32 p, seen, 0;  @p ret;  CU(tu, P_FRAME)  not.b32 tu, tu;  st.global.u32 [o+52], tu;              // to be lit
     ret;
 }
 
@@ -2303,11 +2344,10 @@ TILE: mad.lo.u32 tile, ty, wide, tx;  mad.wide.u32 a, tile, 1024, few;  atom.glo
 ENTRY(collect)
 {
     .reg .u32 px, py, tile, wide, words, w, x, n, m, off, i, j, b, tu, pw, ph, x0, y0, x1, y1, tall, s, o, row, u1, u2, u3;
-    .reg .u64 t, a, list, seen, head, few, G;
-    .reg .f32 far, z, z1, z2, z3, r0;
+    .reg .u64 t, a, list, seen, head, few;
     .reg .pred p;
     INDEX(px, py)
-    CU(wide, P_DUSTW)  CU(words, P_DUSTB)  CP(t, P_DUSTT)  CP(list, P_DUSTI)  CP(seen, P_DUSTS)  CP(G, P_FRONT)
+    CU(wide, P_DUSTW)  CU(words, P_DUSTB)  CP(t, P_DUSTT)  CP(list, P_DUSTI)  CP(seen, P_DUSTS)
     mad.lo.u32 tile, py, wide, px;  CU(ph, P_H)  CU(pw, P_W)  add.u32 tall, ph, 31;  shr.u32 tall, tall, 5;
     mul.lo.u32 n, wide, tall;  mul.wide.u32 head, n, 8;  sub.u64 head, t, head;  mul.wide.u32 few, n, 1024;  sub.u64 few, head, few;  mad.wide.u32 head, tile, 8, head;  mad.wide.u32 few, tile, 1024, few;
     add.u32 row, words, 31;  shr.u32 row, row, 5;
@@ -2318,28 +2358,21 @@ COUNT: sub.u32 b, o, 1;  not.b32 tu, o;  and.b32 tu, tu, b;  popc.b32 tu, tu;  a
     mad.wide.u32 a, w, 4, t;  ld.global.u32 x, [a];  popc.b32 x, x;  add.u32 n, n, x;  setp.ne.u32 p, o, 0;  @p bra COUNT;
 COUNTED: add.u32 s, s, 1;  setp.lt.u32 p, s, row;  @p bra COUNTS;
     mov.u32 m, 0;  mov.u32 off, 0;  setp.eq.u32 p, n, 0;  @p bra DONE;
-    // the farthest thing in this tile
-    shl.b32 x0, px, 5;  shl.b32 y0, py, 5;  add.u32 x1, x0, 32;  min.u32 x1, x1, pw;  add.u32 y1, y0, 32;  min.u32 y1, y1, ph;  mov.f32 far, 0.0;  mov.u32 j, y0;
-FY: mov.u32 i, x0;
-FX: mad.lo.u32 tu, j, pw, i;  mad.wide.u32 a, tu, 4, G;  ld.global.f32 z, [a];
-    sub.u32 b, x1, 1;  mul.lo.u32 tu, j, pw;
-    add.u32 u1, i, 1;  min.u32 u1, u1, b;  add.u32 u1, tu, u1;  mad.wide.u32 a, u1, 4, G;  ld.global.f32 z1, [a];
-    add.u32 u2, i, 2;  min.u32 u2, u2, b;  add.u32 u2, tu, u2;  mad.wide.u32 a, u2, 4, G;  ld.global.f32 z2, [a];
-    add.u32 u3, i, 3;  min.u32 u3, u3, b;  add.u32 u3, tu, u3;  mad.wide.u32 a, u3, 4, G;  ld.global.f32 z3, [a];
-    max.f32 z, z, z1;  max.f32 z2, z2, z3;  max.f32 z, z, z2;  max.f32 far, far, z;  add.u32 i, i, 4;  setp.lt.u32 p, i, x1;  @p bra FX;
-    add.u32 j, j, 1;  setp.lt.u32 p, j, y1;  @p bra FY;
     atom.global.add.u32 off, [list], n;  add.u32 off, off, 1;  CU(tu, P_DUSTC)
     setp.ge.u32 p, off, tu;  @p mov.u32 off, tu;  sub.u32 tu, tu, off;  min.u32 n, n, tu;   // full: what is far away goes first
-    mov.u32 s, 0;
+    mov.u32 s, 0;  shl.b32 x0, px, 5;  shl.b32 y0, py, 5;
 WORDS: mad.wide.u32 a, s, 4, few;  ld.global.u32 o, [a];  setp.eq.u32 p, o, 0;  @p bra NEXTS;  st.global.u32 [a], 0;
 WORD: sub.u32 b, o, 1;  not.b32 tu, o;  and.b32 tu, tu, b;  popc.b32 tu, tu;  and.b32 o, o, b;  mad.lo.u32 w, s, 32, tu;
     mad.wide.u32 a, w, 4, t;  ld.global.u32 x, [a];  st.global.u32 [a], 0;
 BIT: setp.ge.u32 p, m, n;  @p bra NEXT;
     sub.u32 b, x, 1;  not.b32 tu, x;  and.b32 tu, tu, b;  popc.b32 tu, tu;  and.b32 x, x, b;  mad.lo.u32 i, w, 32, tu;
-    mad.wide.u32 a, i, 64, seen;  ld.global.f32 z, [a+8];  ld.global.f32 r0, [a+48];  sub.f32 z, z, r0;  setp.gt.f32 p, z, far;  @p bra SKIP;
-    add.u32 tu, off, m;  mad.wide.u32 a, tu, 4, list;  st.global.u32 [a], i;  add.u32 m, m, 1;
-    mad.wide.u32 a, i, 64, seen;  CU(tu, P_FRAME)  not.b32 tu, tu;  st.global.u32 [a+52], tu;              // to be lit
-SKIP: setp.ne.u32 p, x, 0;  @p bra BIT;
+    // with it, which of the four columns and rows of 8 pixels it touches: most pixels pass it by on that alone
+    mad.wide.u32 a, i, 64, seen;  ld.global.v2.u32 {u1, u2}, [a+56];
+#define STRIPES(U, FROM, AT) { .reg .u32 a_, b_, c_;  and.b32 a_, U, 0xffff;  shr.u32 b_, U, 16;  sub.s32 a_, a_, FROM;  max.s32 a_, a_, 0;  shr.u32 a_, a_, 3;  sub.s32 b_, b_, FROM;  min.s32 b_, b_, 31;  shr.u32 b_, b_, 3; \
+      add.u32 b_, b_, 1;  mov.u32 c_, 1;  shl.b32 b_, c_, b_;  shl.b32 a_, c_, a_;  sub.u32 b_, b_, a_;  shl.b32 b_, b_, AT;  or.b32 u3, u3, b_; }
+    mov.u32 u3, i;  STRIPES(u1, x0, 18)  STRIPES(u2, y0, 22)
+    add.u32 tu, off, m;  mad.wide.u32 a, tu, 4, list;  st.global.u32 [a], u3;  add.u32 m, m, 1;
+    setp.ne.u32 p, x, 0;  @p bra BIT;
 NEXT: setp.ne.u32 p, o, 0;  @p bra WORD;
 NEXTS: add.u32 s, s, 1;  setp.lt.u32 p, s, row;  @p bra WORDS;
 DONE:
@@ -2406,7 +2439,7 @@ ENTRY(settle)
 }
 ENTRY(blend)
 {
-    .reg .u32 px, py, pw, ph, pix, tu, tile, wide, words, off, n, i, w0, w1, sprite;
+    .reg .u32 px, py, pw, ph, pix, tu, tile, wide, words, off, n, i, w0, w1, sprite, spot;
     .reg .s32 sw, sh, spx, spy, x, y;
     .reg .u64 a, X, G, list, seen, lit, image, images;
     .reg .f32 r, g, b, w, fx, fy, cr, cg, cb, T, cx, cy, z, soft, gx, gy, along, across, alpha, core, share, half, dx, dy, u, v, cov, k, t, lx, ly, lz, s0, s1, s2, z0, z1, z2, z3, z4, tr, tg, tb, ta, ar, ag, ab, sr, sg, sb, er, eg, eb, e;
@@ -2426,8 +2459,9 @@ ENTRY(blend)
     ALONG(lx, P_U, 1.0)  ALONG(ly, P_V, -1.0)  ALONG(lz, P_WD, -1.0)
     cvt.rn.f32.u32 fx, px;  add.f32 fx, fx, 0.5;  cvt.rn.f32.u32 fy, py;  add.f32 fy, fy, 0.5;
     mov.f32 cr, 0.0;  mov.f32 cg, 0.0;  mov.f32 cb, 0.0;  mov.f32 T, 1.0;
+    { .reg .u32 a_, b_;  shr.u32 a_, px, 3;  and.b32 a_, a_, 3;  mov.u32 b_, 0x40000;  shl.b32 spot, b_, a_;  shr.u32 a_, py, 3;  and.b32 a_, a_, 3;  mov.u32 b_, 0x400000;  shl.b32 b_, b_, a_;  or.b32 spot, spot, b_; }
 EACH:
-    ld.global.u32 i, [list];  add.u64 list, list, 4;  sub.u32 n, n, 1;
+    ld.global.u32 i, [list];  add.u64 list, list, 4;  sub.u32 n, n, 1;  and.b32 tu, i, spot;  setp.ne.u32 p, tu, spot;  @p bra AGAIN;  and.b32 i, i, 0x3ffff;
     mad.wide.u32 a, i, 64, seen;  ld.global.v4.f32 {cx, cy, z, soft}, [a];  ld.global.v4.f32 {gx, gy, along, across}, [a+16];
     sub.f32 dx, fx, cx;  sub.f32 dy, fy, cy;  mul.f32 u, dx, gx;  fma.rn.f32 u, dy, gy, u;  mul.f32 v, dy, gx;  neg.f32 t, gy;  fma.rn.f32 v, dx, t, v;
     abs.f32 t, u;  sub.f32 t, t, along;  abs.f32 k, v;  sub.f32 k, k, across;  max.f32 t, t, k;  setp.ge.f32 p, t, 0.5;  @p bra AGAIN;
@@ -2455,6 +2489,12 @@ IMAGED:
     { .reg .f32 s_, t_, a0, a1, b0, b1, k_;  mul.f32 k_, along, 2.0;  rcp.approx.f32 k_, k_;  fma.rn.f32 s_, u, k_, 0.5;  max.f32 s_, s_, 0.0;  min.f32 s_, s_, 0.9999;  mul.f32 a0, gx, k_;  mul.f32 b0, gy, k_;
       mul.f32 k_, across, 2.0;  rcp.approx.f32 k_, k_;  fma.rn.f32 t_, v, k_, 0.5;  max.f32 t_, t_, 0.0;  min.f32 t_, t_, 0.9999;  neg.f32 a1, gy;  mul.f32 a1, a1, k_;  mul.f32 b1, gx, k_;
       mad.wide.u32 image, sprite, 8, images;  ld.global.u64 image, [image];  setp.eq.u64 p, image, 0;  @p bra SHAPED;
+      // enlarged, its pixels stay squares: between two of them it changes over one pixel of the picture
+      mad.wide.u32 a, sprite, 4, images;  ld.global.f32 k_, [a+8192];
+#define SQUARES(s_, A, B) { .reg .f32 t0_, m_, w_;  .reg .pred q_;  mul.f32 t0_, s_, k_;  abs.f32 w_, A;  abs.f32 m_, B;  add.f32 w_, w_, m_;  mul.f32 w_, w_, k_;  setp.ge.f32 q_, w_, 1.0;  @q_ bra KEEP; \
+      add.f32 m_, t0_, 0.5;  cvt.rmi.f32.f32 m_, m_;  sub.f32 t0_, t0_, m_;  max.f32 w_, w_, 1e-4;  div.approx.f32 t0_, t0_, w_;  max.f32 t0_, t0_, -0.5;  min.f32 t0_, t0_, 0.5;  add.f32 t0_, t0_, m_; \
+      max.f32 t0_, t0_, 0.5;  add.f32 m_, k_, -0.5;  min.f32 t0_, t0_, m_;  div.approx.f32 s_, t0_, k_;  KEEP: }
+      SQUARES(s_, a0, b0)  SQUARES(t_, a1, b1)
       tex.grad.2d.v4.f32.f32 {tr, tg, tb, ta}, [image, {s_, t_}], {a0, a1}, {b0, b1};  mul.f32 cov, cov, ta; }
 SHAPED:
     mul.f32 cov, cov, e;  mul.f32 alpha, alpha, cov;  mul.f32 share, share, cov;

@@ -56,6 +56,11 @@ pub const Dust = struct {
     images: [most_sprites]texture.Image = @splat(.{}),
     old: std.ArrayList(texture.Image) = .empty, // ersetzt; ein Bild könnte sie noch lesen
     count: u32 = 0,
+    frame: u32 = 0, // das letzte Bild mit Teilchen
+    shades: bool = false,
+    handle: u64 = 0, // Szene der Kugeln
+    glow_count: u32 = 0,
+    glows: @FieldType(gpu.Params, "glows") = undefined,
     keys: std.ArrayList([2]u32) = .empty,
     other: std.ArrayList([2]u32) = .empty,
     sorted: std.ArrayList(Particle) = .empty,
@@ -74,7 +79,7 @@ pub const Dust = struct {
         d.sorted.deinit(gpa);
     }
 
-    pub fn set(d: *Dust, g: *Gpu, eye: [3]f32, all: []const Particle) !void {
+    pub fn set(d: *Dust, g: *Gpu, eye: [3]f32, pixel: f32, all: []const Particle) !void {
         d.count = 0;
         if (all.len == 0) return;
         if (all.len > most) {
@@ -122,17 +127,45 @@ pub const Dust = struct {
             }
             d.room = room;
         }
-        if (d.memory == 0) d.memory = try g.allocZero(memory_entries * 16);
+        if (d.memory == 0) d.memory = try g.allocZero(memory_entries * 20);
         if (d.lists == 0) d.lists = try g.alloc(list_room * 4);
-        if (d.sprites == 0) d.sprites = try g.allocZero(most_sprites * 8);
+        if (d.sprites == 0) d.sprites = try g.allocZero(most_sprites * 12);
         try g.write(d.list, std.mem.sliceAsBytes(d.sorted.items));
+        d.gather(eye);
+        d.shades = for (d.sorted.items) |*x| {
+            if (x.size >= smallest and x.opacity > 0) break true;
+        } else false;
+        try d.mirror(g, eye, pixel);
         d.count = n;
     }
+    /// Kugeln für Spiegel und Glas: Regen und Schnee sieht man darin nicht, auch nichts unter zwei Pixeln
+    fn mirror(d: *Dust, g: *Gpu, eye: [3]f32, pixel: f32) !void {
+        d.balls.clearRetainingCapacity();
+        d.ball_of.clearRetainingCapacity();
+        d.handle = 0;
+        const least = 4 * pixel * pixel;
+        for (d.sorted.items, 0..) |*x, i| if (x.size >= smallest) {
+            const v: V3 = x.axis;
+            const o = @as(V3, x.position) - @as(V3, eye);
+            if (x.size * x.size < least * @reduce(.Add, o * o)) continue;
+            if (d.balls.items.len == most_balls) break;
+            try d.balls.append(gpa, .{ x.position[0], x.position[1], x.position[2], 0.5 * (x.size + @sqrt(@reduce(.Add, v * v))) });
+            try d.ball_of.append(gpa, @intCast(i));
+        };
+        const k = d.balls.items.len;
+        if (k == 0) return;
+        if (d.points == 0) d.points = try g.alloc(most_balls * 16 + 80);
+        if (d.index == 0) d.index = try g.alloc(most_balls * 4);
+        try g.write(d.points, std.mem.sliceAsBytes(d.balls.items));
+        try g.write(d.index, std.mem.sliceAsBytes(d.ball_of.items));
+        d.handle = try g.buildSpheres(&d.accel, &d.scene, d.points, k, d.points + most_balls * 16);
+    }
 
-    pub fn setSprite(d: *Dust, g: *Gpu, index: u32, image: texture.Image) !void {
-        if (d.sprites == 0) d.sprites = try g.allocZero(most_sprites * 8);
+    pub fn setSprite(d: *Dust, g: *Gpu, index: u32, size: u32, image: texture.Image) !void {
+        if (d.sprites == 0) d.sprites = try g.allocZero(most_sprites * 12);
         try d.old.ensureUnusedCapacity(gpa, 1);
         try g.write(d.sprites + index * 8, std.mem.asBytes(&image.object));
+        try g.write(d.sprites + most_sprites * 8 + index * 4, std.mem.asBytes(&@as(f32, @floatFromInt(size))));
         d.old.appendAssumeCapacity(d.images[index]);
         d.images[index] = image;
     }
@@ -143,9 +176,9 @@ pub const Dust = struct {
         p.dust_words = (d.count + 31) / 32;
         p.dust_wide = (p.width + tile - 1) / tile;
         const n = @as(usize, p.dust_wide) * ((p.height + tile - 1) / tile);
-        // je Kachel: welche Wörter belegt sind, der Kopf ihrer Liste, dann ein Bit je Teilchen. Die Bits sind
+        // je Kachel: wie weit sie reicht, welche Wörter belegt sind, der Kopf ihrer Liste, dann ein Bit je Teilchen. Die Bits sind
         // zwischen zwei Bildern alle null, ihr Zeilenmaß darf sich ändern; der feste Teil steht davor.
-        const front = n * (most / 32 / 32 * 4 + 8);
+        const front = n * (4 + most / 32 / 32 * 4 + 8);
         const bytes = front + n * p.dust_words * 4;
         if (bytes > d.tiles_bytes or n != d.tiles_count) {
             d.tiles_count = n;
@@ -155,6 +188,7 @@ pub const Dust = struct {
             d.tiles_bytes = bytes + bytes / 2;
         }
         try g.write(d.lists, std.mem.asBytes(&@as(u32, 0)));
+        try g.clear(d.tiles, n * 4);
         p.dust = d.list;
         p.dust_light = d.light;
         p.dust_memory = d.memory;
@@ -167,41 +201,31 @@ pub const Dust = struct {
         if (pixels != d.pixels) {
             d.pixels = 0;
             g.free(&d.front);
-            d.front = try g.allocZero(pixels * 4);
+            d.front = try g.alloc(pixels * 4);
             d.pixels = pixels;
+            d.frame = 0;
         }
+        // Was dahinter verborgen ist, sagt das Bild davor. Gab es keins mit Teilchen, ist alles weit weg
+        if (d.frame +% 1 != p.frame) try g.fill(d.front, 0x4b, pixels * 4);
+        d.frame = p.frame;
         p.dust_front = d.front;
-        try d.gather(p);
+        p.glow_count = d.glow_count;
+        p.glows = d.glows;
+        // am Tag beginnt früher, was niemand mehr sieht
+        p.glow_least = @max(0.004, 0.01 * @max(p.sun_color[0], @max(p.sun_color[1], p.sun_color[2])));
         p.veil = 0;
-        for (d.sorted.items) |*x| if (x.size >= smallest and x.opacity > 0) {
+        if (d.shades) {
             if (d.veil == 0) d.veil = try g.alloc(veil_bytes);
             try g.clear(d.veil, veil_bytes);
             p.veil = d.veil;
-            break;
-        };
-        // Regen und Schnee sieht man im Spiegel nicht, alles Größere schon
-        d.balls.clearRetainingCapacity();
-        d.ball_of.clearRetainingCapacity();
-        for (d.sorted.items, 0..) |*x, i| if (x.size >= smallest) {
-            if (d.balls.items.len == most_balls) break;
-            const v: V3 = x.axis;
-            try d.balls.append(gpa, .{ x.position[0], x.position[1], x.position[2], 0.5 * (x.size + @sqrt(@reduce(.Add, v * v))) });
-            try d.ball_of.append(gpa, @intCast(i));
-        };
-        p.dust_scene = 0;
-        const k = d.balls.items.len;
-        if (k == 0) return;
-        if (d.points == 0) d.points = try g.alloc(most_balls * 16 + 80);
-        if (d.index == 0) d.index = try g.alloc(most_balls * 4);
-        try g.write(d.points, std.mem.sliceAsBytes(d.balls.items));
-        try g.write(d.index, std.mem.sliceAsBytes(d.ball_of.items));
-        p.dust_scene = try g.buildSpheres(&d.accel, &d.scene, d.points, k, d.points + most_balls * 16);
+        }
+        p.dust_scene = d.handle;
         p.dust_index = d.index;
     }
     const smallest = 0.05;
 
     /// Was leuchtet, beleuchtet auch: nahe Teilchen zusammen, höchstens vier Lichter
-    fn gather(d: *Dust, p: *gpu.Params) !void {
+    fn gather(d: *Dust, eye: [3]f32) void {
         const Sum = struct { power: f32 = 0, at: V3 = @splat(0), color: V3 = @splat(0), square: f32 = 0 };
         var sums: [16]Sum = undefined;
         var n: usize = 0;
@@ -225,16 +249,16 @@ pub const Dust = struct {
             s.color += w * @as(V3, x.color);
             s.square += power * (r * r + 0.05);
         }
-        std.mem.sort(Sum, sums[0..n], @as(V3, p.eye[0..3].*), struct {
-            fn value(eye: V3, s: Sum) f32 {
-                const o = s.at / @as(V3, @splat(s.power)) - eye;
+        std.mem.sort(Sum, sums[0..n], @as(V3, eye), struct {
+            fn value(from: V3, s: Sum) f32 {
+                const o = s.at / @as(V3, @splat(s.power)) - from;
                 return s.power / (@reduce(.Add, o * o) + 100);
             }
-            fn more(eye: V3, a: Sum, b: Sum) bool {
-                return value(eye, a) > value(eye, b);
+            fn more(from: V3, a: Sum, b: Sum) bool {
+                return value(from, a) > value(from, b);
             }
         }.more);
-        p.glow_count = @intCast(@min(n, p.glows.len));
-        for (sums[0..p.glow_count], p.glows[0..p.glow_count]) |s, *o| o.* = .{ .position = s.at / @as(V3, @splat(s.power)), .radius2 = s.square / s.power, .color = s.color };
+        d.glow_count = @intCast(@min(n, d.glows.len));
+        for (sums[0..d.glow_count], d.glows[0..d.glow_count]) |s, *o| o.* = .{ .position = s.at / @as(V3, @splat(s.power)), .radius2 = s.square / s.power, .color = s.color };
     }
 };

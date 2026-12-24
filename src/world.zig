@@ -128,11 +128,14 @@ const Section = struct {
     edited: bool = false, // war fertig und wurde geändert: das neue Netz lohnt sich sofort
     urgent: bool = true, // das alte Netz ist auch zu sehen falsch
     hidden: bool = false, // ausgeblendet, bis das neue Netz da ist
-    queued: bool = false, // steht in `near_queue`, sein Inhalt ist noch der alte
+    queued: bool = false, // steht in `near_queue` oder `restless`, sein Inhalt ist noch der alte
+    touched: f64 = 0, // zuletzt geändert, solange er in `restless` steht
 };
 
 /// Bis zu so vielen Abschnitten auf einmal lohnt es, ihre Netze sofort neu zu bauen
 const most_direct = 12;
+/// So lange muss ein Abschnitt nach einer großen Änderung ruhen, bevor er wieder ein Netz bekommt
+const rest_ms = 300;
 
 /// Vorkommen einer Zelle in einem Abschnitt; `at` = x + 16 (y + 16 z)
 const Use = struct { id: u32, at: u16 };
@@ -246,6 +249,7 @@ pub const World = struct {
     following: bool = false, // der Ausschnitt gehört `follow`
     covered: bool = false,
     near_queue: std.ArrayList([3]i32) = .empty, // Abschnitte, die ihm noch fehlen
+    restless: std.ArrayList([3]i32) = .empty, // eben geändert: ihr Netz lohnt erst, wenn sie eine Weile gleich bleiben
     near_pending: bool = false,
     editing: bool = false,
     edits: usize = 0, // so viele Abschnitte sind seit dem letzten Übernehmen sichtbar anders
@@ -326,7 +330,7 @@ pub const World = struct {
         w.attributes.free.deinit(gpa);
         w.slots.free.deinit(gpa);
         w.numbers.free.deinit(gpa);
-        inline for (.{ "left", "nodes", "nodes_dirty", "later_nodes", "later_instances", "handles", "unused", "dirty", "instances", "instances_dirty", "meshes", "shapes", "lights", "retired", "shared_list", "small_list", "distant_queue", "near_queue" }) |f| @field(w, f).deinit(gpa);
+        inline for (.{ "left", "restless", "nodes", "nodes_dirty", "later_nodes", "later_instances", "handles", "unused", "dirty", "instances", "instances_dirty", "meshes", "shapes", "lights", "retired", "shared_list", "small_list", "distant_queue", "near_queue" }) |f| @field(w, f).deinit(gpa);
         w.* = undefined;
     }
 
@@ -1233,9 +1237,15 @@ pub const World = struct {
             for (&s, q, f.origin) |*a, b, o| a.* = @divExact(o, 16) + @as(i32, @intCast(b));
             if (!w.following or !w.holds(s)) continue;
             const x = &w.sections[w.indexOf(s)];
-            if (late) try w.conceal(x);
+            if (late) {
+                try w.conceal(x);
+                x.touched = now();
+            }
             if (x.queued) continue;
-            if (late) try w.enqueue(s) else try w.fillSection(s);
+            if (late) {
+                try w.restless.append(w.gpa, s);
+                x.queued = true;
+            } else try w.fillSection(s);
             w.near_pending = true;
         }
     }
@@ -1300,7 +1310,17 @@ pub const World = struct {
         defer w.setAside(before[0], before[1]) catch {
             w.nodes_all = true; // dann eben alles zusammen
         };
-        if (w.near_queue.items.len == 0 and w.dirty.items.len == 0) {
+        var k_: usize = 0;
+        while (k_ < w.restless.items.len) {
+            const s = w.restless.items[k_];
+            if (end - ms - w.sections[w.indexOf(s)].touched < rest_ms) {
+                k_ += 1;
+                continue;
+            }
+            try w.enqueue(s);
+            _ = w.restless.swapRemove(k_);
+        }
+        if (w.near_queue.items.len == 0 and w.dirty.items.len == 0 and w.restless.items.len == 0) {
             var to = w.origin;
             var far = !w.following;
             for (&to, eye, w.size, fieldm.wide, f.origin, f.size) |*o, e, n, k, from, whole| {
@@ -1358,9 +1378,10 @@ pub const World = struct {
             x.queued = false;
             if (x.hidden and !x.dirty) try w.mark(w.indexOf(s)); // am Ende doch wie vorher
         }
+        if (w.near_queue.items.len == 0 and w.dirty.items.len == 0 and w.restless.items.len != 0) return false;
         if (w.near_queue.items.len == 0 and !w.near_pending) return true;
         out.* = try w.commit(@max(end - now(), 0.2), false);
-        if (out.stats.waiting == 0 and w.near_queue.items.len == 0) {
+        if (out.stats.waiting == 0 and w.near_queue.items.len == 0 and w.restless.items.len == 0) {
             w.near_pending = false;
             for (&w.near_box, 0..) |*b, k| {
                 const lo: f32 = @floatFromInt(w.origin[2 * k]);
@@ -1558,7 +1579,7 @@ pub const World = struct {
         } else try w.rebuild(end, 0);
         out.stats.sections -= @intCast(w.dirty.items.len);
         if (w.dirty.items.len == 0 or direct) try w.buildDistant(end);
-        out.stats.waiting = @intCast(w.dirty.items.len + w.near_queue.items.len + w.distant_queue.items.len - w.distant_done);
+        out.stats.waiting = @intCast(w.dirty.items.len + w.near_queue.items.len + w.restless.items.len + w.distant_queue.items.len - w.distant_done);
         w.settle(end);
         // Was um die Kamera schon als Dreiecke da ist, hilft gleich, nicht erst, wenn alles da ist
         const part = w.following and ms != null and now() - w.near_shown > @max(50, show_share * w.g.scene_ms);

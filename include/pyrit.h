@@ -73,6 +73,8 @@ typedef struct {
     float glow;               /* share of light scattered around bright spots, 0 = none (sharp) */
     float adapt;              /* 0..1: how far the exposure follows the brightness of the image */
     float time;               /* seconds, moves the waves */
+    float budget_ms;          /* 0: none. While drawing takes longer than this, fewer pixels per frame ask for
+                                 new indirect light and more live on their history: about 12 % faster */
 } PyrSettings;
 enum {
     PYR_NO_RESTIR = 1,        /* no temporal reuse of light samples */
