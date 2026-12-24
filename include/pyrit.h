@@ -253,6 +253,9 @@ typedef struct {
     uint32_t id;
     float transform[12];      /* 3 x 4, rows, mesh to world */
 } PyrMover;
+/* Added to `id`: only seen straight from the eye. It throws no shadow, no mirror shows it, and the
+ * rays of everything else need not ask for it: for what the viewer carries. */
+#define PYR_DIRECT 0x80000000u
 int pyr_set_movers(PyrContext *ctx, const PyrMover *movers, uint32_t count);
 
 /* Particles: smoke, sparks, rain, snow, dust, splinters. Up to 262144, the whole list for the next

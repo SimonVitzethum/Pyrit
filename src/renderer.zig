@@ -232,7 +232,7 @@ pub const Renderer = struct {
         p.frame +%= 1;
         p.other_width = r.full[0];
         p.other_height = r.full[1];
-        p.scene = world.scene.handle;
+        p.scene = if (world.movers.accel_handle != 0) world.movers.accel_handle else world.scene.handle;
         p.attributes = world.attributes_gpu.ptr;
         p.dag = world.dag_gpu.ptr;
         p.root = world.root;
@@ -252,10 +252,10 @@ pub const Renderer = struct {
         p.w[3] = world.near_box[1][0];
         p.sun[3] = world.near_box[1][1];
         p.movers = world.movers.accel_handle;
-        p.mover_instances = world.movers.instances_gpu.ptr;
+        p.mover_base = world.movers.base;
         p.mover_motion = world.movers.motion_gpu.ptr;
         p.mover_pixels = r.mover_pixels;
-        p.instances = world.instances_gpu.ptr;
+        p.instances = if (world.movers.accel_handle != 0) world.movers.instances_gpu.ptr else world.instances_gpu.ptr;
         p.lights = world.lights_gpu.ptr;
         p.light_count = world.light_count;
         p.light_grid = world.grid_gpu.ptr;

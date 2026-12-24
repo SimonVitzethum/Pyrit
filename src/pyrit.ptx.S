@@ -235,25 +235,20 @@
 #else
 #define BENDING(...)
 #endif
-// does the ray meet the box around all that moves? It stands before the first entry of P_MOTION
-#define AMONG(q, X, Y, Z, DX, DY, DZ, TMAX) { .reg .u64 a_;  .reg .f32 l0, l1, l2, u0, u1, u2, k_, near_, far_; \
-    setp.eq.u64 q, am, 0;  @q bra NOBOX;  CP(a_, P_MOTION)  ld.global.v4.f32 {l0, l1, l2, k_}, [a_];  ld.global.v4.f32 {u0, u1, u2, k_}, [a_+16]; \
-    rcp.approx.f32 k_, DX;  sub.f32 l0, l0, X;  mul.f32 l0, l0, k_;  sub.f32 u0, u0, X;  mul.f32 u0, u0, k_;  min.f32 near_, l0, u0;  max.f32 far_, l0, u0; \
-    rcp.approx.f32 k_, DY;  sub.f32 l1, l1, Y;  mul.f32 l1, l1, k_;  sub.f32 u1, u1, Y;  mul.f32 u1, u1, k_;  min.f32 l0, l1, u1;  max.f32 u0, l1, u1;  max.f32 near_, near_, l0;  min.f32 far_, far_, u0; \
-    rcp.approx.f32 k_, DZ;  sub.f32 l2, l2, Z;  mul.f32 l2, l2, k_;  sub.f32 u2, u2, Z;  mul.f32 u2, u2, k_;  min.f32 l0, l2, u2;  max.f32 u0, l2, u2;  max.f32 near_, near_, l0;  min.f32 far_, far_, u0; \
-    max.f32 near_, near_, 0.0;  min.f32 far_, far_, TMAX;  setp.gt.f32 q, near_, far_; \
-  NOBOX: }
-#define SHADOW(X, Y, Z, DX, DY, DZ, TMAX) TRAVERSE(X, Y, Z, DX, DY, DZ, TMAX, 13, 1) \
-    { .reg .u32 h_;  .reg .pred q_;  call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 vis, h_, 0; \
-      MOVING(@!vis bra DARK_;  AMONG(q_, X, Y, Z, DX, DY, DZ, TMAX)  @q_ bra DARK_; \
-      TRAVERSE_IN(am, X, Y, Z, DX, DY, DZ, TMAX, 13, 1)  call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 vis, h_, 0;  DARK_:) }
+// What moves lies in the same scene behind a bit of the mask of its own (32; 16: only the eye sees it).
+// `crowd` holds that bit for rays that may meet it
+#ifdef MOVERS
+#define CROWDED(M, MASK) .reg .u32 M;  mov.u32 M, MASK;  or.b32 M, M, crowd;
+#else
+#define CROWDED(M, MASK) .reg .u32 M;  mov.u32 M, MASK;
+#endif
+#define SHADOW(X, Y, Z, DX, DY, DZ, TMAX) { CROWDED(cm_, 1)  .reg .u32 h_;  TRAVERSE(X, Y, Z, DX, DY, DZ, TMAX, 13, cm_) \
+      call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 vis, h_, 0; }
 // the same towards the sun; STAINED: there is glass on the way. One ray where there is none
-#define SUNSHADOW(STAINED) TRAVERSE(ox, oy, oz, sx, sy, sz, 1e5, 13, 9) \
-    { .reg .u32 h_;  .reg .u64 a_;  .reg .pred q_, g_;  mov.u32 STAINED, 0;  call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 vis, h_, 0;  @vis bra CLEAR_; \
+#define SUNSHADOW(STAINED) { CROWDED(cs_, 9)  .reg .u32 h_;  .reg .u64 a_;  .reg .pred q_;  TRAVERSE(ox, oy, oz, sx, sy, sz, 1e5, 13, cs_) \
+      mov.u32 STAINED, 0;  call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 vis, h_, 0;  @vis bra BLOCKED_; \
       call (h_), _optix_hitobject_get_instance_idx, ();  CP(a_, P_INST)  mad.wide.u32 a_, h_, 80, a_;  ld.global.u32 h_, [a_+56];  and.b32 STAINED, h_, 8; \
-      setp.eq.u32 q_, STAINED, 0;  @q_ bra BLOCKED_;  SHADOW(ox, oy, oz, sx, sy, sz, 1e5)  bra BLOCKED_; \
-    CLEAR_: MOVING(AMONG(q_, ox, oy, oz, sx, sy, sz, 1e5)  @q_ bra BLOCKED_; \
-      TRAVERSE_IN(am, ox, oy, oz, sx, sy, sz, 1e5, 13, 1)  call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 vis, h_, 0;) \
+      setp.eq.u32 q_, STAINED, 0;  @q_ bra BLOCKED_;  SHADOW(ox, oy, oz, sx, sy, sz, 1e5) \
     BLOCKED_: }
 // unit normal <-> 2 x 8 bit octahedral (exact for axis directions); compare without decoding
 #define OCT8(dst, x, y, z) { .reg .f32 s_, u_, v_, au, av;  .reg .u32 iu, iv;  .reg .pred q_; \
@@ -290,22 +285,9 @@
 // Material 0 = ask the DAG; the upper bits then number the cell (or, with bit 23, section). Leaves the true normal in n and the smooth one in s_n; both
 // face the ray. MASK 1: everything but water, 3: all.
 #define CLOSEST(MASK) { .reg .u32 h_, pr, ii, on, sg_, sm, o0, o1, o2, b0_, b1_;  .reg .u64 a_;  .reg .f32 dc, sn;  .reg .pred q_; \
-    .reg .f32 far_;  mov.f32 far_, 1e5;  mov.u32 mover, 0;  mov.u32 pr, 0;  mov.u32 ii, 0;  mov.u32 b0_, 0;  mov.u32 b1_, 0;  BENDING(.reg .u32 a_l;  mov.u32 coarse, 0;) \
-    /* first what moves: its hit is kept in registers and limits the ray through all the rest */ \
-  MOVING( \
-    AMONG(q_, ox, oy, oz, dx, dy, dz, 1e5)  @q_ bra STILL; \
-    TRAVERSE_IN(am, ox, oy, oz, dx, dy, dz, 1e5, 1, MASK) \
-    call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 q_, h_, 0;  @q_ bra STILL; \
-    call (far_), _optix_hitobject_get_ray_tmax, ();  call (pr), _optix_hitobject_get_primitive_idx, ();  call (ii), _optix_hitobject_get_instance_id, (); \
-    call (mover), _optix_hitobject_get_instance_idx, ();  add.u32 mover, mover, 1; \
-    { .reg .u32 zero_, one_;  mov.u32 zero_, 0;  mov.u32 one_, 1; \
-      call (b0_), _optix_hitobject_get_attribute, (zero_);  call (b1_), _optix_hitobject_get_attribute, (one_);  mov.b32 mvu, b0_;  mov.b32 mvv, b1_;  mov.u32 mprim, pr; } \
-  STILL: ) \
-    TRAVERSE(ox, oy, oz, dx, dy, dz, far_, 1, MASK) \
-    call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 hit, h_, 0;  @hit bra FOUND; \
-    MOVING(setp.ne.u32 hit, mover, 0;  @hit mov.f32 th, far_;  @hit bra LOOK;)  bra CLEND; \
-  FOUND: \
-    mov.u32 mover, 0; \
+    mov.u32 mover, 0;  mov.u32 pr, 0;  mov.u32 ii, 0;  mov.u32 b0_, 0;  mov.u32 b1_, 0;  BENDING(.reg .u32 a_l;  mov.u32 coarse, 0;) \
+    { CROWDED(cm_, MASK)  TRAVERSE(ox, oy, oz, dx, dy, dz, 1e5, 1, cm_) } \
+    call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 hit, h_, 0;  @!hit bra CLEND; \
     call (th), _optix_hitobject_get_ray_tmax, (); \
     call (ii), _optix_hitobject_get_hitkind, ();  setp.gt.u32 q_, ii, 127;  @q_ bra MESH; \
     /* the field: its own program found face and material already */ \
@@ -321,7 +303,10 @@
   MESH: \
     call (pr), _optix_hitobject_get_primitive_idx, (); \
     call (ii), _optix_hitobject_get_instance_id, (); \
-  LOOK: \
+    MOVING({ .reg .u32 n_, zero_, one_;  call (n_), _optix_hitobject_get_instance_idx, ();  CU(zero_, P_MINST)  setp.lt.u32 q_, n_, zero_;  @q_ bra RESTING; \
+      sub.u32 mover, n_, zero_;  add.u32 mover, mover, 1;  mov.u32 mprim, pr;  mov.u32 zero_, 0;  mov.u32 one_, 1; \
+      call (b0_), _optix_hitobject_get_attribute, (zero_);  call (b1_), _optix_hitobject_get_attribute, (one_);  mov.b32 mvu, b0_;  mov.b32 mvv, b1_; \
+    RESTING: }) \
     add.u32 pr, pr, ii;  CP(a_, P_ATTR)  mad.wide.u32 a_, pr, 8, a_;  ld.global.v2.u32 {on, sm}, [a_]; \
     and.b32 sg_, sm, 32;  and.b32 trimat, sm, 31;  shl.b32 trimat, trimat, 8;  shr.u32 o0, on, 24;  or.b32 trimat, trimat, o0;  and.b32 on, on, 0xffffff;  shr.u32 sm, sm, 8;  mov.u32 num, sm; \
     { .reg .f32 px, py, pz, pr_, qx_, qy_, qz_, qr_; \
@@ -359,9 +344,8 @@
     mov.f32 snx, nx;  mov.f32 sny, ny;  mov.f32 snz, nz; \
     setp.eq.u32 q_, sm, 0;  setp.eq.or.u32 q_, trimat, 0, q_;  setp.gt.or.u32 q_, trimat, 4095, q_;  @q_ bra FLAT; \
     { .reg .f32 bu, bv, bw, x_, y_, z_;  .reg .u32 zero_, one_;  mov.u32 zero_, 0;  mov.u32 one_, 1; \
-      setp.ne.u32 q_, mover, 0;  @q_ bra BARY; \
       call (b0_), _optix_hitobject_get_attribute, (zero_);  call (b1_), _optix_hitobject_get_attribute, (one_); \
-    BARY: mov.b32 bu, b0_;  mov.b32 bv, b1_;  sub.f32 bw, 1.0, bu;  sub.f32 bw, bw, bv; \
+      mov.b32 bu, b0_;  mov.b32 bv, b1_;  sub.f32 bw, 1.0, bu;  sub.f32 bw, bw, bv; \
       CP(a_, P_SMOOTH)  mad.wide.u32 a_, sm, 12, a_;  ld.global.u32 o0, [a_+-12];  ld.global.u32 o1, [a_+-8];  ld.global.u32 o2, [a_+-4]; \
       UNOCT16(x_, y_, z_, o0)  mul.f32 snx, x_, bw;  mul.f32 sny, y_, bw;  mul.f32 snz, z_, bw; \
       UNOCT16(x_, y_, z_, o1)  fma.rn.f32 snx, x_, bu, snx;  fma.rn.f32 sny, y_, bu, sny;  fma.rn.f32 snz, z_, bu, snz; \
@@ -370,9 +354,8 @@
   FLAT: \
     setp.eq.u32 q_, sg_, 0;  @q_ bra NOROT; \
     { .reg .f32 a0, a1, a2, a3, b0, b1, b2, c0, c1, c2; \
-      setp.eq.u32 q_, mover, 0;  @q_ bra PLAIN;  CP(a_, P_MINST)  sub.u32 ii, mover, 1;  bra MATRIX; \
-    PLAIN: call (ii), _optix_hitobject_get_instance_idx, ();  CP(a_, P_INST) \
-    MATRIX: mad.wide.u32 a_, ii, 80, a_; \
+      call (ii), _optix_hitobject_get_instance_idx, ();  CP(a_, P_INST) \
+      mad.wide.u32 a_, ii, 80, a_; \
       ld.global.v4.f32 {a0, a1, a2, a3}, [a_];  ld.global.v4.f32 {b0, b1, b2, a3}, [a_+16];  ld.global.v4.f32 {c0, c1, c2, a3}, [a_+32]; \
       COFACTOR(nx, ny, nz)  COFACTOR(snx, sny, snz) } \
   NOROT: \
@@ -629,14 +612,18 @@ MIRHIT: \
     max.f32 r0, aw, 0.0;  add.f32 r0, r0, 0.0; \
     mul.f32 gr, ar, r0;  mul.f32 gg, ag, r0;  mul.f32 gb, ab, r0; \
     CACHEFIND(sl1, ck1, f1, cn1, c2r, c2g, c2b, c2v) \
+    /* cells that saw the sun fully or never need no ray of their own, only those a shadow crosses */ \
     @f1 bra MIRLIT; \
     SKYLOW(c2r, c2g, c2b, nx, ny, nz)  mul.f32 c2r, c2r, 0.5;  mul.f32 c2g, c2g, 0.5;  mul.f32 c2b, c2b, 0.5; \
 MIRLIT: \
     DOT(r3, nx, ny, nz, sx, sy, sz) \
     setp.le.f32 p, r3, 0.0; \
     @p bra MIRSHADE; \
+    setp.lt.u32 p, cn1, 8;  @p bra MIRASK;  setp.lt.f32 p, c2v, 0.01;  @p bra MIRSHADE;  setp.gt.f32 p, c2v, 0.99;  @p bra MIRSUN; \
+MIRASK: \
     SHADOW(ox, oy, oz, sx, sy, sz, 1e5) \
     @!vis bra MIRSHADE; \
+MIRSUN: \
     fma.rn.f32 c2r, r3, scr, c2r;  fma.rn.f32 c2g, r3, scg, c2g;  fma.rn.f32 c2b, r3, scb, c2b; \
 MIRSHADE: \
     fma.rn.f32 gr, ar, c2r, gr;  fma.rn.f32 gg, ag, c2g, gg;  fma.rn.f32 gb, ab, c2b, gb; \
@@ -685,7 +672,7 @@ ENTRY(render)
     .reg .u32 reach, mover, pmov, mprim, mold;
     .reg .f32 mvu, mvv, mvx, mvy, mvz;
     DUSTY(.reg .u32 bent;  .reg .f32 fromx, fromy, fromz;)
-    .reg .u64 am;
+    .reg .u64 am;  MOVING(.reg .u32 crowd;)
     .reg .f32 mz, d0x, d0y, d0z, ppx, ppy, pz, hr, hg, hb, hl, hw, ex, ey, ez;
     .reg .f32 c0r, c0g, c0b, c0v, c1r, c1g, c1b, c1v, c2r, c2g, c2b, c2v, gr, gg, gb, a1r, a1g, a1b, ns1, sr, sg, sb, sv;
     .reg .pred hit, p, vis, rest, haspp, f0, f1, f2;
@@ -701,7 +688,7 @@ ENTRY(render)
     // the rows below the picture belong to the particles
     { .reg .u32 h_;  .reg .pred p_;  CU(h_, P_H)  setp.ge.u32 p_, py, h_;  @p_ bra PARTICLE; }
 #endif
-    CU(pw, P_W)  CU(ph, P_H)  CP(as, P_AS)  CP(am, P_MOVERS)  CU(flags, P_FLAGS)
+    CU(pw, P_W)  CU(ph, P_H)  CP(as, P_AS)  CP(am, P_MOVERS)  MOVING(mov.u32 crowd, 48;)  CU(flags, P_FLAGS)
     mad.lo.u32 pix, py, pw, px;
     CU(rng, P_FRAME)
     mad.lo.u32 rng, rng, 747796405, 2891336453;
@@ -749,7 +736,7 @@ ENTRY(render)
     // ---------------- primary visibility, followed through water and metal
 PRIM:
     DUSTY(mov.f32 fromx, ox;  mov.f32 fromy, oy;  mov.f32 fromz, oz;)
-    CLOSEST(mask0)
+    CLOSEST(mask0)  MOVING(mov.u32 crowd, 32;)
     mov.u32 pmov, mover;  mov.u32 mold, 0;  mov.f32 mvx, 0.0;  mov.f32 mvy, 0.0;  mov.f32 mvz, 0.0;
 #ifdef MOVERS
     setp.eq.u32 p, mover, 0;  @p bra STANDS;
@@ -876,11 +863,12 @@ GLASSY:
       mul.f32 dx, dx, b0;  fma.rn.f32 dx, bx, w, dx;  mul.f32 dy, dy, b0;  fma.rn.f32 dy, by, w, dy;  mul.f32 dz, dz, b0;  fma.rn.f32 dz, bz, w, dz;
       DOT(w, dx, dy, dz, nx, ny, nz)  add.f32 w, w, 0.01;  max.f32 w, w, 0.0;  neg.f32 w, w;  fma.rn.f32 dx, nx, w, dx;  fma.rn.f32 dy, ny, w, dy;  fma.rn.f32 dz, nz, w, dz;  NORMALIZE(dx, dy, dz)
       fma.rn.f32 ox, dx, eps, ox;  fma.rn.f32 oy, dy, eps, oy;  fma.rn.f32 oz, dz, eps, oz;
-      CLOSEST(9)
+      MOVING(mov.u32 crowd, 0;)  CLOSEST(8)  MOVING(mov.u32 crowd, 32;)  // only its own faces: the way out
       @!hit bra BEHIND;  mov.f32 a1, th;
-      setp.ne.u32 q, leaves, 0;  @q bra OUTSIDE;                         // else something solid is in there
-      mul.f32 w, eps, -2.0;  fma.rn.f32 ox, dx, w, ox;  fma.rn.f32 oy, dy, w, oy;  fma.rn.f32 oz, dz, w, oz;  bra BEHIND;
+      setp.ne.u32 q, leaves, 0;  @q bra OUTSIDE;
     OUTSIDE:                                                             // ... and out, or thrown back inside
+      // start just inside: ground may touch the glass, and the next ray does not see glass
+      mul.f32 w, eps, -2.0;  fma.rn.f32 ox, dx, w, ox;  fma.rn.f32 oy, dy, w, oy;  fma.rn.f32 oz, dz, w, oz;
       DOT(w, dx, dy, dz, snx, sny, snz)  neg.f32 w, w;  max.f32 w, w, 1e-3;
       mul.f32 l, w, w;  sub.f32 l, 1.0, l;  mul.f32 l, l, co;  mul.f32 l, l, co;  sub.f32 l, 1.0, l;  setp.gt.f32 q, l, 0.0;  @q bra THROUGH;
       add.f32 l, w, w;  fma.rn.f32 dx, snx, l, dx;  fma.rn.f32 dy, sny, l, dy;  fma.rn.f32 dz, snz, l, dz;  NORMALIZE(dx, dy, dz)  bra BEHIND;
@@ -1181,7 +1169,7 @@ NOSUN:
     { .reg .f32 ox_, oy_, oz_, dx_, dy_, dz_, nx_, ny_, nz_, ar_, ag_, ab_, aw_, tr_, tg_, tb_, ix_, iy_, iz_, out_;  .reg .u32 n_, in_;
       mov.f32 ix_, 0.0;  mov.f32 iy_, 0.0;  mov.f32 iz_, 0.0;
       mov.f32 ox_, ox;  mov.f32 oy_, oy;  mov.f32 oz_, oz;  mov.f32 dx_, dx;  mov.f32 dy_, dy;  mov.f32 dz_, dz;  mov.f32 nx_, nx;  mov.f32 ny_, ny;  mov.f32 nz_, nz;
-      mov.f32 ar_, ar;  mov.f32 ag_, ag;  mov.f32 ab_, ab;  mov.f32 aw_, aw;  mov.f32 tr_, 1.0;  mov.f32 tg_, 1.0;  mov.f32 tb_, 1.0;  mov.u32 n_, 0;  mov.u32 in_, 0;  mov.f32 out_, 1.0;
+      mov.f32 ar_, ar;  mov.f32 ag_, ag;  mov.f32 ab_, ab;  mov.f32 aw_, aw;  mov.f32 tr_, 1.0;  mov.f32 tg_, 1.0;  mov.f32 tb_, 1.0;  mov.u32 n_, 0;  mov.u32 in_, 0;  mov.f32 out_, 1.0;  MOVING(mov.u32 crowd, 0;)
       mov.f32 dx, sx;  mov.f32 dy, sy;  mov.f32 dz, sz;
     TINT:
       CLOSEST(8)
@@ -1219,6 +1207,7 @@ NOSUN:
       fma.rn.f32 ox, dx, r0, ox;  fma.rn.f32 oy, dy, r0, oy;  fma.rn.f32 oz, dz, r0, oz;
       add.u32 n_, n_, 1;  setp.lt.u32 p, n_, 12;  @p bra TINT;
     TINTED:
+      MOVING(mov.u32 crowd, 32;)
       mul.f32 tr_, tr_, out_;  mul.f32 tg_, tg_, out_;  mul.f32 tb_, tb_, out_;
       mov.f32 ox, ox_;  mov.f32 oy, oy_;  mov.f32 oz, oz_;  mov.f32 dx, dx_;  mov.f32 dy, dy_;  mov.f32 dz, dz_;  mov.f32 nx, nx_;  mov.f32 ny, ny_;  mov.f32 nz, nz_;
       mov.f32 ar, ar_;  mov.f32 ag, ag_;  mov.f32 ab, ab_;  mov.f32 aw, aw_;
@@ -1479,7 +1468,7 @@ GHIT:
     mov.f32 sv, 1.0;
 GNOSUN:
     @!fresh bra GUSE;
-    mov.u64 am, 0;                                                 // what passes by is not to be remembered
+    MOVING(mov.u32 crowd, 0;)                                      // what passes by is not to be remembered
     // refresh the entry: sun, one torch, one more bounce
     mov.f32 sr, 0.0;  mov.f32 sg, 0.0;  mov.f32 sb, 0.0;
     mov.f32 wsum, 0.0;  mov.f32 selp_, 0.0;  mov.u32 sel, 0;
@@ -1512,7 +1501,7 @@ GLIT2:
 GADD2:
     add.f32 sr, sr, r0;  add.f32 sg, sg, r1;  add.f32 sb, sb, r2;
     CACHEPUT(sl1, ck1, cn1, c1r, c1g, c1b, c1v, sr, sg, sb, sv)
-    CP(am, P_MOVERS)
+    MOVING(mov.u32 crowd, 32;)
 GUSE:
     mul.f32 ns1, ns1, sv;
     fma.rn.f32 c1r, ns1, scr, c1r;  fma.rn.f32 c1g, ns1, scg, c1g;  fma.rn.f32 c1b, ns1, scb, c1b;
@@ -1627,7 +1616,7 @@ STORE:
 // from one lamp. What a particle has seen before is kept under its id.
 PARTICLE: {
     .reg .u32 px, py, i, count, rng, trimat, mat, num, mover, mprim, coarse, leaves, id, left, n, w0, w1, w2, w3, ck1, cn1, tu;
-    .reg .u64 as, am, a, m, sl1;
+    .reg .u64 as, am, a, m, sl1;  MOVING(.reg .u32 crowd;)
     .reg .f32 ox, oy, oz, dx, dy, dz, nx, ny, nz, snx, sny, snz, th, ar, ag, ab, aw, r0, r1, r2, r3, r4, qx, qy, qz, gr, gg, gb, mvu, mvv;
     .reg .f32 sx, sy, sz, scr, scg, scb, c2r, c2g, c2b, c2v, lr, lg, lb, lv, sr, sg, sb, k, cr, cg, cb, glow, fr, fg, fb, x0, y0, z0;
     .reg .pred hit, p, vis, f1;
@@ -1637,7 +1626,7 @@ PARTICLE: {
     // only what `collect` left in a list, or what a mirror showed in the picture before
     CP(a, P_DUST)  mad.wide.u32 a, i, 64, a;  ld.global.u32 id, [a+60];  mul.lo.u32 tu, id, 0x9E3779B1;  shr.u32 tu, tu, 13;  CP(m, P_DUSTM)  mad.wide.u32 m, tu, 4, m;  ld.global.u32 w1, [m+8388608];
     CP(a, P_DUSTS)  mad.wide.u32 a, i, 64, a;  ld.global.u32 tu, [a+52];  CU(w0, P_FRAME)  not.b32 w0, w0;  add.u32 w2, w0, 1;  setp.ne.u32 p, tu, w0;  setp.ne.and.u32 p, w1, w2, p;  @p ret;
-    CP(as, P_AS)  CP(am, P_MOVERS)
+    CP(as, P_AS)  CP(am, P_MOVERS)  MOVING(mov.u32 crowd, 32;)
     CP(a, P_DUST)  mad.wide.u32 a, i, 64, a;  ld.global.v4.f32 {x0, y0, z0, r0}, [a];  ld.global.v4.f32 {cr, cg, cb, r0}, [a+32];  ld.global.f32 glow, [a+48];  ld.global.u32 id, [a+60];
     CU(rng, P_FRAME)  mad.lo.u32 rng, rng, 747796405, 2891336453;  xor.b32 rng, rng, i;  RNDU(tu)  mov.u32 rng, tu;
     // what it saw before
@@ -1717,7 +1706,7 @@ ENTRY(cast)
     .reg .pred hit, p, vis;
     mov.f32 nx, 0.0;  mov.f32 ny, 0.0;  mov.f32 nz, 0.0;  mov.f32 snx, 0.0;  mov.f32 sny, 0.0;  mov.f32 snz, 0.0;  mov.u32 trimat, 0;  mov.u32 num, 0;  mov.u32 leaves, 0;  mov.f32 th, 0.0;  mov.f32 gsr, 0.0;  mov.f32 gsg, 0.0;  mov.f32 gsb, 0.0;
     INDEX(px, py)
-    CP(as, P_AS)  mov.u64 am, 0;  CP(h, P_LENS)  ld.global.u64 to, [h+32];  mad.lo.u32 tu, py, LATTICE, px;  mad.wide.u32 to, tu, 32, to;
+    CP(as, P_AS)  mov.u64 am, 0;  MOVING(.reg .u32 crowd;  mov.u32 crowd, 0;)  CP(h, P_LENS)  ld.global.u64 to, [h+32];  mad.lo.u32 tu, py, LATTICE, px;  mad.wide.u32 to, tu, 32, to;
     mov.u32 tu, 0;  st.global.u32 [to+12], tu;
     ld.global.u32 tu, [h+4];  mad.wide.u32 a, tu, 32, h;  ld.global.v4.f32 {cx, cy, cz, R}, [a+64];
     CV3(ax, ay, az, P_SUNA)  CV3(bx, by, bz, P_SUNB)  CV3(wx, wy, wz, P_SUN)

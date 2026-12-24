@@ -510,6 +510,7 @@ fn render(c: *Context, camera: *const Camera, settings: *const Settings, stats: 
     try c.g.push();
     defer c.g.pop();
     try c.world.gatherLenses();
+    try c.world.join();
     try c.r.begin(&c.world, camera, settings);
     const s = try c.r.finish();
     if (stats) |x| x.* = s;
@@ -522,6 +523,7 @@ fn begin(c: *Context, camera: *const Camera, settings: *const Settings) !void {
     try c.g.push();
     defer c.g.pop();
     try c.world.gatherLenses();
+    try c.world.join();
     try c.r.begin(&c.world, camera, settings);
 }
 /// stream: CUstream desselben Kontexts
@@ -545,6 +547,7 @@ fn reference(c: *Context, camera: *const Camera, settings: *const Settings, fram
     try checkCommitted(c);
     try c.g.push();
     defer c.g.pop();
+    try c.world.join();
     try c.r.reference(&c.world, camera, settings, frames);
 }
 

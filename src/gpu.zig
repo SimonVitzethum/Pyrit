@@ -92,8 +92,8 @@ pub const Params = extern struct {
     field_lists: Ptr = 0,
     field_kinds: Ptr = 0,
     field_shapes: Ptr = 0,
-    movers: u64 = 0, // Bewegtes hat eine eigene Szene
-    mover_instances: Ptr = 0,
+    movers: u64 = 0, // nicht 0: es bewegt sich etwas
+    mover_base: u64 = 0, // erste Instanz davon
     mover_motion: Ptr = 0, // je Instanz, wo ihre Punkte im vorigen Bild waren (world.Motion)
     mover_pixels: Ptr = 0, // 2 x je Pixel, was sich dort bewegt (Instanz + 1; dieses und voriges Bild), dann die Orte von vorher
     dust: Ptr = 0, // Teilchen, die nahen zuerst (dust.zig)
@@ -172,6 +172,7 @@ pub const Gpu = struct {
     stream: cuda.CUstream = null,
     optix_context: optix.DeviceContext = null,
     module: optix.Module = null,
+    rivals: Rivals = .{},
     round_modules: [2][2]optix.Module = @splat(@splat(null)), // Schnitt mit Kugeln und runden Strecken; ohne, mit Teilchen
     field_modules: [2]optix.Module = @splat(null),
     groups: [7]optix.ProgramGroup = @splat(null), // Strahlenkernel, Fehlschuss, Treffer je Art
@@ -518,6 +519,7 @@ pub const Gpu = struct {
         }
         try g.build(ray_kernels[kernel], kernel & 8 != 0);
         g.kernel = kernel;
+        g.rivals.load(g);
     }
 
     fn build(g: *Gpu, source: []const u8, dusty: bool) Error!void {
@@ -589,9 +591,68 @@ pub const Gpu = struct {
         };
     }
 
+    /// Vergleicht Kernel im laufenden Betrieb: PYRIT_COMPARE nennt Ordner (mit : getrennt) mit anderen
+    /// Fassungen von raysN.ptx und image.ptx. Alle 16 Bilder kommt die nächste dran, so trifft Takt, Wärme und
+    /// Inhalt alle gleich; nach je 700 Bildern stehen die Mittel auf stderr.
+    const Rivals = struct {
+        const most = 6;
+        const Fields = struct { optix.Pipeline, [7]optix.ProgramGroup, optix.Module, Ptr, optix.ShaderBindingTable };
+        rays: [most]?Fields = @splat(null),
+        images: [most]?[program_count]cuda.CUfunction = @splat(null),
+        count: usize = 0,
+        seen: usize = 0,
+        sums: [most + 1][3]f64 = @splat(@splat(0)),
+
+        fn fetch(folder: []const u8, name: []const u8) ?[]u8 {
+            var path: [512]u8 = undefined;
+            const f = std.c.fopen((std.fmt.bufPrintSentinel(&path, "{s}/{s}", .{ folder, name }, 0) catch return null).ptr, "rb") orelse return null;
+            defer _ = std.c.fclose(f);
+            const out = gpa.alloc(u8, 8 << 20) catch return null;
+            const n = std.c.fread(out.ptr, 1, out.len, f);
+            return gpa.realloc(out, n) catch out;
+        }
+        fn load(v: *Rivals, g: *Gpu) void {
+            const list = std.mem.span(std.c.getenv("PYRIT_COMPARE") orelse return);
+            v.* = .{};
+            var it = std.mem.splitScalar(u8, list, ':');
+            while (it.next()) |folder| {
+                if (v.count == most) break;
+                var name: [32]u8 = undefined;
+                if (fetch(folder, std.fmt.bufPrint(&name, "rays{d}.ptx", .{g.kernel}) catch unreachable)) |source| {
+                    const mine = Fields{ g.pipeline, g.groups, g.module, g.sbt_memory, g.sbt };
+                    if (g.build(source, g.kernel & 8 != 0)) v.rays[v.count] = .{ g.pipeline, g.groups, g.module, g.sbt_memory, g.sbt } else |_| std.debug.print("Vergleich: {s}: {s}\n", .{ folder, std.mem.sliceTo(&message, 0) });
+                    g.pipeline, g.groups, g.module, g.sbt_memory, g.sbt = mine;
+                }
+                if (fetch(folder, "image.ptx")) |source| {
+                    const mine = .{ g.image_module, g.kernels };
+                    if (g.loadImage(source)) v.images[v.count] = g.kernels else |_| std.debug.print("Vergleich: {s}: {s}\n", .{ folder, std.mem.sliceTo(&message, 0) });
+                    g.image_module, g.kernels = mine;
+                }
+                v.count += 1;
+            }
+            std.debug.print("Vergleich: {d} Fassungen für Kernel {d}\n", .{ v.count, g.kernel });
+        }
+        fn turn(v: *const Rivals, picture: usize) usize {
+            return picture / 16 % (v.count + 1);
+        }
+        fn note(v: *Rivals, picture: usize, t: [2]f32) void {
+            if (v.count == 0 or picture % 16 < 3) return;
+            const x = &v.sums[v.turn(picture)];
+            x.* = .{ x[0] + t[0], x[1] + t[1], x[2] + 1 };
+            v.seen += 1;
+            if (v.seen < 700) return;
+            v.seen = 0;
+            for (v.sums[0 .. v.count + 1], 0..) |a, i| std.debug.print("Vergleich {d}: Strahlen {d:.3} ms, Bild {d:.3} ms\n", .{ i, a[0] / a[2], a[1] / a[2] });
+            v.sums = @splat(@splat(0));
+        }
+    };
+
     /// Durchläufe ohne Strahlen sind gewöhnliche CUDA-Kernel
     fn loadKernels(g: *Gpu) Error!void {
-        const ptx = exact(@embedFile("image_ptx")) catch return noRoom();
+        try g.loadImage(@embedFile("image_ptx"));
+    }
+    fn loadImage(g: *Gpu, source: []const u8) Error!void {
+        const ptx = exact(source) catch return noRoom();
         defer gpa.free(ptx);
         var log: [4096]u8 = @splat(0);
         const options = [_]c_int{ cuda.jit_error_log_buffer, cuda.jit_error_log_buffer_size };
@@ -611,10 +672,13 @@ pub const Gpu = struct {
         g.ring_mark = g.ring_head;
         g.busy = true;
         try g.check(g.cu.cuEventRecord(g.events[0], g.stream));
+        const turn = g.rivals.turn(g.picture);
+        const rival = if (turn != 0) g.rivals.rays[turn - 1] else null;
+        const kernels = if (turn != 0) g.rivals.images[turn - 1] orelse g.kernels else g.kernels;
         for (passes) |p| {
             if (p.program == .render) {
                 try g.write(g.params, std.mem.asBytes(&p.params));
-                try g.checkOx(g.ox.ft.optixLaunch(g.pipeline, g.stream, g.params, @sizeOf(Params), &g.sbt, p.width, p.height, 1), "");
+                try g.checkOx(g.ox.ft.optixLaunch(if (rival) |x| x[0] else g.pipeline, g.stream, g.params, @sizeOf(Params), if (rival) |*x| &x[4] else &g.sbt, p.width, p.height, 1), "");
             } else if (p.program == .cast) {
                 try g.write(g.params, std.mem.asBytes(&p.params));
                 var sbt = g.sbt;
@@ -623,7 +687,7 @@ pub const Gpu = struct {
             } else {
                 const Arguments = extern struct { params: Params align(16), size: [4]u32 };
                 const arguments = Arguments{ .params = p.params, .size = .{ p.width, p.height, 0, 0 } };
-                try g.check(g.cu.cuLaunchKernel(g.kernels[@backingInt(p.program)], (p.width + 7) / 8, (p.height + 7) / 8, 1, 8, 8, 1, 0, g.stream, &.{&arguments}, null));
+                try g.check(g.cu.cuLaunchKernel(kernels[@backingInt(p.program)], (p.width + 7) / 8, (p.height + 7) / 8, 1, 8, 8, 1, 0, g.stream, &.{&arguments}, null));
             }
             if (p.program == .render) try g.check(g.cu.cuEventRecord(g.events[1], g.stream));
         }
@@ -648,6 +712,7 @@ pub const Gpu = struct {
         g.bury(!g.busy);
         var t: [2]f32 = undefined;
         for (&t, 0..) |*x, i| try g.check(g.cu.cuEventElapsedTime(x, g.events[i], g.events[i + 1]));
+        g.rivals.note(g.picture, t);
         return t;
     }
 
