@@ -3,7 +3,9 @@
 // and for cells that are not full 4^3 parts and their 4^3 voxels. Every level is the same walk with
 // a quarter of the step.
 //
-// Reports t, the axis of the face and the material (12 bits, 0: ask the DAG) with the number of the cell.
+// Cells with slanted or round faces bring their triangles, listed for each of the 4^3 parts.
+//
+// Reports t, the axis of the face (or bit 31 and its normal, octahedral, 2 x 15 bits) and the material (12 bits, 0: ask the DAG) with the number of the cell.
 .version 8.0
 .target sm_80
 .address_size 64
@@ -64,7 +66,8 @@
     .reg .s32 upx, upy, upz, sx, sy, sz;
     .reg .pred p, sub;
     .reg .u32 place, u0;
-    .reg .f32 pixel, limit;
+    .reg .f32 pixel, limit, start;
+    .reg .u64 exact;
     LEVEL(A) LEVEL(B) LEVEL(C) LEVEL(D)
     call (prim), _optix_read_primitive_idx, ();
     call (inst), _optix_read_instance_id, ();
@@ -80,7 +83,7 @@
     setp.eq.f32 p, v, n1;  selp.b32 axis, 1, axis, p;  setp.eq.f32 p, v, n0;  selp.b32 axis, 0, axis, p;
     call (t), _optix_get_ray_tmin, ();  max.f32 t, t, v;
     call (tmax), _optix_get_ray_tmax, ();
-    min.f32 u, f0, f1;  min.f32 u, u, f2;  min.f32 tmax, u, tmax;  setp.ge.f32 p, t, tmax;  @p ret;
+    min.f32 u, f0, f1;  min.f32 u, u, f2;  min.f32 tmax, u, tmax;  setp.ge.f32 p, t, tmax;  @p ret;  mov.f32 start, t;
     mov.f32 u, 0.0;  FROM_EYE(x, 0, u) FROM_EYE(y, 4, u) FROM_EYE(z, 8, u)
     sqrt.approx.f32 u, u;  ld.const.f32 pixel, [params+P_EYE+12];  mul.f32 pixel, pixel, u;
     ld.global.u32 first, [a+4];  ld.global.u32 list, [a+8];
@@ -105,7 +108,8 @@ KNOWN:
     ld.const.u64 a, [params+P_KINDS];  mad.wide.u32 b, ref, 16, a;  cvt.u64.u32 a, side;  add.u64 b, b, a;
     ld.global.v2.u32 {kind, shape}, [b];
     setp.eq.u32 p, shape, 0xffffffff;  @p bra HIT;
-    ld.const.u64 a, [params+P_SHAPES];  mad.wide.u32 a, shape, 528, a;
+    ld.const.u64 a, [params+P_SHAPES];  mad.wide.u32 a, shape, 536, a;
+    ld.global.u64 exact, [a+528];  setp.ne.u64 p, exact, 0;  setp.lt.and.f32 p, pixel, 1.0, p;  @p bra TRIANGLES;
     // What is smaller than a pixel need not be walked: it is there or not, as often as it covers something.
     // Only where one material is all there can be.
     setp.gt.f32 sub, pixel, 0.175;  and.b32 u0, kind, 4095;  setp.ne.and.u32 sub, u0, 0, sub;  @!sub bra EXACT;
@@ -136,6 +140,60 @@ VOXEL:
 HIT:
     { .reg .u32 one, r_;  mov.u32 one, 1;  call (r_), _optix_report_intersection_2, (t, one, axis, kind); }
     ret;
+TRIANGLES:
+    ld.global.u64 mc, [exact];
+    DESCEND(B, C, 1.0)
+    ENTER(C, 0.25, 4.0, 3)
+FACETS:
+    INDEX(C, i)
+    THERE(mc, i, FACETS_NEXT)
+    {
+        .reg .f32 px, py, pz, ax, ay, az, ux, uy, uz, vx, vy, vz, qx, qy, qz, hx, hy, hz, det, bu, bv, tt, low, best, nx, ny, nz;
+        .reg .u32 word, count, mat, no, found, code;  .reg .u64 of, tri, hit;  .reg .pred q;
+        mad.wide.u32 of, i, 4, exact;  ld.global.u32 word, [of+8];  and.b32 count, word, 4095;  shr.u32 word, word, 12;  mad.wide.u32 of, word, 2, exact;
+        // from where the ray enters the part: far away the numbers would be too coarse
+        fma.rn.f32 px, dx, t, oxC;  fma.rn.f32 py, dy, t, oyC;  fma.rn.f32 pz, dz, t, ozC;
+        min.f32 best, txC, tyC;  min.f32 best, best, tzC;  sub.f32 best, best, t;  add.f32 best, best, 1e-3;
+        setp.gt.f32 q, t, start;  selp.f32 low, -1e-3, 0.0, q;  mov.u32 found, 0;  mov.u64 hit, 0;  mov.f32 ux, 0.0;  mov.f32 uy, 0.0;
+        mov.u32 mat, 0;
+      FACET:
+        ld.global.u16 no, [of];  add.u64 of, of, 2;  sub.u32 count, count, 1;  mad.wide.u32 tri, no, 96, exact;
+        { .reg .f32 e1x, e1y, e1z, e2x, e2y, e2z, w_;  .reg .f32 m_;
+          ld.global.v4.f32 {ax, ay, az, w_}, [tri+272];  ld.global.v4.f32 {e1x, e1y, e1z, m_}, [tri+288];  ld.global.v4.f32 {e2x, e2y, e2z, m_}, [tri+304];
+          mul.f32 hx, dy, e2z;  neg.f32 m_, dz;  fma.rn.f32 hx, m_, e2y, hx;  mul.f32 hy, dz, e2x;  neg.f32 m_, dx;  fma.rn.f32 hy, m_, e2z, hy;
+          mul.f32 hz, dx, e2y;  neg.f32 m_, dy;  fma.rn.f32 hz, m_, e2x, hz;
+          mul.f32 det, e1x, hx;  fma.rn.f32 det, e1y, hy, det;  fma.rn.f32 det, e1z, hz, det;
+          abs.f32 m_, det;  setp.lt.f32 q, m_, 1e-10;  @q bra FACET_NEXT;  rcp.approx.f32 det, det;
+          sub.f32 vx, px, ax;  sub.f32 vy, py, ay;  sub.f32 vz, pz, az;
+          mul.f32 bu, vx, hx;  fma.rn.f32 bu, vy, hy, bu;  fma.rn.f32 bu, vz, hz, bu;  mul.f32 bu, bu, det;
+          setp.lt.f32 q, bu, -1e-3;  @q bra FACET_NEXT;
+          mul.f32 qx, vy, e1z;  neg.f32 m_, vz;  fma.rn.f32 qx, m_, e1y, qx;  mul.f32 qy, vz, e1x;  neg.f32 m_, vx;  fma.rn.f32 qy, m_, e1z, qy;
+          mul.f32 qz, vx, e1y;  neg.f32 m_, vy;  fma.rn.f32 qz, m_, e1x, qz;
+          mul.f32 bv, dx, qx;  fma.rn.f32 bv, dy, qy, bv;  fma.rn.f32 bv, dz, qz, bv;  mul.f32 bv, bv, det;
+          setp.lt.f32 q, bv, -1e-3;  @q bra FACET_NEXT;  add.f32 m_, bu, bv;  setp.gt.f32 q, m_, 1.001;  @q bra FACET_NEXT;
+          mul.f32 tt, e2x, qx;  fma.rn.f32 tt, e2y, qy, tt;  fma.rn.f32 tt, e2z, qz, tt;  mul.f32 tt, tt, det;
+          setp.lt.f32 q, tt, low;  @q bra FACET_NEXT;  setp.gt.f32 q, tt, best;  @q bra FACET_NEXT;
+          mov.f32 best, tt;  mov.f32 ux, bu;  mov.f32 uy, bv;  mov.u64 hit, tri;  mov.b32 mat, w_;  mov.u32 found, 1; }
+      FACET_NEXT:
+        setp.ne.u32 q, count, 0;  @q bra FACET;
+        setp.eq.u32 q, found, 0;  @q bra FACETS_NEXT;
+        add.f32 t, t, best;  max.f32 t, t, start;
+        { .reg .f32 m_, k_;  .reg .u32 a_, b_;
+          ld.global.v4.f32 {nx, ny, nz, m_}, [hit+320];
+          ld.global.v4.f32 {hx, hy, hz, m_}, [hit+336];  fma.rn.f32 nx, hx, ux, nx;  fma.rn.f32 ny, hy, ux, ny;  fma.rn.f32 nz, hz, ux, nz;
+          ld.global.v4.f32 {hx, hy, hz, m_}, [hit+352];  fma.rn.f32 nx, hx, uy, nx;  fma.rn.f32 ny, hy, uy, ny;  fma.rn.f32 nz, hz, uy, nz;
+          abs.f32 hx, nx;  abs.f32 hy, ny;  abs.f32 hz, nz;  add.f32 k_, hx, hy;  add.f32 k_, k_, hz;  rcp.approx.f32 k_, k_;
+          mul.f32 nx, nx, k_;  mul.f32 ny, ny, k_;  mul.f32 hx, hx, k_;  mul.f32 hy, hy, k_;
+          sub.f32 hy, 1.0, hy;  copysign.f32 hy, nx, hy;  sub.f32 hx, 1.0, hx;  copysign.f32 hx, ny, hx;
+          setp.lt.f32 q, nz, 0.0;  selp.f32 nx, hy, nx, q;  selp.f32 ny, hx, ny, q;
+          mul.f32 nx, nx, 16383.0;  mul.f32 ny, ny, 16383.0;  cvt.rni.s32.f32 a_, nx;  cvt.rni.s32.f32 b_, ny;
+          and.b32 a_, a_, 0x7fff;  and.b32 b_, b_, 0x7fff;  shl.b32 b_, b_, 15;  or.b32 code, a_, b_;  or.b32 axis, code, 0x80000000; }
+        and.b32 kind, kind, 0xfffff000;  or.b32 kind, kind, mat;
+    }
+    bra HIT;
+FACETS_NEXT:
+    STEP(C, 0.25, 3, CELL_NEXT)
+    bra FACETS;
 VOXEL_NEXT:
     STEP(D, 0.0625, 3, PART_NEXT)
     bra VOXEL;

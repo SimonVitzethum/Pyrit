@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const gpu = @import("gpu.zig");
+const mesher = @import("mesher.zig");
 const Ranges = @import("ranges.zig").Ranges;
 const Allocator = std.mem.Allocator;
 const Gpu = gpu.Gpu;
@@ -152,8 +153,8 @@ const Box = [6]f32;
 pub const Kind = extern struct { what: [2][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 } } };
 pub const full = 0xffffffff;
 /// Was in einer Zelle besetzt ist: 4^3 Teile, dann je Teil seine 4^3 Voxel; zuletzt, welchen Anteil
-/// sie je Achse gesehen verdeckt (je 8 Bit)
-pub const Shape = [66]u64;
+/// sie je Achse gesehen verdeckt (je 8 Bit), und wo ihre echten Flächen liegen (`exact`, 0: sie ist aus Voxeln)
+pub const Shape = [67]u64;
 pub fn shapeOf(v: *const [4096]u16) Shape {
     var out: Shape = @splat(0);
     for (0..64) |k| {
@@ -172,6 +173,72 @@ pub fn shapeOf(v: *const [4096]u16) Shape {
         out[65] |= @as(u64, @min(n, 255)) << @intCast(8 * axis);
     }
     return out;
+}
+/// Echte Flächen einer Form, damit Schräges und Rundes auch im Feld keine Stufen hat. Zuerst
+/// dieser Kopf, dann die Dreiecke, dann für jedes 4^3-Teil die Nummern derer, die es berühren.
+const Exact = extern struct { mask: u64 = 0, parts: [64]u32 = @splat(0), pad: u64 = 0 };
+const Facet = extern struct { at: [3]f32, material: u32, u: [4]f32, v: [4]f32, normal: [4]f32, du: [4]f32, dv: [4]f32 };
+/// null, wenn Voxel die Form schon genau treffen, von dieser Hälfte nichts da ist oder es zu viel wäre
+pub fn exact(gpa: Allocator, m: *const mesher.Mesh, clear: []const bool, side: bool) Allocator.Error!?[]align(8) u8 {
+    if (m.points.items.len != 0) return null;
+    const slanted = look: for (m.triangles.items) |t| {
+        const flat = for (0..3) |a| {
+            if (t[0][a] == t[1][a] and t[0][a] == t[2][a]) break true;
+        } else false;
+        if (!flat) break true;
+        for (t) |q| for (q) |x| {
+            if (@abs(x * 16 - @round(x * 16)) > 1e-3) break :look true;
+        };
+    } else false;
+    if (!slanted) return null;
+    var facets: std.ArrayList(Facet) = .empty;
+    defer facets.deinit(gpa);
+    var lists: [64]std.ArrayList(u16) = @splat(.empty);
+    defer for (&lists) |*l| l.deinit(gpa);
+    var head = Exact{};
+    for (m.triangles.items, m.attributes.items, 0..) |t, a, i| {
+        if (clear[a.material] != side) continue;
+        const V = @Vector(3, f32);
+        const p = [3]V{ t[0], t[1], t[2] };
+        const u = p[1] - p[0];
+        const v = p[2] - p[0];
+        const c = V{ u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0] };
+        const long = @sqrt(@reduce(.Add, c * c));
+        if (!(long > 1e-12)) continue;
+        const flat = c / @as(V, @splat(long));
+        var n: [3]V = @splat(flat);
+        if (m.smooth.items.len != 0) for (&n, m.smooth.items[i]) |*q, x| {
+            q.* = mesher.unpackNormal(x);
+        };
+        if (facets.items.len == std.math.maxInt(u16)) return null;
+        for (0..64) |k| {
+            const lo = V{ @floatFromInt(k & 3), @floatFromInt(k >> 2 & 3), @floatFromInt(k >> 4) } * @as(V, @splat(0.25)) - @as(V, @splat(2e-3));
+            const hi = lo + @as(V, @splat(0.254));
+            if (@reduce(.Or, @max(p[0], p[1], p[2]) < lo) or @reduce(.Or, @min(p[0], p[1], p[2]) > hi)) continue;
+            const middle = (lo + hi) * @as(V, @splat(0.5)) - p[0];
+            if (@abs(@reduce(.Add, middle * flat)) > 0.127 * @reduce(.Add, @abs(flat))) continue;
+            try lists[k].append(gpa, @intCast(facets.items.len));
+            head.mask |= @as(u64, 1) << @intCast(k);
+        }
+        try facets.append(gpa, .{ .at = p[0], .material = a.material, .u = four(u), .v = four(v), .normal = four(n[0]), .du = four(n[1] - n[0]), .dv = four(n[2] - n[0]) });
+    }
+    if (facets.items.len == 0) return null;
+    var at = (@sizeOf(Exact) + facets.items.len * @sizeOf(Facet)) / 2;
+    for (&lists, &head.parts) |l, *q| {
+        if (l.items.len > 4095 or at >= 1 << 20) return null;
+        q.* = @intCast(at << 12 | l.items.len);
+        at += l.items.len;
+    }
+    const out = try gpa.alignedAlloc(u8, .@"8", std.mem.alignForward(usize, at * 2, 16));
+    @memset(out, 0);
+    var to: usize = 0;
+    put(out, &to, std.mem.asBytes(&head));
+    put(out, &to, std.mem.sliceAsBytes(facets.items));
+    for (&lists) |l| put(out, &to, std.mem.sliceAsBytes(l.items));
+    return out;
+}
+fn four(v: @Vector(3, f32)) [4]f32 {
+    return .{ v[0], v[1], v[2], 0 };
 }
 /// Kleinste und größte besetzte Stelle je Achse
 fn bounds(mask: u64) [2][3]u32 {
@@ -215,6 +282,10 @@ pub const Field = struct {
     lists_gpu: gpu.Growing = .{ .most = 8 << 30 },
     kinds_gpu: gpu.Ptr = 0,
     shapes_gpu: gpu.Ptr = 0,
+    exacts: std.AutoHashMapUnmanaged(u64, gpu.Ptr) = .empty, // Zelle * 2 + Hälfte
+    exact_blocks: std.ArrayList(gpu.Ptr) = .empty,
+    exact_end: gpu.Ptr = 0,
+    exact_left: usize = 0, // Platz am Ende des letzten Blocks
     /// Abgelöst, aber bis zum Umschalten noch zu sehen
     old: std.ArrayList(struct { of: enum { records, bricks, lists }, range: Ranges.Range }) = .empty,
     old_accels: std.ArrayList(gpu.Accel) = .empty,
@@ -234,12 +305,40 @@ pub const Field = struct {
         for ([_]*gpu.Growing{ &f.records_gpu, &f.masks_gpu, &f.refs_gpu, &f.lists_gpu }) |b| b.deinit(f.g);
         f.g.free(&f.kinds_gpu);
         f.g.free(&f.shapes_gpu);
+        for (f.exact_blocks.items) |*b| f.g.free(b);
+        f.exact_blocks.deinit(f.gpa);
+        f.exacts.deinit(f.gpa);
         for ([_]*Ranges{ &f.records, &f.bricks, &f.lists }) |r| r.free.deinit(f.gpa);
         f.numbers.deinit(f.gpa);
         f.old.deinit(f.gpa);
         f.old_accels.deinit(f.gpa);
         f.gpa.free(f.tiles);
         f.* = undefined;
+    }
+
+    /// Legt die echten Flächen einer Zelle auf die GPU, jede nur einmal
+    pub fn putExact(f: *Field, cell: u32, m: *const mesher.Mesh, clear: []const bool, side: usize) Error!gpu.Ptr {
+        const e = try f.exacts.getOrPut(f.gpa, @as(u64, cell) * 2 + side);
+        if (e.found_existing) return e.value_ptr.*;
+        e.value_ptr.* = 0;
+        errdefer _ = f.exacts.remove(@as(u64, cell) * 2 + side);
+        const data = try exact(f.gpa, m, clear, side == 1) orelse return 0;
+        defer f.gpa.free(data);
+        const block = 1 << 20;
+        var to: gpu.Ptr = undefined;
+        if (data.len > f.exact_left) {
+            try f.exact_blocks.ensureUnusedCapacity(f.gpa, 1);
+            const n = @max(block, data.len);
+            to = try f.g.alloc(n);
+            f.exact_blocks.appendAssumeCapacity(to);
+            f.exact_end = to + n;
+            f.exact_left = n;
+        }
+        to = f.exact_end - f.exact_left;
+        f.exact_left -= data.len;
+        try f.g.write(to, data);
+        f.exacts.putAssumeCapacity(@as(u64, cell) * 2 + side, to);
+        return to;
     }
 
     pub fn bytes(f: *const Field) usize {

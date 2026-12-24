@@ -36,6 +36,8 @@ const spare_section = 16;
 const spare_scene = 256;
 /// Fertige Dreiecke zeigen kostet einen Neubau der Szene: höchstens jede so vielte Millisekunde geht dafür drauf
 const show_share = 60;
+/// So viele Abschnitte liegen gefüllt bereit, bevor ihre Netze entstehen: genug, dass die Nachbarn meist schon da sind
+const ahead = 1024;
 /// Das Anpassen lässt Hüllen wachsen, wenn Plätze wandern; sehr viel schlechter als ein
 /// Neubau wird die Struktur, wenn sie quer durch die Welt springen. Ab dieser Summe wird
 /// neu gebaut: ein neu vergebener Platz zählt `stray_slot`, eine bewegte Instanz 1.
@@ -254,6 +256,7 @@ pub const World = struct {
     editing: bool = false,
     edits: usize = 0, // so viele Abschnitte sind seit dem letzten Übernehmen sichtbar anders
     quiet: bool = false, // was gerade geändert wird, war und bleibt verborgen
+    near_eye: [3]f32 = @splat(0), // darum liegt der Ausschnitt; das Nächste entsteht zuerst
     near_shown: f64 = 0, // wann zuletzt etwas davon sichtbar wurde
     near_box: [2][2]f32 = .{ .{ 1e9, -1e9 }, .{ 1e9, -1e9 } }, // x und z: darin ist alles als Dreiecke da
 
@@ -1191,6 +1194,7 @@ pub const World = struct {
             var v: dagm.Voxels = @splat(0);
             if (q[0] >> 12 != 0) w.dag.readCell(w.nodes.items[q[0] >> 12], &v);
             shapes[q[1]] = fieldm.shapeOf(&v);
+            if (i != 0) shapes[q[1]][66] = try w.exactShape(&f, cells[i - 1], side);
         };
         f.shapes_gpu = try w.g.alloc(shapes.len * @sizeOf(fieldm.Shape));
         try w.g.write(f.shapes_gpu, std.mem.sliceAsBytes(shapes));
@@ -1208,11 +1212,18 @@ pub const World = struct {
             q[1] = @intCast(2 * k + side);
             var v: dagm.Voxels = @splat(0);
             if (q[0] >> 12 != 0) w.dag.readCell(w.nodes.items[q[0] >> 12], &v);
-            try w.g.write(f.shapes_gpu + q[1] * @sizeOf(fieldm.Shape), std.mem.asBytes(&fieldm.shapeOf(&v)));
+            var shape = fieldm.shapeOf(&v);
+            shape[66] = try w.exactShape(f, cell_handle, side);
+            try w.g.write(f.shapes_gpu + q[1] * @sizeOf(fieldm.Shape), std.mem.asBytes(&shape));
         }
         try w.g.write(f.kinds_gpu + k * @sizeOf(fieldm.Kind), std.mem.asBytes(&kind));
         f.handles[k] = cell_handle;
         if (f.filler == 0 and kind.what[0][1] == fieldm.full) f.filler = cell_handle;
+    }
+    fn exactShape(w: *World, f: *fieldm.Field, cell_handle: u32, side: usize) Error!gpu.Ptr {
+        if (cell_handle == 0) return 0;
+        const c = w.cells.getPtr(w.handles.items[cell_handle]) orelse return 0;
+        return if (c.shape == 0) 0 else f.putExact(cell_handle, &w.shapes.items[c.shape - 1].mesh, &w.clear, side);
     }
     fn fieldKind(w: *World, f: *fieldm.Field, cell_handle: u32) Error!fieldm.Kind {
         var out = fieldm.Kind{};
@@ -1329,6 +1340,7 @@ pub const World = struct {
     pub fn follow(w: *World, eye: [3]f32, ms: f64, out: *Changed) Error!bool {
         const f = if (w.field) |*f| f else return invalid("es gibt kein Feld", .{});
         const end = now() + ms;
+        w.near_eye = eye;
         const before = .{ w.instances_dirty.items.len, w.nodes_dirty.items.len };
         defer w.setAside(before[0], before[1]) catch {
             w.nodes_all = true; // dann eben alles zusammen
@@ -1379,21 +1391,16 @@ pub const World = struct {
                 };
                 // das Nächste zuletzt: von hinten geht es los
                 const Order = struct {
-                    eye: [3]f32,
-                    fn d(q: @This(), s_: [3]i32) f32 {
-                        const dx = @as(f32, @floatFromInt(s_[0] * 16 + 8)) - q.eye[0];
-                        const dz = @as(f32, @floatFromInt(s_[2] * 16 + 8)) - q.eye[2];
-                        return dx * dx + dz * dz;
-                    }
+                    w: *const World,
                     fn more(q: @This(), a: [3]i32, b: [3]i32) bool {
-                        return q.d(a) > q.d(b);
+                        return q.w.tileDistance(a) > q.w.tileDistance(b);
                     }
                 };
-                std.mem.sort([3]i32, w.near_queue.items, Order{ .eye = eye }, Order.more);
+                std.mem.sort([3]i32, w.near_queue.items, Order{ .w = w }, Order.more);
                 w.near_pending = true;
             }
         }
-        while (w.near_queue.items.len != 0 and now() < end) {
+        while (w.near_queue.items.len != 0 and w.dirty.items.len < ahead and now() < end) {
             const s = w.near_queue.items[w.near_queue.items.len - 1];
             try w.fillSection(s);
             w.near_queue.items.len -= 1;
@@ -1599,7 +1606,10 @@ pub const World = struct {
             if (edited <= most_direct) while (w.dirty.items.len > n and now() < until) try w.rebuild(until, n);
             try w.hideOld();
             w.edits = 0;
-        } else try w.rebuild(end, 0);
+        } else {
+            if (w.following and ms != null) w.nearestLast();
+            try w.rebuild(end, 0);
+        }
         out.stats.sections -= @intCast(w.dirty.items.len);
         if (w.dirty.items.len == 0 or direct) try w.buildDistant(end);
         out.stats.waiting = @intCast(w.dirty.items.len + w.near_queue.items.len + w.restless.items.len + w.distant_queue.items.len - w.distant_done);
@@ -2030,6 +2040,53 @@ pub const World = struct {
             }
             w.dirty.shrinkRetainingCapacity(i);
         }
+    }
+
+    /// Holt das Geänderte und dann das Nächste ans Ende von `dirty`: dort fängt `rebuild` an.
+    fn nearestLast(w: *World) void {
+        const list = w.dirty.items;
+        const chunk = 256; // mehr schafft kein Aufruf neben einem Bild
+        if (list.len < 2) return;
+        var count: [64]u32 = @splat(0);
+        for (list) |i| count[w.nearness(i)] += 1;
+        var limit: usize = 0;
+        var sum: usize = count[0];
+        while (sum < @min(chunk, list.len)) {
+            limit += 1;
+            sum += count[limit];
+        }
+        var n = list.len;
+        var k = list.len;
+        while (k > 0) {
+            k -= 1;
+            if (w.nearness(list[k]) > limit) continue;
+            n -= 1;
+            std.mem.swap(u32, &list[k], &list[n]);
+        }
+        std.mem.sort(u32, list[n..], @as(*const World, w), struct {
+            fn more(q: *const World, a: u32, b: u32) bool {
+                return q.nearness(a) > q.nearness(b);
+            }
+        }.more);
+    }
+    /// 0: eben geändert, sonst wächst es mit dem Abstand zur Kamera.
+    fn nearness(w: *const World, index: u32) u6 {
+        if (w.sections[index].edited) return 0;
+        const o = w.originOf(index);
+        return @intFromFloat(@min(63, 1 + w.tileDistance(.{ o[0] >> 4, o[1] >> 4, o[2] >> 4 }) / 8));
+    }
+    /// Waagerechter Abstand der Kachel des Felds, in der ein Abschnitt liegt. Erst wenn alle Netze
+    /// einer Kachel da sind, weicht das Feld dort: deshalb wird eine nach der anderen fertig.
+    fn tileDistance(w: *const World, s: [3]i32) f32 {
+        var d: f32 = 0;
+        for ([2]usize{ 0, 2 }) |a| {
+            const n: i32 = @intCast(fieldm.wide[a] * 16);
+            const from = if (w.field) |*f| f.origin[a] else 0;
+            const middle = from + @divFloor(s[a] * 16 - from, n) * n + @divExact(n, 2);
+            const x = @as(f32, @floatFromInt(middle)) - w.near_eye[a];
+            d += x * x;
+        }
+        return @sqrt(d);
     }
 
     /// Räumt den alten Stand eines Abschnitts ab, vernetzt seine vollen Zellen und merkt

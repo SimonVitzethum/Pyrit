@@ -310,6 +310,10 @@
       call (b0_), _optix_hitobject_get_attribute, (zero_);  call (b1_), _optix_hitobject_get_attribute, (one_); \
       and.b32 trimat, b1_, 0xfff;  shr.u32 num, b1_, 12; \
       setp.eq.u32 q_, b0_, 0;  selp.f32 nx, 1.0, 0.0, q_;  setp.eq.u32 q_, b0_, 1;  selp.f32 ny, 1.0, 0.0, q_;  setp.eq.u32 q_, b0_, 2;  selp.f32 nz, 1.0, 0.0, q_; \
+      setp.le.u32 q_, b0_, 2;  @q_ bra STRAIGHTFACE; \
+      { .reg .s32 iu;  shl.b32 iu, b0_, 17;  shr.s32 iu, iu, 17;  cvt.rn.f32.s32 nx, iu;  shl.b32 iu, b0_, 2;  shr.s32 iu, iu, 17;  cvt.rn.f32.s32 ny, iu; \
+        mul.f32 nx, nx, 6.10388817e-5;  mul.f32 ny, ny, 6.10388817e-5;  OCTFOLD(nx, ny, nz) } \
+    STRAIGHTFACE: \
       mov.f32 snx, nx;  mov.f32 sny, ny;  mov.f32 snz, nz;  BENDING(mov.u32 coarse, 1;)  bra NOROT; } \
   MESH: \
     call (pr), _optix_hitobject_get_primitive_idx, (); \

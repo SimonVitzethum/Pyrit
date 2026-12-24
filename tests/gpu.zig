@@ -64,6 +64,7 @@ fn mismatch(cam: p.Camera) f64 {
 
 pub fn main() !void {
     if (std.c.getenv("NUR")) |_| { // schneller Durchlauf für die Arbeit an Glas und Teilchen
+        if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "feld")) return fieldShapes();
         for ([_]*const fn () anyerror!void{ glass, particles, aura, caustic }) |f| {
             var one: ?*p.Context = null;
             ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &one));
@@ -89,6 +90,7 @@ pub fn main() !void {
     p.pyr_destroy(ctx);
 
     try field();
+    try fieldShapes();
     try beside();
     try travel();
 
@@ -337,6 +339,77 @@ fn field() !void {
     report("Feld wie Netz", off[1][0] < 0.003 and there > 0.3, "höchstens {d:.3} % der Pixel verschieden, {d:.0} % belegt", .{ off[1][0] * 100, there * 100 });
     report("Feld nach Änderung", off[1][2] < 0.003, "höchstens {d:.3} % der Pixel verschieden", .{off[1][2] * 100});
     report("Feld mit Dreiecken davor", off[2][1] < 0.003 and off[2][2] < 0.003 and off[2][3] < 0.003, "höchstens {d:.3} %, gleich nach großer Änderung {d:.3} %, später {d:.3} %", .{ off[2][1] * 100, off[2][2] * 100, off[2][3] * 100 });
+}
+
+/// Schräges und Rundes im Feld: dasselbe Bild wie aus Dreiecken, ohne Stufen
+fn fieldShapes() !void {
+    const gpa = std.heap.c_allocator;
+    const pictures = try gpa.create([2][w * h][4]u8);
+    defer gpa.destroy(pictures);
+    for (pictures, 0..) |*out, mode| {
+        var c: ?*p.Context = null;
+        ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &c));
+        ctx = c.?;
+        defer p.pyr_destroy(ctx);
+        ok(p.pyr_set_sun(ctx, &.{ 0.4, 0.8, 0.3 }, &.{ 3, 3, 3 }));
+        ok(p.pyr_set_environment(ctx, 64, &@as([64 * 64][4]f32, @splat(@splat(0.5)))));
+        ok(p.pyr_set_material(ctx, 1, &.{ .color = .{ 0.7, 0.7, 0.7 } }));
+        ok(p.pyr_set_material(ctx, 2, &.{ .color = .{ 0.9, 0.2, 0.1 } }));
+        var kinds: [3]u32 = undefined;
+        ok(p.pyr_create_cell(ctx, &@as([4096]u16, @splat(1)), &kinds[0]));
+        var soup: std.ArrayList([3]f32) = .empty;
+        defer soup.deinit(gpa);
+        var normal: std.ArrayList([3]f32) = .empty;
+        defer normal.deinit(gpa);
+        try sphere(&normal, null);
+        try sphere(&soup, &.{ 0.45, 0, 0, 0.5, 0, 0.45, 0, 0.5, 0, 0, 0.45, 0.5 });
+        const mats: [1600]u16 = @splat(2);
+        ok(p.pyr_create_shape(ctx, soup.items.ptr, @intCast(soup.items.len), null, normal.items.ptr, @intCast(soup.items.len / 3), &mats, null, &kinds[1]));
+        // eine Rampe von Kante zu Kante: Nachbarn müssen ohne Naht anschließen
+        const ramp = [8][3]f32{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 1, 0.93, 1 }, .{ 0, 0.93, 1 }, .{ 0, 0, 1 }, .{ 1, 0, 1 }, .{ 0, 0, 0 }, .{ 1, 0, 0 } };
+        const order = [_]u32{ 0, 2, 1, 0, 3, 2, 3, 4, 5, 3, 5, 2, 0, 4, 3, 1, 2, 5 };
+        ok(p.pyr_create_shape(ctx, &ramp, 8, &order, null, 6, mats[0..6], null, &kinds[2]));
+        var grid: [64 * 32 * 64]u32 = @splat(0);
+        for (0..64) |z| for (0..64) |x| {
+            grid[x + 64 * 32 * z] = kinds[0];
+            grid[x + 64 * (1 + 32 * z)] = if (z % 8 == 5) kinds[2] else if (x % 3 == 1 and z % 4 == 1) kinds[1] else 0;
+        };
+        if (mode == 0) ok(p.pyr_set_cells(ctx, &.{ 0, 0, 0 }, &.{ 64, 32, 64 }, &grid)) else {
+            ok(p.pyr_open_field(ctx, &.{ 0, 0, 0 }, &.{ 64, 32, 64 }, &kinds, 3));
+            const parts: [4]u8 = .{ 0, 1, 1, 1 };
+            var section: p.Section = undefined;
+            var room: [p.section_bytes]u8 align(8) = undefined;
+            for (0..16) |i| {
+                for (&section, 0..) |*m, q| {
+                    const g = grid[i % 4 * 16 + (q & 15) + 64 * ((q >> 4 & 15) + 32 * (i / 4 * 16 + (q >> 8)))];
+                    m.* = if (g == 0) 0 else for (kinds, 1..) |k, n| {
+                        if (k == g) break @intCast(n);
+                    } else unreachable;
+                }
+                const n = p.pyr_pack_section(&parts, 4, &section, &room);
+                ok(p.pyr_set_sections(ctx, &.{.{ @intCast(i % 4), 0, @intCast(i / 4) }}, &.{if (n == 0) null else &room}, 1, 0));
+            }
+        }
+        ok(p.pyr_commit(ctx, null));
+        const cam = look(.{ 20, 4.5, 12 }, .{ 24, 1, 24 });
+        for (0..24) |_| ok(p.pyr_render(ctx, &cam, &.{ .flags = 0, .glow = 0 }, null));
+        ok(p.pyr_read_image(ctx, @ptrCast(&img), @sizeOf(@TypeOf(img))));
+        @memcpy(std.mem.asBytes(out), std.mem.asBytes(&img)[0..@sizeOf(@TypeOf(out.*))]);
+    }
+    var off: usize = 0;
+    var sum: usize = 0;
+    for (&pictures[0], &pictures[1]) |a, b| {
+        var d: usize = 0;
+        for (a[0..3], b[0..3]) |x, y| d = @max(d, @abs(@as(i32, x) - y));
+        sum += d;
+        off += @intFromBool(d > 24);
+    }
+    if (std.c.getenv("BILDER")) |_| {
+        const file = std.c.fopen("/tmp/claude-1000/feldform.rgba", "w") orelse return;
+        defer _ = std.c.fclose(file);
+        _ = std.c.fwrite(@ptrCast(pictures), 1, @sizeOf(@TypeOf(pictures.*)), file);
+    }
+    report("Schräges und Rundes im Feld wie als Dreiecke", off * 200 < w * h and sum < 3 * w * h, "{d} von {d} Pixeln anders, im Mittel {d:.2}", .{ off, w * h, @as(f32, @floatFromInt(sum)) / (w * h) });
 }
 
 /// Flug über ein Feld, die Dreiecke wandern mit und immer wieder ändert sich etwas, alles neben dem

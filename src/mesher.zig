@@ -64,6 +64,13 @@ pub fn packNormal(n: [3]f32) u32 {
     const q = octahedral(n, 32767);
     return @as(u16, @bitCast(@as(i16, @intCast(q[0])))) | @as(u32, @as(u16, @bitCast(@as(i16, @intCast(q[1]))))) << 16;
 }
+pub fn unpackNormal(x: u32) [3]f32 {
+    const u = @as(f32, @floatFromInt(@as(i16, @bitCast(@as(u16, @truncate(x)))))) / 32767;
+    const v = @as(f32, @floatFromInt(@as(i16, @bitCast(@as(u16, @truncate(x >> 16)))))) / 32767;
+    const w = 1 - @abs(u) - @abs(v);
+    const n: @Vector(3, f32) = if (w < 0) .{ std.math.copysign(1 - @abs(v), u), std.math.copysign(1 - @abs(u), v), w } else .{ u, v, w };
+    return n / @as(@Vector(3, f32), @splat(@sqrt(@reduce(.Add, n * n))));
+}
 fn pack12(n: [3]f32) u24 {
     const q = octahedral(n, 2047);
     return @as(u12, @bitCast(@as(i12, @intCast(q[0])))) | @as(u24, @as(u12, @bitCast(@as(i12, @intCast(q[1]))))) << 12;
