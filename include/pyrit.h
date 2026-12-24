@@ -38,8 +38,9 @@ enum {
     PYR_METAL = 2,            /* tinted mirror */
     PYR_GLASS = 3             /* solid clear body: bends light on the way in and out, mirrors it inside
                                  at flat angles, colours it by the length of the way and so also the
-                                 sunlight behind it. Meshes: closed, corners counterclockwise from
-                                 outside, best with normals. Not for spheres and segments, not in movers */
+                                 sunlight behind it, which curved meshes gather. Meshes: closed, corners
+                                 counterclockwise from outside, best with normals. Not for spheres and
+                                 segments, not in movers */
 };
 
 /* Mean appearance of a material where it is too small for its texture; linear, 0..1 */

@@ -1361,10 +1361,9 @@ fn aura() !void {
     behind.position = .{ 32, 24, 29 };
     const nothing = p.Particle{ .position = .{ 60, 30, 60 }, .size = 0.1 };
     const cases = [_]struct { cam: p.Camera, sun: f32, what: p.Particle }{
-        .{ .cam = down, .sun = 10, .what = nothing }, .{ .cam = down, .sun = 10, .what = black }, .{ .cam = down, .sun = 10, .what = beside_ },
-        .{ .cam = down, .sun = 0, .what = nothing },  .{ .cam = down, .sun = 0, .what = ember },
-        .{ .cam = over, .sun = 0, .what = nothing },  .{ .cam = over, .sun = 0, .what = mirrored },
-        .{ .cam = through, .sun = 0, .what = nothing }, .{ .cam = through, .sun = 0, .what = behind },
+        .{ .cam = down, .sun = 10, .what = nothing }, .{ .cam = down, .sun = 10, .what = black },     .{ .cam = down, .sun = 10, .what = beside_ },
+        .{ .cam = down, .sun = 0, .what = nothing },  .{ .cam = down, .sun = 0, .what = ember },      .{ .cam = over, .sun = 0, .what = nothing },
+        .{ .cam = over, .sun = 0, .what = mirrored }, .{ .cam = through, .sun = 0, .what = nothing }, .{ .cam = through, .sun = 0, .what = behind },
     };
     var got: [cases.len][3]i32 = undefined;
     for (cases, &got) |c, *o| {

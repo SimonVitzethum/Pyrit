@@ -32,10 +32,12 @@ No graphics API: Pyrit talks to CUDA and OptiX in the driver and hands back an i
 - **Tens of thousands of moving bodies** (`pyr_set_movers`), animated by poses. History follows
   every triangle of them, so they stay as sharp as what stands still.
 - **Glass, ice, gems** (`PYR_GLASS`): any closed mesh or voxel body bends, mirrors and absorbs light by
-  its refractive index and colour, and lets tinted sunlight through. Touching bodies act as one.
+  its refractive index and colour, and lets tinted sunlight through. Touching bodies act as one. Curved
+  glass gathers the sun into bright patterns, without noise, and so do the waves above a lake bed.
 - **Particles** (`pyr_set_particles`): up to 262,144 balls, streaks, soft puffs or textured pieces, for
   smoke, fire, sparks, rain, snow and debris. Each is lit with traced rays, edges are exact, and they are
-  drawn over the finished picture, so they never smear.
+  drawn over the finished picture, so they never smear. They cast shadows, also on each other, appear in
+  mirrors, water and glass, and fire lights what is around it.
 - **The CPU need not wait** (`pyr_begin_render`, `pyr_finish_render`): the next frame's edits, movers and
   particles are prepared while the GPU draws.
 - **Lighting:** sun with soft shadow edges, sky from an environment map, point lights
@@ -122,11 +124,11 @@ at a pace of 160 frames per second. Loading takes 4 s, the triangles around the 
 
 | flight | picture, mean | p99 | max | with CPU work, mean | p99 |
 |---|---|---|---|---|---|
-| 40 blocks/s | 5.90 ms (170 FPS) | 9.66 ms | 10.85 ms | 6.22 ms | 10.41 ms |
-| the same with 80 edits | 6.79 ms (147 FPS) | 10.31 ms | 12.06 ms | 7.47 ms | 12.95 ms |
-| 40 blocks/s in the rain, 100 000 drops | 6.70 ms (149 FPS) | 11.05 ms | 11.30 ms | 7.07 ms | 11.92 ms |
-| 40 blocks/s with 20 000 walking animals and monsters | 7.90 ms (127 FPS) | 11.49 ms | 11.72 ms | 8.40 ms | 13.55 ms |
-| 1000 blocks/s, `--near 512` | 9.07 ms (110 FPS) | 15.50 ms | 17.64 ms | 9.47 ms | 16.21 ms |
+| 40 blocks/s | 5.71 ms (175 FPS) | 6.95 ms | 10.5 ms | 6.03 ms | 7.94 ms |
+| the same with 80 edits | 6.42 ms (156 FPS) | 9.93 ms | 11.8 ms | 7.09 ms | 12.20 ms |
+| 40 blocks/s in the rain, 100 000 drops | 6.29 ms (159 FPS) | 7.37 ms | 11.2 ms | 6.98 ms | 9.45 ms |
+| 40 blocks/s with 20 000 walking animals and monsters | 7.70 ms (130 FPS) | 8.40 ms | 11.4 ms | 8.20 ms | 10.53 ms |
+| 1000 blocks/s, `--near 512` | 8.54 ms (117 FPS) | 13.89 ms | 15.9 ms | 8.90 ms | 14.71 ms |
 
 The CPU works while the GPU draws, so parts of the scene are built during a picture and count in its time.
 
@@ -138,24 +140,25 @@ in slices. `--storm` measures them from one place, with a camera that keeps turn
 
 | edit | particles, up to | change the world | commit | frame with everything, mean | p99 |
 |---|---|---|---|---|---|
-| explosion of 4 blocks radius, every 20 frames | 7 758 | 4.4 ms | 1.2 ms | 7.2 ms | 11.4 ms |
-| 10 blocks | 48 259 | 4.1 ms | 1.3 ms | 7.9 ms | 12.2 ms |
-| 20 blocks | 119 939 | 2.6 ms | 1.0 ms | 9.9 ms | 13.5 ms |
-| 50 blocks (half a million blocks) | 119 753 | 7.0 ms | 1.1 ms | 13.5 ms | 20.8 ms |
-| 6 blocks, every frame | 119 927 | 1.5 ms | 1.0 ms | 16.9 ms | 24.7 ms |
-| raising the ground with a brush of 7, every frame | 118 889 | 0.7 ms | 1.5 ms | 13.1 ms | 15.6 ms |
-| new land, 200 sections every frame | 68 832 | 0.1 ms | 0.4 ms | 8.7 ms | 10.2 ms |
+| explosion of 4 blocks radius, every 20 frames | 7 758 | 4.9 ms | 1.1 ms | 8.3 ms | 12.7 ms |
+| 10 blocks | 48 259 | 4.5 ms | 1.2 ms | 9.9 ms | 14.4 ms |
+| 20 blocks | 119 939 | 2.8 ms | 0.9 ms | 13.0 ms | 16.7 ms |
+| 50 blocks (half a million blocks) | 119 709 | 8.3 ms | 1.4 ms | 16.0 ms | 21.7 ms |
+| 6 blocks, every frame | 119 873 | 1.5 ms | 1.0 ms | 16.6 ms | 25.9 ms |
+| raising the ground with a brush of 7, every frame | 117 070 | 1.1 ms | 1.9 ms | 15.6 ms | 32.2 ms |
+| new land, 200 sections every frame | 63 305 | 0.1 ms | 0.4 ms | 10.6 ms | 13.2 ms |
 
 Every explosion throws debris, sparks and smoke. The runs follow each other, so the last two still draw
 what the explosions left in the air.
 "Change the world" includes the application's own work on its blocks.
 
 `--beings 20000` adds the animals and monsters (`bench/minecraft/entities.py data client.jar` makes them, seven
-kinds in 48 poses each). They cost 1.6 to 1.9 ms per picture, 100 000 of them up to 0.35 ms more.
+kinds in 48 poses each). They cost about 2 ms per picture, 100 000 of them up to 0.35 ms more.
 
-Particles, one view with rain, picture time: 6.9 ms without, 7.1 ms with 10 000, 7.2 ms with 100 000,
-7.8 ms with 200 000 drops. Setting 100 000 takes 3 ms on the CPU, beside the picture. What costs is
-area: large soft puffs in front of the eye.
+Particles, one view with rain, picture time: 7.1 ms without, 7.3 ms with 10 000, 7.2 ms with 100 000,
+7.5 ms with 200 000 drops. Setting 100 000 takes 3 ms on the CPU, beside the picture. What costs is
+area: large soft puffs in front of the eye, most of all if they are mirrored. The worst case tried, the
+thousand puffs of an explosion of 12 blocks radius over a lake that fills half the picture, goes up to 19 ms.
 
 Every pixel traces one bounce; further ones come from the light cache.
 
@@ -218,10 +221,11 @@ triangles: 66,295 segments replace 810,680 triangles, 122 MB instead of 137 MB f
 
 ![Glass in Pyrit](docs/glass.png)
 
-Panes, prism, balls, ring and blocks of glass, 160 frames, against Blender Cycles with 512 samples: 3.5 ms
-per frame, mean error 3.5 of 255, SSIM 0.934, brightness +0.4 %. Cycles itself is still noisy in the
-shadows of glass there. Sunlight through glass is an approximation: colour, losses at the surfaces and
-a bright core, but no focused light patterns.
+Panes, prism, balls, ring and blocks of glass, 160 frames, against Blender Cycles with 512 samples: 5.0 ms
+per frame at 80 W, mean error 3.6 of 255, SSIM 0.935, brightness +0.8 %. Cycles itself is still noisy in the
+shadows of glass there and all but misses the focused light, which its paths rarely find. So that part is
+checked against 6 million photons traced on the CPU: behind a glass ball the light on the ground differs by
+4.3 % on average, its sum by 1.3 % (`zig build gpu-test`).
 
 ### Particles
 
@@ -273,6 +277,13 @@ approximated. For small scenes plain rasterising is faster. Reproduce with
 6. **Particles** (`src/dust.zig`): sorted by distance on the CPU, projected into tiles of 32 x 32 pixels,
    dropped where the scene hides them, and only the rest is lit, by one ray to the sky, one to the sun
    and one to a lamp each, averaged over the life of the particle. Then every pixel blends its tile's list.
+   Before the rays start, all are drawn into a map across the sun, which tells everybody how much of it is
+   left. Bent and mirrored rays find them as spheres in a scene of their own: one
+   ray meets all of them in any order and adds them up in four depths, which are laid over one another after.
+7. **Light behind glass** (`src/caustic.zig`): each body of curved glass near the camera has a map across the
+   sun, 512² and six radii wide. A lattice of 384² rays goes from the sun through the body, and each mesh of it
+   spreads its light over the ground its corners have come to. One map per picture is refined, until each
+   has seen 64 points of the sun's disc; they do not depend on the view.
 
 ## Memory limits
 
@@ -298,10 +309,14 @@ Running out of memory must not take the desktop down with it:
 - Textures: seen directly only, light bouncing off or mirrored shows a material's mean colour.
   Relief ends at the outline of a block, it does not cut into it. Rough reflections lag a little
   while the camera moves and end at a roughness of 0.6. Normal maps do not bend the indirect light.
-- Glass: no caustics. Beyond the triangles near the camera it only tints. Glass under water is not seen,
-  and where two colours touch, light takes the colour of the first. Light bouncing around does not enter it.
-- Particles cast no shadows, are not mirrored and are not bent by glass in front of them. Glowing ones do
-  not light the scene; place a point light with them.
+- Glass: focused light comes from the sun only, not from lamps, behind the 16 bodies that look largest, if they
+  are meshes with an instance of their own; it reaches three radii to each side. Light mirrored off the
+  outside is left out. Boxes with parallel faces and glass voxels pass the sun straight on. Beyond the triangles
+  near the camera glass only tints and mirrors the sky. Where two colours touch, light takes the colour of the
+  first. Light bouncing around does not enter it.
+- Particles: shadows are those of the sun, on maps with texels of 1/8 unit and more. Mirrors and glass show the
+  32,768 nearest that are at least 0.05 in size, as balls in the mean colour of their picture. The four
+  strongest groups of glowing ones light the scene.
 - NVIDIA only. The window demo is Wayland only.
 
 The previous renderer (streaming, LOD, DLSS, animation) is in the Git history at

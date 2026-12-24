@@ -212,6 +212,7 @@ pub const build_operation_build: c_uint = 0x2161;
 pub const build_operation_update: c_uint = 0x2162;
 pub const property_type_compacted_size: c_uint = 0x2181;
 pub const geometry_flag_disable_anyhit: c_uint = 1 << 0;
+pub const geometry_flag_single_anyhit: c_uint = 1 << 1;
 pub const instance_flag_disable_anyhit: c_uint = 1 << 2;
 
 pub const accel_buffer_alignment = 128;

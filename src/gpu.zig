@@ -169,8 +169,8 @@ pub const Gpu = struct {
     stream: cuda.CUstream = null,
     optix_context: optix.DeviceContext = null,
     module: optix.Module = null,
-    round_modules: [2]optix.Module = @splat(null), // Schnitt mit Kugeln und runden Strecken
-    field_module: optix.Module = null,
+    round_modules: [2][2]optix.Module = @splat(@splat(null)), // Schnitt mit Kugeln und runden Strecken; ohne, mit Teilchen
+    field_modules: [2]optix.Module = @splat(null),
     groups: [8]optix.ProgramGroup = @splat(null), // Strahlenkernel, Fehlschuss, Treffer je Art
     pipeline: optix.Pipeline = null,
     sbt: optix.ShaderBindingTable = undefined,
@@ -280,10 +280,7 @@ pub const Gpu = struct {
         for (g.groups) |p| if (p != null) {
             _ = g.ox.ft.optixProgramGroupDestroy(p);
         };
-        for (g.round_modules) |m| if (m != null) {
-            _ = g.ox.ft.optixModuleDestroy(m);
-        };
-        for ([_]optix.Module{ g.field_module, g.module }) |m| if (m != null) {
+        for (g.round_modules[0] ++ g.round_modules[1] ++ g.field_modules ++ [1]optix.Module{g.module}) |m| if (m != null) {
             _ = g.ox.ft.optixModuleDestroy(m);
         };
         if (g.optix_context != null) _ = g.ox.ft.optixDeviceContextDestroy(g.optix_context);
@@ -479,7 +476,7 @@ pub const Gpu = struct {
 
     fn createPipeline(g: *Gpu) Error!void {
         try g.checkOx(g.ox.ft.optixDeviceContextCreate(g.context, &.{}, &g.optix_context), "");
-        try g.build(ray_kernels[0]);
+        try g.build(ray_kernels[0], false);
     }
 
     const ray_kernels = blk: {
@@ -513,28 +510,31 @@ pub const Gpu = struct {
             std.mem.swap(Ptr, &g.sbt_memory, &old[3]);
             g.sbt = old[4];
         }
-        try g.build(ray_kernels[kernel]);
+        try g.build(ray_kernels[kernel], kernel & 8 != 0);
         g.kernel = kernel;
     }
 
-    fn build(g: *Gpu, ptx: []const u8) Error!void {
+    fn build(g: *Gpu, ptx: []const u8, dusty: bool) Error!void {
         var log: [4096]u8 = @splat(0);
         var n: usize = log.len;
         const ft = &g.ox.ft;
         const po = optix.PipelineCompileOptions{
             .traversableGraphFlags = optix.traversable_graph_flag_allow_single_level_instancing, // tiefer verschachtelt: +60 % Bildzeit
+            .numPayloadValues = if (dusty) 2 else 0, // wo `DUSTRAY` sammelt
             .numAttributeValues = 2,
             .pipelineLaunchParamsVariableName = "params",
             .pipelineLaunchParamsSizeInBytes = @sizeOf(Params),
             .usesPrimitiveTypeFlags = optix.primitive_type_flags_custom | optix.primitive_type_flags_triangle | optix.primitive_type_flags_sphere | optix.primitive_type_flags_round_linear,
         };
         try g.checkOx(ft.optixModuleCreate(g.optix_context, &.{}, &po, ptx.ptr, ptx.len, &log, &n, &g.module), &log);
-        if (g.field_module == null) {
+        const round = &g.round_modules[@intFromBool(dusty)];
+        const field_module = &g.field_modules[@intFromBool(dusty)];
+        if (field_module.* == null) {
             const field = @embedFile("field_ptx");
             n = log.len;
-            try g.checkOx(ft.optixModuleCreate(g.optix_context, &.{}, &po, field.ptr, field.len, &log, &n, &g.field_module), &log);
+            try g.checkOx(ft.optixModuleCreate(g.optix_context, &.{}, &po, field.ptr, field.len, &log, &n, field_module), &log);
         }
-        for (&g.round_modules, [2]c_uint{ optix.primitive_type_sphere, optix.primitive_type_round_linear }) |*m, t| if (m.* == null)
+        for (round, [2]c_uint{ optix.primitive_type_sphere, optix.primitive_type_round_linear }) |*m, t| if (m.* == null)
             try g.checkOx(ft.optixBuiltinISModuleGet(g.optix_context, &.{}, &po, &.{ .builtinISModuleType = t, .buildFlags = mesh_flags }, m), "");
         var desc = [8]optix.ProgramGroupDesc{
             .{ .kind = optix.program_group_kind_raygen, .u = .{ .raygen = .{ .module = g.module, .entryFunctionName = "__raygen__render" } } },
@@ -546,9 +546,13 @@ pub const Gpu = struct {
             .{ .kind = optix.program_group_kind_raygen, .u = .{ .raygen = .{ .module = g.module, .entryFunctionName = "__raygen__dust" } } },
             .{ .kind = optix.program_group_kind_raygen, .u = .{ .raygen = .{ .module = g.module, .entryFunctionName = "__raygen__cast" } } },
         };
-        for (desc[2..6], [4]optix.Module{ null, g.round_modules[0], g.round_modules[1], g.field_module }) |*d, m|
+        for (desc[2..6], [4]optix.Module{ null, round[0], round[1], field_module.* }) |*d, m|
             d.* = .{ .kind = optix.program_group_kind_hitgroup, .u = .{ .hitgroup = .{ .moduleCH = g.module, .entryFunctionNameCH = "__closesthit__ch", .moduleIS = m } } };
         desc[5].u.hitgroup.entryFunctionNameIS = "__intersection__field";
+        if (dusty) {
+            desc[3].u.hitgroup.moduleAH = g.module;
+            desc[3].u.hitgroup.entryFunctionNameAH = "__anyhit__dust";
+        }
         n = log.len;
         try g.checkOx(ft.optixProgramGroupCreate(g.optix_context, &desc, desc.len, &.{}, &log, &n, &g.groups), &log);
         n = log.len;
@@ -560,7 +564,7 @@ pub const Gpu = struct {
             var s = optix.StackSizes{};
             try g.checkOx(ft.optixProgramGroupGetStackSize(p, &s, g.pipeline), "");
             css = @max(css, s.cssRG);
-            sub = @max(sub, @max(s.cssMS, s.cssCH + s.cssIS));
+            sub = @max(sub, @max(s.cssMS, @max(s.cssCH, s.cssIS + s.cssAH)));
             try g.checkOx(ft.optixSbtRecordPackHeader(p, r), "");
         }
         try g.checkOx(ft.optixPipelineSetStackSize(g.pipeline, 0, 0, css + sub, 2), "");
@@ -834,7 +838,7 @@ pub const Gpu = struct {
         const ft = &g.ox.ft;
         const middle = [1]Ptr{points};
         const radius = [1]Ptr{points + 12};
-        const flags = [1]c_uint{optix.geometry_flag_disable_anyhit};
+        const flags = [1]c_uint{optix.geometry_flag_single_anyhit};
         const opt = optix.AccelBuildOptions{ .buildFlags = mesh_flags }; // wie das eingebaute Schnittprogramm
         const in = [1]optix.BuildInput{.spheres(.{ .vertexBuffers = &middle, .numVertices = @intCast(count), .radiusBuffers = &radius, .flags = &flags })};
         var size = optix.AccelBufferSizes{};

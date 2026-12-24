@@ -505,6 +505,7 @@ fn picture(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
         };
         const yaw = o.turn * @as(f32, @floatFromInt(o.frames - 1 - i));
         cam.forward = .{ ahead[0] * @cos(yaw) - ahead[2] * @sin(yaw), ahead[1], ahead[0] * @sin(yaw) + ahead[2] * @cos(yaw) };
+        if (w.land != null) try check(p.pyr_follow(ctx, &cam.eye, 1, null)); // vernetzt neu, was sich geändert hat
         if (herd) |*h| try h.step(cam.eye, 1.0 / 160.0);
         try dust.step(cam.eye, 1.0 / 60.0);
         try check(p.pyr_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 60), &s));
