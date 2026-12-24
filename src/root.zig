@@ -41,6 +41,7 @@ pub const Context = struct {
     r: renderer.Renderer,
     textures: std.ArrayList([2]texture.Image) = .empty,
     loose: std.ArrayList(struct { [2]u64, [3]f32 }) = .empty, // aus pyr_add_texture
+    glass: std.StaticBitSet(dag.max_material + 1) = .empty,
     sets: [dag.max_material + 1]texture.Set = @splat(@splat(@splat(0))), // Texturen je Material und Seite
     tints: [dag.max_material + 1][3][3]f32 = @splat(@splat(@splat(0))), // mittlere Farbe je Material und Seite
 };
@@ -163,6 +164,7 @@ pub export fn pyr_set_material(c: *Context, index: u32, m: *const Material) c_in
         3 => -2 - @max(index_, 1.0001) - 0.5,
         else => m.emission,
     };
+    c.glass.setValue(index, m.kind == 3);
     c.r.settle = renderer.settle_frames;
     return result(setMaterial(c, index, .{ m.color[0], m.color[1], m.color[2], w }));
 }
@@ -249,6 +251,9 @@ fn place(c: *Context, index: u32, faces: u32, pair: [2]u64, mean: [3]f32) !void 
         c.sets[index][f] = pair;
     };
     try c.g.write(c.r.palette + (dag.max_material + 1) * 16 + index * @sizeOf(texture.Set), std.mem.asBytes(&c.sets[index]));
+    // Die Farbe von Glas sagt, was es durchlässt, nicht was darauf ist
+    c.r.settle = renderer.settle_frames;
+    if (c.glass.isSet(index)) return;
     // Abpraller sehen nur diese Farbe; was von oben beschienen wird, zählt am meisten
     const old = &c.tints[index];
     for (0..3) |f| if (faces >> @intCast(f) & 1 != 0) {
@@ -257,7 +262,6 @@ fn place(c: *Context, index: u32, faces: u32, pair: [2]u64, mean: [3]f32) !void 
     var all: [3]f32 = undefined;
     for (&all, 0..) |*a, k| a.* = (old[0][k] * 2 + old[1][k] * 3 + old[2][k]) / 6;
     try c.g.write(c.r.palette + index * 16, std.mem.asBytes(&all));
-    c.r.settle = renderer.settle_frames;
 }
 
 pub export fn pyr_create_cell(c: *Context, voxels: *const dag.Voxels, out: *u32) c_int {

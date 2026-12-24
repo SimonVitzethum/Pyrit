@@ -40,7 +40,9 @@ enum {
                                  at flat angles, colours it by the length of the way and so also the
                                  sunlight behind it, which curved meshes gather. Meshes: closed, corners
                                  counterclockwise from outside, best with normals. Not for spheres and
-                                 segments, not in movers */
+                                 segments, not in movers.
+                                 The alpha of its texture is not height but how much it covers:
+                                 from one half on it is seen as a surface, the rest shines through */
 };
 
 /* Mean appearance of a material where it is too small for its texture; linear, 0..1 */
