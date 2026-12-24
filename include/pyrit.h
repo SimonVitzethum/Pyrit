@@ -291,6 +291,9 @@ int pyr_set_environment(PyrContext *ctx, uint32_t size, const float *rgba);
 /* Haze: optical density per unit at base_height (as a power of 2), halving every
  * half_height units above. Takes its colour from the sky at the horizon. */
 int pyr_set_fog(PyrContext *ctx, float density, float base_height, float half_height);
+/* Light that reaches every visible surface whatever covers it, a little more from above;
+ * for closed worlds the sky cannot light. 0, 0, 0: none (default). */
+int pyr_set_ambient(PyrContext *ctx, const float radiance[3]);
 
 /* Makes all changes visible. stats may be NULL. PYR_MEMORY: not enough GPU memory
  * (256 MB always stay free for the desktop). Nothing can be rendered then, but the

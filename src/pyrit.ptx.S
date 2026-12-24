@@ -113,6 +113,7 @@
 #define P_LENS 864
 #define P_OW 872
 #define P_OH 876
+#define P_AMBIENT 880
 // ---------------- light gathered by bodies of glass (caustic.zig). Around each a map across the sun, 6 radii wide,
 // holds how much sunlight arrives there and how deep; `cast` sends a lattice of rays through the body, `splat`
 // lays each mesh of it on the map as densely as it was squeezed, `settle` averages over the disc of the sun
@@ -169,15 +170,15 @@
 // This file is built twice. The path tracer runs in OptiX; the image passes (IMAGE) trace no
 // rays and run as plain CUDA kernels, which start faster and get registers of their own.
 #ifdef IMAGE
-#define ENTRY(name) .visible .entry name(.param .align 16 .b8 params[896])
+#define ENTRY(name) .visible .entry name(.param .align 16 .b8 params[912])
 #define FROM ld.param
 #define INDEX(px, py) { .reg .u32 a_, b_;  .reg .pred q_; \
     mov.u32 a_, %ctaid.x;  mov.u32 b_, %ntid.x;  mul.lo.u32 px, a_, b_;  mov.u32 a_, %tid.x;  add.u32 px, px, a_; \
     mov.u32 a_, %ctaid.y;  mov.u32 b_, %ntid.y;  mul.lo.u32 py, a_, b_;  mov.u32 a_, %tid.y;  add.u32 py, py, a_; \
-    ld.param.u32 a_, [params+880];  ld.param.u32 b_, [params+884]; \
+    ld.param.u32 a_, [params+896];  ld.param.u32 b_, [params+900]; \
     setp.ge.u32 q_, px, a_;  setp.ge.or.u32 q_, py, b_, q_;  @q_ ret; }
 #else
-.const .align 16 .b8 params[880];
+.const .align 16 .b8 params[896];
 #define ENTRY(name) .visible .entry __raygen__##name()
 #define FROM ld.const
 #define INDEX(px, py) call (px), _optix_get_launch_index_x, ();  call (py), _optix_get_launch_index_y, ();
@@ -1243,6 +1244,10 @@ STILL:
     add.f32 r3, r3, -1.0;  setp.eq.f32 p, r3, 0.0;  @p bra UNVEILED;  mul.f32 r3, r3, sns;
     mul.f32 r0, r3, scr;  fma.rn.f32 er, r0, ar, er;  mul.f32 r0, r3, scg;  fma.rn.f32 eg, r0, ag, eg;  mul.f32 r0, r3, scb;  fma.rn.f32 eb, r0, ab, eb;
 UNVEILED:
+    { .reg .f32 a_, b_, c_, w_;  CV4(a_, b_, c_, w_, P_AMBIENT)  setp.eq.f32 p, w_, 0.0;  @p bra UNLIT;
+      fma.rn.f32 r0, ny, 0.25, 0.75;  fma.rn.f32 r1, nx, nx, 0.0;  fma.rn.f32 r0, r1, -0.12, r0;   // faces stay apart
+      mul.f32 r1, r0, a_;  fma.rn.f32 er, r1, ar, er;  mul.f32 r1, r0, b_;  fma.rn.f32 eg, r1, ag, eg;  mul.f32 r1, r0, c_;  fma.rn.f32 eb, r1, ab, eb; }
+UNLIT:
     DUSTY(GLOWING(er, eg, eb, ar, ag, ab))
     { .reg .f32 fr_, fg_, fb_;  FOG(fr_, fg_, fb_, tsum, d0y)
     max.f32 r4, d0y, 0.03;  SKYLOW(r0, r1, r2, d0x, r4, d0z)

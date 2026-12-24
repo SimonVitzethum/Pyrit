@@ -74,7 +74,7 @@ fn atmosphere(dir: V3, sun: V3) V3 {
         const t = extinction(.{ .r = depth.r + s.r, .m = depth.m + s.m });
         sum += t * (rayleigh * s3(phase_r * x.r) + s3(mie * phase_m * x.m)) * s3(step);
         // mehrfach gestreutes Licht, grob: gleichmäßig aus allen Richtungen
-        sum += extinction(depth) * rayleigh * s3(x.r * step * 0.022 * (0.3 + sun[1])) * V3{ 1, 1, 1 };
+        sum += extinction(depth) * rayleigh * s3(x.r * step * 0.022 * @max(0, 0.3 + sun[1])) * V3{ 1, 1, 1 };
     }
     return sum * s3(std.math.pi); // Sonne = Bestrahlungsstärke / pi, wie im Renderer
 }
@@ -123,7 +123,9 @@ fn cloud(n: *const Noise, p: V3, fine: bool) f32 {
 const Job = struct {
     noise: *const Noise,
     size: usize,
-    sun: V3,
+    sun: V3, // was die Wolken bescheint: die Sonne oder nachts der Mond
+    color: V3,
+    night: f32, // 1: tiefe Nacht mit Sternen und Mond
     low: []const V3, // Luft allein, kleinere Karte
     low_size: usize,
     out: [][4]f32,
@@ -165,7 +167,7 @@ const Job = struct {
         const g1: f32 = 0.7;
         const g2: f32 = -0.2;
         const phase = 0.6 * (1 - g1 * g1) / std.math.pow(f32, 1 + g1 * g1 - 2 * g1 * c, 1.5) + 0.4 * (1 - g2 * g2) / std.math.pow(f32, 1 + g2 * g2 - 2 * g2 * c, 1.5);
-        const sun = sunlight(j.sun);
+        const sun = j.color;
         const zenith = j.low[j.low_size / 2 * j.low_size + j.low_size / 2];
         var t: f32 = 1;
         var light: V3 = @splat(0);
@@ -195,12 +197,38 @@ const Job = struct {
         }
         // Ferne verschwindet im Dunst
         const haze = @exp(-near / 16000);
-        const out = base * s3(1 - haze + haze * t) + light * s3(haze);
+        var out = base * s3(1 - haze + haze * t) + light * s3(haze);
+        if (j.night > 0) out += stars(x, y, d, j.sun) * s3(j.night * haze * t);
         return .{ out[0], out[1], out[2], t };
     }
 };
 
-fn direction(size: usize, x: usize, y: usize) V3 {
+/// Sterne und die Scheibe des Mondes hinter den Wolken
+fn stars(x: usize, y: usize, d: V3, moon: V3) V3 {
+    const away = std.math.acos(std.math.clamp(dot(d, moon), -1, 1)) / 0.045;
+    if (away < 1.04) {
+        // dunkle Ebenen auf der Scheibe, Rand über einen Bildpunkt weich
+        const side = V3{ moon[2], 0, -moon[0] } / s3(@sqrt(moon[0] * moon[0] + moon[2] * moon[2] + 1e-9));
+        const u = dot(d, side) / 0.045;
+        const v = dot(d, V3{ side[1] * moon[2] - side[2] * moon[1], side[2] * moon[0] - side[0] * moon[2], side[0] * moon[1] - side[1] * moon[0] }) / 0.045;
+        var shade: f32 = 1;
+        for ([_][4]f32{ .{ -0.35, 0.3, 0.33, 0.5 }, .{ 0.2, 0.4, 0.24, 0.45 }, .{ 0.4, 0.05, 0.22, 0.4 }, .{ -0.5, -0.15, 0.28, 0.45 }, .{ -0.05, -0.45, 0.2, 0.3 } }) |m| {
+            const q = ((u - m[0]) * (u - m[0]) + (v - m[1]) * (v - m[1])) / (m[2] * m[2]);
+            shade -= m[3] * @exp(-q * 1.5);
+        }
+        return V3{ 0.052, 0.054, 0.058 } * s3(shade * std.math.clamp((1.04 - away) / 0.08, 0, 1));
+    }
+    const h = std.hash.int(@as(u32, @intCast(x)) ^ std.hash.int(@as(u32, @intCast(y))));
+    if (h % 420 != 0) return s3(0);
+    const k = @as(f32, @floatFromInt(h >> 12 & 1023)) / 1023;
+    const warm = @as(f32, @floatFromInt(h >> 22)) / 1023;
+    return V3{ 0.8 + 0.3 * warm, 0.95, 1.15 - 0.3 * warm } * s3(0.006 + 0.07 * k * k * k * k);
+}
+
+/// Anteil des Mondlichts am Sonnenlicht, leicht bläulich
+const moonlight = V3{ 0.010, 0.013, 0.020 };
+
+pub fn direction(size: usize, x: usize, y: usize) V3 {
     const n: f32 = @floatFromInt(size);
     const a = (@as(f32, @floatFromInt(x)) + 0.5) / n * 2 - 1;
     const b = (@as(f32, @floatFromInt(y)) + 0.5) / n * 2 - 1;
@@ -215,16 +243,20 @@ pub fn build(gpa: std.mem.Allocator, size: usize, sun: [3]f32, strength: f32) ![
     defer gpa.destroy(noise);
     noise.init();
     const low_size = 256;
+    const night = std.math.clamp((-sun[1] - 0.02) / 0.12, 0, 1);
+    const moon = -@as(V3, sun);
     const low = try gpa.alloc(V3, low_size * low_size);
     defer gpa.free(low);
     for (low, 0..) |*p, i| {
         var d = direction(low_size, i % low_size, i / low_size);
         d[1] = @max(d[1], 0.012); // unter dem Horizont: Dunst
-        p.* = atmosphere(d / s3(@sqrt(dot(d, d))), sun);
+        const n = d / s3(@sqrt(dot(d, d)));
+        p.* = atmosphere(n, sun);
+        if (night > 0) p.* += atmosphere(n, moon) * moonlight * s3(night);
     }
     const out = try gpa.alloc([4]f32, size * size);
     errdefer gpa.free(out);
-    var job = Job{ .noise = noise, .size = size, .sun = sun, .low = low, .low_size = low_size, .out = out };
+    var job = Job{ .noise = noise, .size = size, .sun = if (night > 0) moon else sun, .color = if (night > 0) sunlight(moon) * moonlight * s3(night) else sunlight(sun), .night = night, .low = low, .low_size = low_size, .out = out };
     var threads: [32]?std.Thread = @splat(null);
     const n = @min(threads.len, std.Thread.getCpuCount() catch 1);
     for (threads[1..n]) |*t| t.* = std.Thread.spawn(.{}, Job.run, .{&job}) catch null;

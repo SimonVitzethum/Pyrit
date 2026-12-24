@@ -465,6 +465,13 @@ pub export fn pyr_set_fog(c: *Context, density: f32, base_height: f32, half_heig
     return 0;
 }
 
+pub export fn pyr_set_ambient(c: *Context, radiance: *const [3]f32) c_int {
+    for (radiance) |v| if (!(v >= 0) or !std.math.isFinite(v)) return bad("ungültiges Grundlicht");
+    c.r.settle = renderer.settle_frames;
+    c.r.params.ambient = .{ radiance[0], radiance[1], radiance[2], if (radiance[0] + radiance[1] + radiance[2] > 0) 1 else 0 };
+    return 0;
+}
+
 fn now() f64 {
     var t: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &t);
