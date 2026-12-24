@@ -13,6 +13,7 @@
 
 #define P_EYE 160                                                          // w: size of a pixel at distance 1
 #define P_RECORDS 512
+#define P_PAL 24
 #define P_MASKS 520
 #define P_REFS 528
 #define P_LISTS 536
@@ -65,13 +66,15 @@
     .reg .f32 dx, dy, dz, rx, ry, rz, wx, wy, wz, t, tmax, u, v, n0, n1, n2, f0, f1, f2;
     .reg .s32 upx, upy, upz, sx, sy, sz;
     .reg .pred p, sub;
-    .reg .u32 place, u0;
+    .reg .u32 place, u0, seen;                                            // seen: 0 = the ray passes through water
     .reg .f32 pixel, limit, start;
     .reg .u64 exact;
     LEVEL(A) LEVEL(B) LEVEL(C) LEVEL(D)
     call (prim), _optix_read_primitive_idx, ();
     call (inst), _optix_read_instance_id, ();
+    call (seen), _optix_get_ray_visibility_mask, ();  and.b32 seen, seen, 2;
     shr.u32 side, inst, 27;  shl.b32 side, side, 3;                       // 8: what light passes through
+    setp.eq.u32 p, side, 0;  selp.b32 seen, 2, seen, p;
     and.b32 inst, inst, 0x7ffffff;  add.u32 prim, prim, inst;
     ld.const.u64 a, [params+P_RECORDS];  mad.wide.u32 a, prim, 12, a;  ld.global.u32 pos, [a];
     RAY(x, A) RAY(y, A) RAY(z, A)
@@ -107,6 +110,11 @@ CELL:
 KNOWN:
     ld.const.u64 a, [params+P_KINDS];  mad.wide.u32 b, ref, 16, a;  cvt.u64.u32 a, side;  add.u64 b, b, a;
     ld.global.v2.u32 {kind, shape}, [b];
+    // water and glass share this geometry; who looks for glass only does not stop at every cell of a lake
+    setp.ne.u32 p, seen, 0;  @p bra VISIBLE;
+    and.b32 u0, kind, 4095;  ld.const.u64 a, [params+P_PAL];  mad.wide.u32 a, u0, 16, a;  ld.global.f32 u, [a+12];
+    setp.eq.f32 p, u, -1.0;  setp.ne.and.u32 p, u0, 0, p;  @p bra CELL_NEXT;
+VISIBLE:
     setp.eq.u32 p, shape, 0xffffffff;  @p bra HIT;
     ld.const.u64 a, [params+P_SHAPES];  mad.wide.u32 a, shape, 536, a;
     ld.global.u64 exact, [a+528];  setp.ne.u64 p, exact, 0;  setp.lt.and.f32 p, pixel, 1.0, p;  @p bra TRIANGLES;

@@ -819,6 +819,12 @@ PHIT:
     @p bra SOLID;
     setp.eq.f32 p, aw, -2.0;
     @p bra METAL;
+#ifdef GLASS
+    // water may share its geometry with glass: seen from below its inner faces are nothing, the way through it goes on
+    setp.eq.f32 p, aw, -1.0;  setp.eq.and.u32 p, mask0, UNDER, p;  setp.lt.and.u32 p, faces, 24, p;  @!p bra NOTINSIDE;
+    add.u32 faces, faces, 1;  mov.u32 wet, 1;  fma.rn.f32 ox, dx, 2e-3, ox;  fma.rn.f32 oy, dy, 2e-3, oy;  fma.rn.f32 oz, dz, 2e-3, oz;  bra PRIM;
+NOTINSIDE:
+#endif
     setp.ne.u32 p, mask0, 3;                               // lookup failed on solid ground: grey
     @p bra SOLID;
     setp.eq.f32 p, aw, -1.0;
@@ -974,6 +980,7 @@ WATER:
     setp.lt.f32 p, ny, 0.2;
     @p bra CALM;
     mov.f32 level_, oy;
+    mov.f32 nx, snx;  mov.f32 ny, sny;  mov.f32 nz, snz;  max.f32 ny, ny, 0.1;    // the smooth one: no facets in bent water
     WAVES
 CALM:
     DOT(r0, dx, dy, dz, nx, ny, nz)
