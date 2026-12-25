@@ -145,8 +145,9 @@
     fma.rn.f32 CR, lr_, k_, CR;  fma.rn.f32 CG, lg_, k_, CG;  fma.rn.f32 CB, lb_, k_, CB;  add.u32 c_, c_, 1;  setp.lt.u32 q_, c_, 4;  @q_ bra LLTAP;  bra LLNEXT; \
   LLEND: }
 // what moves at each pixel, instance + 1: CUR in this picture, OLD in the last; WAS: where that point was
-#define MOVERPIX(CUR, OLD, WAS) { .reg .u32 f_, n_, m_;  CP(CUR, P_MPIX)  CU(f_, P_FRAME)  and.b32 f_, f_, 1;  CU(n_, P_W)  CU(m_, P_H)  mul.lo.u32 n_, n_, m_;  add.u32 n_, n_, 1;  and.b32 n_, n_, 0xfffffffe; \
-    mad.wide.u32 WAS, n_, 8, CUR;  mul.lo.u32 m_, n_, f_;  sub.u32 n_, n_, m_;  mad.wide.u32 OLD, n_, 4, CUR;  mad.wide.u32 CUR, m_, 4, CUR; }
+// Three of them and two of where it was: the late passes of the picture before may still read theirs.
+#define MOVERPIX(CUR, OLD, WAS) { .reg .u32 f_, n_, m_;  CP(CUR, P_MPIX)  CU(n_, P_W)  CU(m_, P_H)  mul.lo.u32 n_, n_, m_;  add.u32 n_, n_, 3;  and.b32 n_, n_, 0xfffffffc;  \
+    CU(f_, P_FRAME)  and.b32 m_, f_, 1;  mul.lo.u32 m_, m_, n_;  shl.b32 m_, m_, 2;  mad.lo.u32 m_, n_, 3, m_;  mad.wide.u32 WAS, m_, 4, CUR;  add.u32 m_, f_, 2;  rem.u32 m_, m_, 3;  mul.lo.u32 m_, m_, n_;  mad.wide.u32 OLD, m_, 4, CUR;  rem.u32 m_, f_, 3;  mul.lo.u32 m_, m_, n_;  mad.wide.u32 CUR, m_, 4, CUR; }
 // What the sun still sees of a point behind particles, 0 to 1. The map lies across the sun, 512 x 512 texels of
 // 1/8, 1/2 and 2 units, and repeats itself. Texel: optical depth, highest top and lowest end of it along the sun
 #define VEIL(T, X, Y, Z) { .reg .f32 vx, vy, vz, va, vb, vc, ea, eb, ec, t0, t1, t2, fi, fj, w0, w1, sum, size, k0, k1;  .reg .u64 m, a;  .reg .u32 l, i, j, c, x, y, q0, q1, q2, q3, vq;  .reg .pred p_; \

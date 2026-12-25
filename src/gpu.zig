@@ -97,7 +97,7 @@ pub const Params = extern struct {
     movers: u64 = 0, // nicht 0: es bewegt sich etwas
     mover_base: u64 = 0, // erste Instanz davon
     mover_motion: Ptr = 0, // je Instanz, wo ihre Punkte im vorigen Bild waren (world.Motion)
-    mover_pixels: Ptr = 0, // 2 x je Pixel, was sich dort bewegt (Instanz + 1; dieses und voriges Bild), dann die Orte von vorher
+    mover_pixels: Ptr = 0, // 3 x je Pixel, was sich dort bewegt (Instanz + 1, reihum je Bild), dann 2 x die Orte von vorher
     dust: Ptr = 0, // Teilchen, die nahen zuerst (dust.zig)
     dust_light: Ptr = 0,
     dust_memory: Ptr = 0, // je Kennung das Licht der letzten Bilder
@@ -186,6 +186,11 @@ pub const Gpu = struct {
     image_module: cuda.CUmodule = null,
     kernels: [program_count]cuda.CUfunction = @splat(null), // Bildfilter; [0] und [1] bleiben leer
     params: Ptr = 0,
+    /// Was das nächste Bild nicht braucht, rechnet hier neben dessen Strahlen (`submit` mit `overlap`)
+    late: cuda.CUstream = null,
+    late_events: [2]cuda.CUevent = @splat(null), // Ende je Bild, abwechselnd
+    pending: ?u1 = null, // Bild, dessen Rest vielleicht noch in `late` läuft
+    earlier: ?u1 = null, // dasselbe für das Bild davor, bis das laufende fertig ist
     events: [3]cuda.CUevent = @splat(null),
     /// Neben dem Zeichnen: Netze entstehen in `side`, während `stream` rechnet. Alles, was ein
     /// laufendes Bild liest, wird nur in `stream` geschrieben, also erst nach ihm; freigegeben wird
@@ -223,6 +228,8 @@ pub const Gpu = struct {
     unchecked: usize = headroom, // seit der letzten Abfrage belegte Bytes
     /// nur für Tests: so viele Belegungen gelingen noch
     fail_in: ?u32 = null,
+    /// nur für Tests: hält `late` auf, damit das nächste Bild sicher schon schreibt; so viele Bytes dort
+    linger: struct { ptr: Ptr = 0, bytes: usize = 0 } = .{},
 
     pub const max_launches = 24;
     const batch = 1024; // Netze je Durchgang in buildMeshes
@@ -257,7 +264,8 @@ pub const Gpu = struct {
         defer g.pop();
         try g.check(g.cu.cuStreamCreate(&g.stream, 0));
         // 1: hält sich nicht mit den Aufträgen auf, die sonst alles abwarten
-        for ([_]*cuda.CUstream{ &g.side, &g.out, &g.haul }) |x| try g.check(g.cu.cuStreamCreate(x, 1));
+        for ([_]*cuda.CUstream{ &g.side, &g.out, &g.haul, &g.late }) |x| try g.check(g.cu.cuStreamCreate(x, 1));
+        for (&g.late_events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         for (&g.events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         for (&g.order) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         try g.check(g.cu.cuEventCreate(&g.hauled, 0));
@@ -281,7 +289,7 @@ pub const Gpu = struct {
 
     pub fn deinit(g: *Gpu) void {
         g.push() catch return;
-        for ([_]cuda.CUstream{ g.stream, g.side, g.out, g.haul }) |x| if (x != null) {
+        for ([_]cuda.CUstream{ g.stream, g.side, g.out, g.haul, g.late }) |x| if (x != null) {
             _ = g.cu.cuStreamSynchronize(x);
         };
         g.busy = false;
@@ -309,10 +317,10 @@ pub const Gpu = struct {
         g.crew.stop();
         if (g.ring) |r| _ = g.cu.cuMemFreeHost(r);
         if (g.image_module != null) _ = g.cu.cuModuleUnload(g.image_module);
-        for (g.events ++ g.order ++ g.chore_events ++ [1]cuda.CUevent{g.hauled}) |e| if (e != null) {
+        for (g.events ++ g.order ++ g.chore_events ++ g.late_events ++ [1]cuda.CUevent{g.hauled}) |e| if (e != null) {
             _ = g.cu.cuEventDestroy_v2(e);
         };
-        for ([_]cuda.CUstream{ g.stream, g.side, g.out, g.haul }) |x| if (x != null) {
+        for ([_]cuda.CUstream{ g.stream, g.side, g.out, g.haul, g.late }) |x| if (x != null) {
             _ = g.cu.cuStreamDestroy_v2(x);
         };
         g.pop();
@@ -489,6 +497,7 @@ pub const Gpu = struct {
     pub fn launch(g: *Gpu, staged: []align(64) const u8, parts: []const struct { at: usize, bytes: usize, to: Ptr }) Error!void {
         g.busy = true;
         g.ring_head += std.mem.alignForward(usize, staged.len, 64);
+        if (g.earlier) |k| try g.check(g.cu.cuStreamWaitEvent(g.haul, g.late_events[k], 0)); // liest es vielleicht noch
         for (parts) |x| try g.check(g.cu.cuMemcpyHtoDAsync_v2(x.to, staged.ptr + x.at, x.bytes, g.haul));
         try g.check(g.cu.cuEventRecord(g.hauled, g.haul));
         g.hauling = true;
@@ -504,6 +513,7 @@ pub const Gpu = struct {
     /// Liest, was mit dem letzten Bild fertig wurde, ohne auf Späteres zu warten.
     pub fn readPicture(g: *Gpu, dst: []u8, src: Ptr) Error!void {
         if (g.drawing) try g.check(g.cu.cuEventSynchronize(g.events[2]));
+        if (g.pending) |k| try g.check(g.cu.cuEventSynchronize(g.late_events[k]));
         try g.check(g.cu.cuMemcpyDtoHAsync_v2(dst.ptr, src, dst.len, g.out));
         try g.check(g.cu.cuStreamSynchronize(g.out));
     }
@@ -512,6 +522,7 @@ pub const Gpu = struct {
         try g.check(g.cu.cuStreamSynchronize(g.stream));
         try g.check(g.cu.cuStreamSynchronize(g.side));
         try g.check(g.cu.cuStreamSynchronize(g.haul));
+        try g.check(g.cu.cuStreamSynchronize(g.late));
         g.ring_tail = g.ring_head;
         g.busy = false;
         g.bury(true);
@@ -710,17 +721,36 @@ pub const Gpu = struct {
         inline for (@typeInfo(Program).@"enum".field_names[2..], g.kernels[2..]) |name, *k| try g.check(g.cu.cuModuleGetFunction(k, g.image_module, name));
     }
 
-    /// Trägt alle Durchläufe auf, ohne zu warten.
-    pub fn submit(g: *Gpu, passes: []const Pass) Error!void {
+    /// Trägt alle Durchläufe auf, ohne zu warten. Mit `overlap` läuft alles nach dem ersten Filter in
+    /// `late` neben den Strahlen des nächsten Bildes: die warten meist auf Speicher und lassen den
+    /// Kernen Platz. `finish` wartet nicht darauf, `follow` und `readPicture` schon. Wer so zeichnet,
+    /// darf in den frühen Durchläufen nichts beschreiben, was die späten des vorigen Bildes lesen.
+    pub fn submit(g: *Gpu, passes: []const Pass, overlap: bool) Error!void {
         std.debug.assert(!g.drawing);
         g.picture +%= 1;
         g.ring_mark = g.ring_head;
         g.busy = true;
         try g.check(g.cu.cuEventRecord(g.events[0], g.stream));
+        const before = g.pending;
+        g.earlier = before;
+        const k: u1 = @intCast(g.picture & 1);
+        var stream = g.stream;
+        var filters: usize = 0;
         const turn = g.rivals.turn(g.picture);
         const rival = if (turn != 0) g.rivals.rays[turn - 1] else null;
         const kernels = if (turn != 0) g.rivals.images[turn - 1] orelse g.kernels else g.kernels;
         for (passes) |p| {
+            if (p.program == .filter) {
+                // ab hier beschreibt dieses Bild, was der Rest des vorigen noch liest
+                if (filters == 0) if (before) |x| try g.check(g.cu.cuStreamWaitEvent(stream, g.late_events[x], 0));
+                if (filters == 1 and overlap) {
+                    try g.check(g.cu.cuEventRecord(g.events[2], g.stream));
+                    stream = g.late;
+                    try g.check(g.cu.cuStreamWaitEvent(stream, g.events[2], 0));
+                    if (g.linger.ptr != 0) for (0..30) |_| try g.check(g.cu.cuMemsetD8Async(g.linger.ptr, 0, g.linger.bytes, stream));
+                }
+                filters += 1;
+            }
             if (p.program == .render) {
                 try g.write(g.params, std.mem.asBytes(&p.params));
                 try g.checkOx(g.ox.ft.optixLaunch(if (rival) |x| x[0] else g.pipeline, g.stream, g.params, @sizeOf(Params), if (rival) |*x| &x[4] else &g.sbt, p.width, p.height, 1), "");
@@ -732,25 +762,37 @@ pub const Gpu = struct {
             } else {
                 const Arguments = extern struct { params: Params align(16), size: [4]u32 };
                 const arguments = Arguments{ .params = p.params, .size = .{ p.width, p.height, 0, 0 } };
-                try g.check(g.cu.cuLaunchKernel(kernels[@backingInt(p.program)], (p.width + 7) / 8, (p.height + 7) / 8, 1, 8, 8, 1, 0, g.stream, &.{&arguments}, null));
+                try g.check(g.cu.cuLaunchKernel(kernels[@backingInt(p.program)], (p.width + 7) / 8, (p.height + 7) / 8, 1, 8, 8, 1, 0, stream, &.{&arguments}, null));
             }
             if (p.program == .render) try g.check(g.cu.cuEventRecord(g.events[1], g.stream));
         }
-        try g.check(g.cu.cuEventRecord(g.events[2], g.stream));
+        if (stream == g.late) {
+            try g.check(g.cu.cuEventRecord(g.late_events[k], stream));
+            g.pending = k;
+        } else {
+            try g.check(g.cu.cuEventRecord(g.events[2], stream));
+            g.pending = null;
+        }
         g.drawing = true;
     }
     /// Alles, was danach in `other` kommt, wartet auf der Karte auf das laufende Bild
     pub fn follow(g: *Gpu, other: cuda.CUstream) Error!void {
         if (g.drawing) try g.check(g.cu.cuStreamWaitEvent(other, g.events[2], 0));
+        if (g.pending) |k| try g.check(g.cu.cuStreamWaitEvent(other, g.late_events[k], 0));
     }
-    /// Wartet auf das Bild. Zeiten: erster Durchlauf, alle weiteren.
+    /// Was danach in `stream` kommt, darf auch beschreiben, was die späten Durchläufe lesen
+    pub fn settle(g: *Gpu) Error!void {
+        if (g.pending) |k| try g.check(g.cu.cuStreamWaitEvent(g.stream, g.late_events[k], 0));
+    }
+    /// Wartet, bis das nächste Bild anfangen kann. Zeiten: erster Durchlauf, alle weiteren bis dahin.
     pub fn finish(g: *Gpu) Error![2]f32 {
         if (!g.drawing) return .{ 0, 0 };
         g.drawing = false;
         try g.check(g.cu.cuEventSynchronize(g.events[2]));
+        g.earlier = null;
         g.ring_tail = @max(g.ring_tail, g.ring_mark);
         // Oft ist auch sonst nichts mehr zu tun; dann geht alles wieder ohne Umweg
-        if (g.cu.cuStreamQuery(g.stream) == 0 and g.cu.cuStreamQuery(g.side) == 0 and g.cu.cuStreamQuery(g.haul) == 0) {
+        if (g.cu.cuStreamQuery(g.stream) == 0 and g.cu.cuStreamQuery(g.side) == 0 and g.cu.cuStreamQuery(g.haul) == 0 and g.cu.cuStreamQuery(g.late) == 0) {
             g.ring_tail = g.ring_head;
             g.busy = false;
         }

@@ -201,6 +201,7 @@ pub const World = struct {
     handles: std.ArrayList(u32) = .empty,
     unused: std.ArrayList(u32) = .empty,
     sections: []Section,
+    unready: []bool, // je Abschnitt: sein Netz fehlt oder ist auch zu sehen falsch (`note`)
     dirty: std.ArrayList(u32) = .empty,
     dag_gpu: gpu.Buffer = .{},
     dag_uploaded: usize = 0,
@@ -301,6 +302,9 @@ pub const World = struct {
         for (&grid) |*a| a.* = std.math.ceilPowerOfTwoAssert(u32, a.*);
         var d = try Dag.init(gpa);
         errdefer d.deinit();
+        const unready = try gpa.alloc(bool, n);
+        errdefer gpa.free(unready);
+        @memset(unready, false);
         const sections = try gpa.alloc(Section, n);
         errdefer gpa.free(sections);
         @memset(sections, .{});
@@ -308,7 +312,7 @@ pub const World = struct {
         var nodes: std.ArrayList(u32) = .empty;
         errdefer nodes.deinit(gpa);
         try nodes.appendNTimes(gpa, 0, n + 1);
-        return .{ .nodes = nodes, .gpa = gpa, .g = g, .size = size, .sections_size = s, .grid_size = grid, .dag = d, .sections = sections, .nothing = nothing };
+        return .{ .unready = unready, .nodes = nodes, .gpa = gpa, .g = g, .size = size, .sections_size = s, .grid_size = grid, .dag = d, .sections = sections, .nothing = nothing };
     }
 
     /// Unsichtbarer Platz; er liegt dort, wo er später gebraucht wird.
@@ -347,6 +351,7 @@ pub const World = struct {
         inline for (.{ "last", "meshes", "built" }) |f| @field(w.movers, f).deinit(gpa);
         for ([_]*gpu.Buffer{ &w.movers.sets[0].instances, &w.movers.sets[1].instances, &w.movers.sets[0].motion, &w.movers.sets[1].motion, &w.movers.moved, &w.movers.accel, &w.shown, &w.shown_next, &w.dag_gpu, &w.nodes_gpu, &w.instances_gpu, &w.lights_gpu, &w.grid_gpu }) |b| b.deinit(w.g);
         gpa.free(w.sections);
+        gpa.free(w.unready);
         w.endSweep();
         w.dag.deinit();
         w.cells.deinit(gpa);
@@ -677,9 +682,17 @@ pub const World = struct {
         const s = &w.sections[i];
         if (w.editing and !w.quiet and (!s.dirty or !s.urgent)) s.edited = true;
         if (!w.quiet) w.sections[i].urgent = true else if (!w.sections[i].dirty) w.sections[i].urgent = false;
-        if (w.sections[i].dirty) return;
-        try w.dirty.append(w.gpa, i);
-        w.sections[i].dirty = true;
+        if (!w.sections[i].dirty) {
+            try w.dirty.append(w.gpa, i);
+            w.sections[i].dirty = true;
+        }
+        w.note(i);
+    }
+    /// Nach jeder Änderung an `queued`, `dirty` oder `urgent`: `isNear` sieht jedes Bild alle durch
+    /// und soll dafür nicht die ganzen Abschnitte holen
+    fn note(w: *World, i: usize) void {
+        const s = &w.sections[i];
+        w.unready[i] = s.queued or s.dirty and s.urgent;
     }
 
     /// Merkt Abschnitte zum Neuvernetzen vor; auch Nachbarzellen können Flächen
@@ -1416,6 +1429,7 @@ pub const World = struct {
             if (late) {
                 try w.restless.append(w.gpa, s);
                 x.queued = true;
+                w.note(w.indexOf(s));
             } else try w.fillSection(s);
             w.near_pending = true;
         }
@@ -1436,6 +1450,7 @@ pub const World = struct {
     fn enqueue(w: *World, s: [3]i32) Error!void {
         try w.near_queue.append(w.gpa, s);
         w.sections[w.indexOf(s)].queued = true;
+        w.note(w.indexOf(s));
     }
     fn holds(w: *const World, s: [3]i32) bool {
         for (s, w.origin, w.size) |a, o, n| if (a * 16 < o or a * 16 + 16 > o + @as(i32, @intCast(n))) return false;
@@ -1543,6 +1558,7 @@ pub const World = struct {
             w.near_queue.items.len -= 1;
             const x = &w.sections[w.indexOf(s)];
             x.queued = false;
+            w.note(w.indexOf(s));
             if (x.hidden and !x.dirty) try w.mark(w.indexOf(s)); // am Ende doch wie vorher
         }
         if (w.near_queue.items.len == 0 and w.dirty.items.len == 0 and w.restless.items.len != 0) return false;
@@ -1602,8 +1618,7 @@ pub const World = struct {
             while (y < hi[1]) : (y += 1) {
                 var x = lo[0];
                 while (x < hi[0]) : (x += 1) {
-                    const s = &w.sections[w.indexOf(.{ x, y, z })];
-                    if (s.queued or s.dirty and s.urgent) return false;
+                    if (w.unready[w.indexOf(.{ x, y, z })]) return false;
                 }
             }
         }
@@ -2182,6 +2197,7 @@ pub const World = struct {
                 w.sections[s].dirty = false;
                 w.sections[s].urgent = false;
                 w.sections[s].edited = false;
+                w.note(s);
             }
             w.dirty.shrinkRetainingCapacity(i);
         }

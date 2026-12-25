@@ -35,16 +35,13 @@ const V3 = @Vector(3, f32);
 
 pub const Dust = struct {
     list: gpu.Ptr = 0,
-    light: gpu.Ptr = 0,
-    seen: gpu.Ptr = 0,
-    room: u32 = 0, // Teilchen, für die das reicht
+    listed: bool = false, // seit dem letzten Bild neu geschrieben
+    spare: gpu.Ptr = 0, // `list` für das andere Bild, wenn sich zwei überlappen
+    room: u32 = 0, // Teilchen, für die `list` reicht
+    spare_room: u32 = 0,
+    now: View = .{},
+    last: View = .{}, // was das vorige Bild noch liest, wenn sich zwei überlappen; sonst leer
     memory: gpu.Ptr = 0,
-    lists: gpu.Ptr = 0,
-    tiles: gpu.Ptr = 0,
-    tiles_bytes: usize = 0,
-    tiles_count: usize = 0,
-    front: gpu.Ptr = 0,
-    pixels: usize = 0,
     veil: gpu.Ptr = 0,
     index: gpu.Ptr = 0,
     points: gpu.Ptr = 0, // Kugeln für Spiegel und Glas, dahinter ihre eine Instanz
@@ -65,8 +62,27 @@ pub const Dust = struct {
     other: std.ArrayList([2]u32) = .empty,
     sorted: std.ArrayList(Particle) = .empty,
 
+    /// Wie ein Bild die Teilchen sieht: seine letzten Durchläufe laufen vielleicht noch neben dem nächsten
+    const View = struct {
+        light: gpu.Ptr = 0,
+        seen: gpu.Ptr = 0,
+        room: u32 = 0,
+        lists: gpu.Ptr = 0,
+        tiles: gpu.Ptr = 0,
+        tiles_bytes: usize = 0,
+        tiles_count: usize = 0,
+        front: gpu.Ptr = 0,
+        pixels: usize = 0,
+
+        fn deinit(v: *View, g: *Gpu) void {
+            inline for (.{ "light", "seen", "lists", "tiles", "front" }) |f| g.free(&@field(v, f));
+        }
+    };
+
     pub fn deinit(d: *Dust, g: *Gpu) void {
-        inline for (.{ "list", "light", "seen", "memory", "lists", "tiles", "sprites", "front", "veil", "index", "points" }) |f| g.free(&@field(d, f));
+        inline for (.{ "list", "spare", "memory", "sprites", "veil", "index", "points" }) |f| g.free(&@field(d, f));
+        d.now.deinit(g);
+        d.last.deinit(g);
         d.accel.deinit(g);
         d.scene.deinit(g);
         d.balls.deinit(gpa);
@@ -118,17 +134,20 @@ pub const Dust = struct {
         }
         for (d.keys.items, d.sorted.items) |k, *p| p.* = all[k[1]];
         const n: u32 = @intCast(all.len);
+        // Das laufende Bild liest die alte Liste vielleicht noch, wenn das nächste schon anfängt
+        if (g.pending != null) if (d.listed) try g.settle() else {
+            std.mem.swap(gpu.Ptr, &d.list, &d.spare);
+            std.mem.swap(u32, &d.room, &d.spare_room);
+        };
+        d.listed = true;
         if (n > d.room) {
-            const room = @min(most, std.math.ceilPowerOfTwoAssert(u32, @max(n, 1024)));
+            const room = roomFor(n);
             d.room = 0;
-            inline for (.{ .{ "list", 64 }, .{ "light", 48 }, .{ "seen", 64 } }) |x| {
-                g.free(&@field(d, x[0]));
-                @field(d, x[0]) = try g.alloc(@as(usize, room) * x[1]);
-            }
+            g.free(&d.list);
+            d.list = try g.alloc(@as(usize, room) * 64);
             d.room = room;
         }
         if (d.memory == 0) d.memory = try g.allocZero(memory_entries * 20);
-        if (d.lists == 0) d.lists = try g.alloc(list_room * 4);
         if (d.sprites == 0) d.sprites = try g.allocZero(most_sprites * 12);
         try g.write(d.list, std.mem.sliceAsBytes(d.sorted.items));
         d.gather(eye);
@@ -170,8 +189,25 @@ pub const Dust = struct {
         d.images[index] = image;
     }
 
+    fn roomFor(n: u32) u32 {
+        return @min(most, std.math.ceilPowerOfTwoAssert(u32, @max(n, 1024)));
+    }
     /// Trägt ein, was die Durchläufe brauchen; danach zeigt das Bild die Teilchen von jetzt.
-    pub fn prepare(d: *Dust, g: *Gpu, p: *gpu.Params) !void {
+    /// Zurück kommt, wie weit man im Bild davor sah.
+    pub fn prepare(d: *Dust, g: *Gpu, p: *gpu.Params, overlap: bool) !gpu.Ptr {
+        d.listed = false;
+        if (overlap or d.last.lists != 0) std.mem.swap(View, &d.now, &d.last);
+        const v = &d.now;
+        if (v.lists == 0) v.lists = try g.alloc(list_room * 4);
+        if (d.count > v.room) {
+            const room = roomFor(d.count);
+            v.room = 0;
+            inline for (.{ .{ "light", 48 }, .{ "seen", 64 } }) |x| {
+                g.free(&@field(v, x[0]));
+                @field(v, x[0]) = try g.alloc(@as(usize, room) * x[1]);
+            }
+            v.room = room;
+        }
         p.dust_count = d.count;
         p.dust_words = (d.count + 31) / 32;
         p.dust_wide = (p.width + tile - 1) / tile;
@@ -180,35 +216,36 @@ pub const Dust = struct {
         // zwischen zwei Bildern alle null, ihr Zeilenmaß darf sich ändern; der feste Teil steht davor.
         const front = n * (4 + most / 32 / 32 * 4 + 8);
         const bytes = front + n * p.dust_words * 4;
-        if (bytes > d.tiles_bytes or n != d.tiles_count) {
-            d.tiles_count = n;
-            g.free(&d.tiles);
-            d.tiles_bytes = 0;
-            d.tiles = try g.allocZero(bytes + bytes / 2);
-            d.tiles_bytes = bytes + bytes / 2;
+        if (bytes > v.tiles_bytes or n != v.tiles_count) {
+            v.tiles_count = n;
+            g.free(&v.tiles);
+            v.tiles_bytes = 0;
+            v.tiles = try g.allocZero(bytes + bytes / 2);
+            v.tiles_bytes = bytes + bytes / 2;
         }
-        try g.write(d.lists, std.mem.asBytes(&@as(u32, 0)));
-        try g.clear(d.tiles, n * 4);
+        try g.write(v.lists, std.mem.asBytes(&@as(u32, 0)));
+        try g.clear(v.tiles, n * 4);
         p.dust = d.list;
-        p.dust_light = d.light;
+        p.dust_light = v.light;
         p.dust_memory = d.memory;
-        p.dust_seen = d.seen;
-        p.dust_tiles = d.tiles + front;
-        p.dust_lists = d.lists;
+        p.dust_seen = v.seen;
+        p.dust_tiles = v.tiles + front;
+        p.dust_lists = v.lists;
         p.dust_room = list_room - 1;
         p.sprites = d.sprites;
         const pixels = @as(usize, p.width) * p.height;
-        if (pixels != d.pixels) {
-            d.pixels = 0;
-            g.free(&d.front);
-            d.front = try g.alloc(pixels * 4);
-            d.pixels = pixels;
-            d.frame = 0;
+        if (pixels != v.pixels) {
+            v.pixels = 0;
+            g.free(&v.front);
+            v.front = try g.alloc(pixels * 4);
+            v.pixels = pixels;
+            if (d.last.pixels != pixels) d.frame = 0;
         }
+        const before = if (d.last.pixels == pixels) d.last.front else v.front;
         // Was dahinter verborgen ist, sagt das Bild davor. Gab es keins mit Teilchen, ist alles weit weg
-        if (d.frame +% 1 != p.frame) try g.fill(d.front, 0x4b, pixels * 4);
+        if (d.frame +% 1 != p.frame) try g.fill(before, 0x4b, pixels * 4);
         d.frame = p.frame;
-        p.dust_front = d.front;
+        p.dust_front = v.front;
         p.glow_count = d.glow_count;
         p.glows = d.glows;
         // am Tag beginnt früher, was niemand mehr sieht
@@ -221,6 +258,7 @@ pub const Dust = struct {
         }
         p.dust_scene = d.handle;
         p.dust_index = d.index;
+        return before;
     }
     const smallest = 0.05;
 

@@ -47,6 +47,10 @@ fn parse(args: []const [:0]const u8) !Options {
             o.bench = true;
             continue;
         }
+        if (std.mem.eql(u8, a, "--serial")) {
+            serial = true;
+            continue;
+        }
         if (std.mem.eql(u8, a, "--storm")) {
             o.bench = true;
             o.storm = true;
@@ -232,9 +236,10 @@ fn panorama(s: f32) p.Camera {
     return .{ .eye = .{ 256, 66, 300 }, .forward = .{ @cos(a), -0.22, @sin(a) }, .up = .{ 0, 1, 0 }, .fov_y = 1.05 };
 }
 
+var serial = false; // `--serial`: Bilder überlappen sich nicht, zum Vergleich
 fn look(time: f32) p.Settings {
     if (worldm.plain) return .{ .exposure = 0.92 };
-    return .{ .exposure = 0.92, .adapt = 0.4, .time = time, .budget_ms = 8 };
+    return .{ .exposure = 0.92, .adapt = 0.4, .time = time, .budget_ms = 8, .flags = if (serial) 0 else p.overlap };
 }
 
 const Stats = struct {
@@ -478,8 +483,10 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
         try h.step(overland(w, @as(f32, @floatFromInt(if (edit) frames else 0)) * step).eye, 0);
         try h.wait();
     };
+    const far: f32 = @floatFromInt(if (edit) frames else 0);
+    var next = overland(w, far * step);
     for (pictures, whole, 0..) |*t, *a, i| {
-        const cam = overland(w, @as(f32, @floatFromInt(if (edit) frames + i else i)) * step); // liest Höhen, zählt nicht mit
+        const cam = next;
         const x = cam.eye[0] + cam.forward[0] * 40;
         const z = cam.eye[2] + cam.forward[2] * 40;
         const at = [3]i32{ @intFromFloat(x), @intFromFloat(w.height(x, z) - 1), @intFromFloat(z) };
@@ -487,6 +494,7 @@ fn journey(gpa: std.mem.Allocator, ctx: *p.Context, w: *worldm.World, o: Options
         try check(p.pyr_begin_render(ctx, &cam, &look(@as(f32, @floatFromInt(i)) / 160)));
         // ab hier arbeitet die GPU, und die CPU macht alles für das nächste Bild fertig
         if (herd) |*h| try h.wait();
+        next = overland(w, (far + @as(f32, @floatFromInt(i + 1))) * step);
         _ = try w.land.?.prepare(cam.eye); // ändert nichts Sichtbares
         const new = try w.land.?.light(cam.eye[0], cam.eye[2]);
         lights += @intFromBool(new);

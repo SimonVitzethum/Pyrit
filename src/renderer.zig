@@ -23,6 +23,7 @@ pub const RenderStats = extern struct { trace_ms: f32 = 0, filter_ms: f32 = 0 };
 pub const no_restir = 1;
 pub const reset = 2;
 pub const no_aa = 4;
+pub const overlap = 8;
 
 /// Einträge im Lichtcache, je 16 Byte
 const cache_entries = 1 << 21;
@@ -50,7 +51,8 @@ pub const Renderer = struct {
     took: f32 = 0, // Zeichenzeit des letzten Bildes in ms
     params: gpu.Params = .{}, // Kamera des letzten Bildes und feste Werte
     palette: gpu.Ptr = 0, // 4096 Farben, dahinter 4096 texture.Set
-    guide: [2]gpu.Ptr = .{ 0, 0 },
+    guide: [3]gpu.Ptr = @splat(0), // der dritte erst, wenn sich Bilder überlappen
+    guide_at: u32 = 0,
     reservoir: [2]gpu.Ptr = .{ 0, 0 },
     light: [4]gpu.Ptr = .{ 0, 0, 0, 0 }, // [2], [3]: Historie
     shade: [4]gpu.Ptr = .{ 0, 0, 0, 0 }, // Sicht auf die Sonne; [0], [1]: Historie
@@ -124,7 +126,7 @@ pub const Renderer = struct {
         const m = @as(usize, width) * height;
         const small = [2]u32{ shrunk(width, r.scale), shrunk(height, r.scale) };
         const n = @as(usize, small[0]) * small[1];
-        for (&r.guide) |*p| p.* = try r.g.allocZero(n * 16);
+        for (r.guide[0..2]) |*p| p.* = try r.g.allocZero(n * 16);
         for (&r.reservoir) |*p| p.* = try r.g.allocZero(n * 8);
         for (&r.light) |*p| p.* = try r.g.allocZero(n * 8);
         for (&r.shade) |*p| p.* = try r.g.allocZero(n * 8);
@@ -132,7 +134,7 @@ pub const Renderer = struct {
         r.params.glow_width = (width + 7) / 8;
         r.params.glow_height = (height + 7) / 8;
         for (&r.glow) |*p| p.* = try r.g.allocZero(@as(usize, r.params.glow_width) * r.params.glow_height * 8);
-        r.mover_pixels = try r.g.allocZero((n + 1) * 24); // das dritte Feld liegt auf 16 Byte
+        r.mover_pixels = try r.g.allocZero((n + 3) * 44); // drei Sätze, dann zweimal die Orte; die liegen auf 16 Byte
         r.hdr = try r.g.allocZero(m * 8);
         for (&r.images) |*p| p.* = try r.g.allocZero(m * 4);
         r.image = r.images[0];
@@ -281,8 +283,9 @@ pub const Renderer = struct {
         p.bounces = s.bounces;
         p.light_samples = s.light_samples;
         const k = p.frame & 1;
-        p.guide = r.guide[k];
-        p.guide_prev = r.guide[k ^ 1];
+        p.guide_prev = r.guide[r.guide_at];
+        r.guide_at = (r.guide_at + 1) % @as(u32, if (r.guide[2] != 0) 3 else 2);
+        p.guide = r.guide[r.guide_at];
         p.reservoir = r.reservoir[k];
         p.reservoir_prev = r.reservoir[k ^ 1];
         p.history = r.light[2 + (k ^ 1)];
@@ -319,6 +322,8 @@ pub const Renderer = struct {
         _ = try r.finish();
         // Dauert es zu lange, holt sich nur noch ein Viertel der Pixel je Bild neues Licht statt der Hälfte
         r.hurry = r.g.rivals.count == 0 and s.budget_ms > 0 and r.took > s.budget_ms * @as(f32, if (r.hurry) 0.8 else 1);
+        const over = s.flags & overlap != 0 and s.filter_passes == 2;
+        if (over and r.guide[2] == 0 and r.params.width != 0) r.guide[2] = try r.g.allocZero(@as(usize, r.params.width) * r.params.height * 16);
         var p = try r.prepare(world, c, s);
         // Nach Änderungen gilt altes Licht nur noch wenig, alte Lichtauswahl gar nicht
         if (r.scene_changed or r.lights_changed) r.settle = settle_frames;
@@ -354,16 +359,19 @@ pub const Renderer = struct {
         sunAxes(&p);
         if (try r.lenses.prepare(r.g, &p, world.lenses.items, r.scene_changed)) for ([_]gpu.Program{ .cast, .splat, .settle }) |x| add(&passes, &n, x, p);
         if (r.dust.count != 0) {
-            try r.dust.prepare(r.g, &p);
+            const front = try r.dust.prepare(r.g, &p, over);
             if (p.veil != 0) add(&passes, &n, .veil, p);
-            for ([_]gpu.Program{ .reach, .project, .collect }) |x| add(&passes, &n, x, p);
+            for ([_]gpu.Program{ .reach, .project, .collect }) |x| {
+                add(&passes, &n, x, p);
+                if (x == .reach) passes[n - 1].params.dust_front = front;
+            }
         }
         add(&passes, &n, .render, p);
         for (0..s.filter_passes) |i| {
             p.step = @as(u32, 1) << @intCast(i);
             p.last = @intFromBool(i + 1 == s.filter_passes);
             p.in = r.light[if (i == 0) 0 else if (i == 1) 2 + k else i & 1];
-            p.out = r.light[if (i == 0) 2 + k else (i & 1) ^ 1];
+            p.out = r.light[if (i == 0) 2 + k else if (over) i & 1 else (i & 1) ^ 1]; // [0] beschreibt schon das nächste
             p.shade = r.shade[if (i == 0) k else 2 + (i - 1 & 1)];
             p.shade_other = r.shade[2 + (i & 1)];
             add(&passes, &n, .filter, p);
@@ -398,7 +406,7 @@ pub const Renderer = struct {
         p.in = done;
         p.glow_image = r.glow[1];
         add(&passes, &n, .finish, p);
-        try r.g.submit(passes[0..n]);
+        try r.g.submit(passes[0..n], over);
         r.fresh = false;
         r.scene_changed = false;
         r.lights_changed = false;
@@ -422,7 +430,7 @@ pub const Renderer = struct {
             p.flags = gpu.flag_accumulate | gpu.flag_reset | gpu.flag_no_seed;
             p.max_history = 1;
             p.eye[3] = 0; // alles bis zum Voxel
-            try r.g.submit(&.{.{ .program = .render, .width = p.width, .height = p.height, .params = p }});
+            try r.g.submit(&.{.{ .program = .render, .width = p.width, .height = p.height, .params = p }}, false);
             _ = try r.finish();
         }
     }

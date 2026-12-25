@@ -65,6 +65,7 @@ fn mismatch(cam: p.Camera) f64 {
 pub fn main() !void {
     if (std.c.getenv("NUR")) |_| { // schneller Durchlauf für die Arbeit an Glas und Teilchen
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "feld")) return fieldShapes();
+        if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "ueber")) return overlapping();
         for ([_]*const fn () anyerror!void{ glass, particles, aura, caustic }) |f| {
             var one: ?*p.Context = null;
             ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &one));
@@ -107,6 +108,7 @@ pub fn main() !void {
     try moving();
     try reference();
     p.pyr_destroy(ctx);
+    try overlapping();
 
     ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &c));
     ctx = c.?;
@@ -1071,6 +1073,85 @@ fn moving() !void {
         seen += @intFromBool(@abs(@as(i32, x[0]) - x[2]) > 24);
     }
     report("Bewegtes so scharf wie Stehendes", wrong < seen / 25 and seen > w * h / 50 and busy == 2, "{d} von {d} Objektpunkten anders", .{ wrong, seen });
+}
+
+/// Dieselbe Fahrt einmal Bild für Bild und einmal mit überlappenden Bildern: Bewegtes, Teilchen, die kommen
+/// und gehen, Schein und Belichtung. Gelesen wird nur das letzte, sonst wartete doch jedes auf das vorige
+fn overlapping() !void {
+    const gpa = std.heap.c_allocator;
+    const wide = 1280;
+    const high = 720;
+    const pictures = try gpa.alloc([wide * high][4]u8, 4);
+    defer gpa.free(pictures);
+    const many = try gpa.alloc(p.Particle, 5000);
+    defer gpa.free(many);
+    var soup: std.ArrayList([3]f32) = .empty;
+    defer soup.deinit(gpa);
+    try sphere(&soup, null);
+    const kinds = try gpa.alloc(u16, soup.items.len / 3);
+    defer gpa.free(kinds);
+    @memset(kinds, 2);
+    var worst: [3]usize = @splat(0);
+    for ([_]u32{ 23, 32, 47 }) |frames| {
+        for (pictures, 0..) |*picture, run| { // zweimal Bild für Bild: so viel streut es ohnehin; zweimal überlappend
+            var one: ?*p.Context = null;
+            ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = wide, .height = high }, &one));
+            ctx = one.?;
+            defer p.pyr_destroy(ctx);
+            ok(p.pyr_set_material(ctx, 1, &.{ .color = .{ 0.7, 0.6, 0.5 } }));
+            ok(p.pyr_set_material(ctx, 2, &.{ .color = .{ 0.2, 0.4, 0.8 } }));
+            var cell: u32 = 0;
+            ok(p.pyr_create_cell(ctx, &@as([4096]u16, @splat(1)), &cell));
+            ok(p.pyr_set_cells(ctx, &.{ 0, 2, 0 }, &.{ 64, 1, 64 }, &@as([64 * 64]u32, @splat(cell))));
+            for (0..12) |i| ok(p.pyr_set_cells(ctx, &.{ @intCast(12 + i * 3), 3, @intCast(24 + i * 7 % 11) }, &.{ 1, 6, 1 }, &@as([6]u32, @splat(cell))));
+            ok(p.pyr_commit(ctx, null));
+            var mesh: u32 = 0;
+            ok(p.pyr_create_mesh(ctx, soup.items.ptr, @intCast(soup.items.len), null, null, @intCast(soup.items.len / 3), kinds.ptr, &mesh));
+            if (run == 3) { // hier schreibt das nächste Bild sicher schon, wenn dieses noch liest
+                const g = &ctx.g;
+                try g.push();
+                defer g.pop();
+                g.linger = .{ .ptr = try g.alloc(64 << 20), .bytes = 64 << 20 };
+            }
+            defer if (ctx.g.linger.ptr != 0) {
+                ctx.g.push() catch unreachable;
+                defer ctx.g.pop();
+                ctx.g.sync() catch unreachable;
+                ctx.g.free(&ctx.g.linger.ptr);
+            };
+            var prng = std.Random.DefaultPrng.init(4);
+            const r = prng.random();
+            for (many, 1..) |*q, i| q.* = .{ .position = .{ 16 + 32 * r.float(f32), 4 + 10 * r.float(f32), 18 + 24 * r.float(f32) }, .size = 0.03 + r.float(f32) * 0.2, .softness = r.float(f32), .emission = if (i % 9 == 0) 3 else 0, .id = @intCast(i) };
+            var seen: u64 = 0;
+            for (0..frames) |i| {
+                const t = @as(f32, @floatFromInt(i)) / 47;
+                const mover = p.Mover{ .mesh = mesh, .id = 5, .transform = .{ 2, 0, 0, 24 + 14 * t, 0, 2, 0, 6, 0, 0, 2, 22 } };
+                ok(p.pyr_set_movers(ctx, &.{mover}, 1));
+                for (many) |*q| q.position[1] += 0.02;
+                const flying: usize = if (i % 16 < 4) 0 else many.len - i * 60;
+                ok(p.pyr_set_particles(ctx, many.ptr, @intCast(flying)));
+                if (i % 5 == 0) ok(p.pyr_set_particles(ctx, many.ptr, @intCast(flying))); // auch zweimal je Bild
+                const cam = look(.{ 20 + 24 * t, 9 + 2 * t, 8 }, .{ 32, 6, 30 });
+                ok(p.pyr_begin_render(ctx, &cam, &.{ .adapt = 0.4, .flags = if (run >= 2 and i % 13 != 7) p.overlap else 0 }));
+                ok(p.pyr_finish_render(ctx, null));
+                if (i + 2 == frames) seen = p.pyr_image_pointer(ctx);
+            }
+            // das vorletzte: neben ihm hat noch eins gezeichnet
+            try ctx.g.push();
+            defer ctx.g.pop();
+            try ctx.g.readPicture(std.mem.sliceAsBytes(picture), seen);
+        }
+        for (&worst, [3]usize{ 1, 2, 3 }) |*x, k| {
+            var wrong: usize = 0;
+            for (pictures[0], pictures[k]) |a, b| {
+                var most: u32 = 0;
+                for (a, b) |c, d| most = @max(most, @abs(@as(i32, c) - d));
+                wrong += @intFromBool(most > 12);
+            }
+            x.* = @max(x.*, wrong);
+        }
+    }
+    report("überlappende Bilder wie einzelne", @max(worst[1], worst[2]) <= worst[0] + 40, "{d} Pixel weichen ab, mit aufgehaltenem Rest {d}, zwischen zwei gleichen Fahrten {d}", .{ worst[1], worst[2], worst[0] });
 }
 
 /// Hülle eines Quaders, von außen gegen den Uhrzeiger

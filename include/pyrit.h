@@ -81,7 +81,10 @@ typedef struct {
 enum {
     PYR_NO_RESTIR = 1,        /* no temporal reuse of light samples */
     PYR_RESET = 2,            /* forget the history (camera cut) */
-    PYR_NO_AA = 4             /* no anti-aliasing: exact pixel centres */
+    PYR_NO_AA = 4,            /* no anti-aliasing: exact pixel centres */
+    PYR_OVERLAP = 8           /* pyr_finish_render returns once the next picture may start: the last passes of this
+                                 one run beside its rays, about 6 % more pictures per second. Fetch the picture with
+                                 pyr_follow_render or pyr_read_image, both wait for it. Only with 2 filter passes. */
 };
 
 typedef struct { float trace_ms, filter_ms; } PyrRenderStats;

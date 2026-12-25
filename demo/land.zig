@@ -222,7 +222,7 @@ pub const Land = struct {
     lamps: std.AutoHashMapUnmanaged([2]i32, std.ArrayList(p.Light)) = .empty,
     lit: ?[2]i32 = null,
     soil: []bool = &.{}, // je Zelle: darauf läuft man, also kein Laub und kein Wasser
-    grounds: std.AutoHashMapUnmanaged([2]i32, *[256]i16) = .empty, // je Chunk
+    grounds: std.AutoHashMapUnmanaged([2]i32, *[2][256]i16) = .empty, // je Chunk, siehe `heights`
     gone: []?[*]const u8 = &.{},
     changed: std.AutoArrayHashMapUnmanaged([3]i32, void) = .empty,
     ready_at: ?[3]i32 = null, // hier hat `prepare` nichts mehr zu tun
@@ -335,25 +335,36 @@ pub const Land = struct {
     }
     /// Wie `height`, aber unter Bäumen und schnell
     pub fn ground(s: *Land, at: [2]i32) !f32 {
+        const all = try s.heights(at);
+        return @floatFromInt(all[0][@intCast((at[0] & 15) + 16 * (at[1] & 15))]);
+    }
+    /// Je Säule eines Chunks, wie hoch die Erde reicht und wie hoch überhaupt etwas
+    fn heights(s: *Land, at: [2]i32) !*const [2][256]i16 {
         const q = [2]i32{ at[0] >> 4, at[1] >> 4 };
         const e = try s.grounds.getOrPut(s.gpa, q);
         if (!e.found_existing) {
             errdefer _ = s.grounds.remove(q);
             const all = try s.chunk(q);
-            const h = try s.gpa.create([256]i16);
-            for (h, 0..) |*o, i| {
-                var y: usize = tall;
-                while (y != 0 and !s.soil[all[i + 256 * (y - 1)]]) y -= 1;
-                o.* = @intCast(y);
+            const h = try s.gpa.create([2][256]i16);
+            h.* = @splat(@splat(0));
+            var left: u32 = 2 * 256;
+            var y: usize = tall;
+            while (y != 0 and left != 0) : (y -= 1) {
+                const layer = all[256 * (y - 1) ..][0..256];
+                if (@reduce(.Or, @as(@Vector(256, u16), layer.*)) == 0) continue; // Luft
+                for (h, [2][]const bool{ s.soil, s.t.top }) |*o, counts| for (o, layer) |*top, x| if (top.* == 0 and counts[x]) {
+                    top.* = @intCast(y);
+                    left -= 1;
+                };
             }
             e.value_ptr.* = h;
         }
-        return @floatFromInt(e.value_ptr.*[@intCast((at[0] & 15) + 16 * (at[1] & 15))]);
+        return e.value_ptr.*;
     }
     pub fn height(s: *Land, x: f32, z: f32) f32 {
-        var at = [3]i32{ @intFromFloat(@floor(x)), tall - 1, @intFromFloat(@floor(z)) };
-        while (at[1] >= 0) : (at[1] -= 1) if (s.t.top[s.get(at) catch return 0]) return @floatFromInt(at[1] + 1);
-        return 0;
+        const at = [2]i32{ @intFromFloat(@floor(x)), @intFromFloat(@floor(z)) };
+        const all = s.heights(at) catch return 0;
+        return @floatFromInt(all[1][@intCast((at[0] & 15) + 16 * (at[1] & 15))]);
     }
 
     pub fn ready(s: *const Land, eye: [3]f32) bool {

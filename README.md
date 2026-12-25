@@ -102,6 +102,12 @@ The image passes, a quarter of the frame, trace no rays. While tracing, the shad
 Neither memory nor the RT cores are at their limit then: rays wait. With fewer warps in flight the
 time of a pass of primary rays rises almost in proportion.
 
+With `PYR_OVERLAP` the passes behind the first filter run beside the rays of the next picture. In the
+flight through the Minecraft world below that takes 5.9 instead of 6.3 ms per frame, and with RT cores 26 %
+and shaders 29 % busy over the whole frame instead of 23 % and 26 %; the GPU idles 1 % of the time instead
+of 8 %. The picture is the same up to the noise between two equal runs, which a test checks with the late
+passes held up on purpose. Building meshes beside the rays was slower: 7.7 instead of 6.4 ms.
+
 ### Minecraft worlds
 
 The demo flies through a saved world (overworld, 384 blocks high) with a view distance of 512

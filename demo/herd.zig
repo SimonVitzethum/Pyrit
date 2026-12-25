@@ -68,11 +68,19 @@ pub const Herd = struct {
     }
     fn advance(h: *Herd, eye: [3]f32, dt: f32) !void {
         const r = h.r.random();
+        var turned: [2][wide]f32 = undefined;
         for (h.beings, h.movers, 0..) |*b, *m, i| {
-            if (r.uintLessThan(u32, 256) == 0) b.turn = (r.float(f32) - 0.5) * 2;
-            b.heading += b.turn * dt;
-            const s = @sin(b.heading);
-            const c = @cos(b.heading);
+            if (i % wide == 0) { // die Drehung für die nächsten auf einmal
+                var heading: [wide]f32 = @splat(0);
+                for (h.beings[i..@min(i + wide, h.beings.len)], heading[0..@min(wide, h.beings.len - i)]) |*q, *a| {
+                    if (r.uintLessThan(u32, 256) == 0) q.turn = (r.float(f32) - 0.5) * 2;
+                    q.heading += q.turn * dt;
+                    a.* = q.heading;
+                }
+                turned = sincos(heading);
+            }
+            const s = turned[0][i % wide];
+            const c = turned[1][i % wide];
             var x = b.x - s * b.speed * dt; // vorn ist -z
             var z = b.z - c * b.speed * dt;
             var far = false;
@@ -102,3 +110,37 @@ pub const Herd = struct {
         }
     }
 };
+
+const wide = 16;
+/// Auf 1e-6 genau: auf ein Viertel des Kreises gebracht, dort die Reihe
+fn sincos(a: [wide]f32) [2][wide]f32 {
+    const V = @Vector(wide, f32);
+    const I = @Vector(wide, i32);
+    const x: V = a;
+    const quarter = @round(x * @as(V, @splat(2.0 / std.math.pi)));
+    // Pi/2 in zwei Teilen, damit beim Abziehen nichts verloren geht
+    const y = x - quarter * @as(V, @splat(1.5703125)) - quarter * @as(V, @splat(4.83826794897e-4));
+    const z = y * y;
+    const s = y + y * z * (@as(V, @splat(-1.6666654611e-1)) + z * (@as(V, @splat(8.3321608736e-3)) + z * @as(V, @splat(-1.9515295891e-4))));
+    const c = @as(V, @splat(1)) - z * @as(V, @splat(0.5)) + z * z * (@as(V, @splat(4.166664568298827e-2)) + z * (@as(V, @splat(-1.388731625493765e-3)) + z * @as(V, @splat(2.443315711809948e-5))));
+    const q: I = @intFromFloat(quarter);
+    const swap = q & @as(I, @splat(1)) != @as(I, @splat(0));
+    const one: I = @splat(1);
+    const minus_s = q & @as(I, @splat(2)) != @as(I, @splat(0));
+    const minus_c = (q + one) & @as(I, @splat(2)) != @as(I, @splat(0));
+    const u = @select(f32, swap, c, s);
+    const v = @select(f32, swap, s, c);
+    return .{ @select(f32, minus_s, -u, u), @select(f32, minus_c, -v, v) };
+}
+
+test "Sinus und Kosinus auf einmal" {
+    var a: [wide]f32 = undefined;
+    for (0..4000) |k| {
+        for (&a, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(k * wide + i)) - 32000) * 0.003;
+        const got = sincos(a);
+        for (a, got[0], got[1]) |x, s, c| {
+            try std.testing.expectApproxEqAbs(@sin(x), s, 2e-6);
+            try std.testing.expectApproxEqAbs(@cos(x), c, 2e-6);
+        }
+    }
+}

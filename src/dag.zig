@@ -63,13 +63,29 @@ pub const Dag = struct {
         d.reader = null;
     }
 
-    fn intern(d: *Dag, data: []const u32) Error!u32 {
+    /// Acht Wörter auf einmal, jede Spur für sich; am Ende eine nach der anderen gemischt
+    fn hashOf(data: []const u32) u32 {
+        const Lanes = @Vector(8, u32);
+        var lanes = Lanes{ 0x9E3779B1, 0x85EBCA77, 0xC2B2AE3D, 0x27D4EB2F, 0x165667B1, 0xD6E8FEB9, 0xB5297A4D, 0x68E31DA5 };
+        var i: usize = 0;
+        while (i < data.len) : (i += 8) {
+            const w: Lanes = if (i + 8 <= data.len) data[i..][0..8].* else blk: {
+                var rest: [8]u32 = @splat(0);
+                @memcpy(rest[0 .. data.len - i], data[i..]);
+                break :blk rest;
+            };
+            lanes = (lanes ^ w) *% @as(Lanes, @splat(0xCC9E2D51));
+            lanes ^= lanes >> @splat(15);
+        }
         var h: u64 = data.len *% 0x9E3779B97F4A7C15;
-        for (data) |w| {
-            h = (h ^ w) *% 0xff51afd7ed558ccd;
+        for (@as([4]u64, @bitCast(lanes))) |x| {
+            h = (h ^ x) *% 0xff51afd7ed558ccd;
             h ^= h >> 32;
         }
-        const hash: u32 = @truncate(h);
+        return @truncate(h);
+    }
+    fn intern(d: *Dag, data: []const u32) Error!u32 {
+        const hash = hashOf(data);
         if (d.used * 2 >= d.table.len) try d.grow();
         const mask = d.table.len - 1;
         var i = hash & mask;
@@ -122,14 +138,14 @@ pub const Dag = struct {
     /// nur sich selbst gleich. Wer die Maske liest, bemerkt ihn nicht.
     fn node(d: *Dag, children: *const [64]u32, tag: u32) Error!u32 {
         var data: [67]u32 = undefined;
-        var mask: u64 = 0;
-        var n: usize = 2;
-        for (children, 0..) |c, i| if (c != 0) {
-            mask |= @as(u64, 1) << @intCast(i);
-            data[n] = c;
-            n += 1;
-        };
+        const mask: u64 = @bitCast(@as(@Vector(64, u32), children.*) != @as(@Vector(64, u32), @splat(0)));
         if (mask == 0) return 0;
+        var n: usize = 2;
+        var left = mask;
+        while (left != 0) : (left &= left - 1) {
+            data[n] = children[@ctz(left)];
+            n += 1;
+        }
         data[0] = @truncate(mask);
         data[1] = @truncate(mask >> 32);
         if (tag != 0) {
@@ -142,12 +158,11 @@ pub const Dag = struct {
     fn expand(d: *const Dag, n: u32, children: *[64]u32) void {
         const w = d.words.items;
         const mask = @as(u64, w[n]) | @as(u64, w[n + 1]) << 32;
-        var k: usize = n + 2;
-        for (children, 0..) |*c, i| {
-            if (mask >> @intCast(i) & 1 != 0) {
-                c.* = w[k];
-                k += 1;
-            } else c.* = 0;
+        children.* = @splat(0);
+        var left = mask;
+        for (w[n + 2 ..][0..@popCount(mask)]) |c| {
+            children[@ctz(left)] = c;
+            left &= left - 1;
         }
     }
 
@@ -162,13 +177,17 @@ pub const Dag = struct {
         return d.makeTagged(v, 0);
     }
 
+    /// Zeile i (y, dann z) des Würfels k aus 4^3 Voxeln
+    inline fn rowOf(k: usize, i: usize) usize {
+        return voxelIndex((k & 3) * 4, (k >> 2 & 3) * 4 + (i & 3), (k >> 4) * 4 + (i >> 2));
+    }
     pub fn makeTagged(d: *Dag, v: *const Voxels, tag: u32) Error!u32 {
         var children: [64]u32 = undefined;
         for (&children, 0..) |*c, k| {
-            var brick: [64]u16 = undefined;
-            for (&brick, 0..) |*b, i| b.* = v[voxelIndex((k & 3) * 4 + (i & 3), (k >> 2 & 3) * 4 + (i >> 2 & 3), (k >> 4) * 4 + (i >> 4))];
+            var brick: [16]u64 = undefined; // je Zeile vier Voxel auf einmal
+            for (&brick, 0..) |*b, i| b.* = @bitCast(v[rowOf(k, i)..][0..4].*);
             const data: [32]u32 = @bitCast(brick);
-            c.* = if (std.mem.allEqual(u32, &data, 0)) 0 else try d.intern(&data);
+            c.* = if (@reduce(.Or, @as(@Vector(16, u64), brick)) == 0) 0 else try d.intern(&data);
         }
         return d.node(&children, tag);
     }
@@ -179,7 +198,7 @@ pub const Dag = struct {
         d.expand(cell, &children);
         for (children, 0..) |c, k| if (c != 0) {
             const brick: *const [64]u16 = @ptrCast(d.words.items[c..].ptr);
-            for (brick, 0..) |b, i| v[voxelIndex((k & 3) * 4 + (i & 3), (k >> 2 & 3) * 4 + (i >> 2 & 3), (k >> 4) * 4 + (i >> 4))] = b;
+            for (0..16) |i| v[rowOf(k, i)..][0..4].* = brick[4 * i ..][0..4].*;
         };
     }
 

@@ -99,50 +99,92 @@ pub inline fn gridIndex(x: usize, y: usize, z: usize) usize { // 0 = Rand
     return x + (edge + 2) * (y + (edge + 2) * z);
 }
 
+/// Je Schicht quer zur Achse `a` 16 Zeilen (c) aus 16 Bit (b): welche Flächen in Richtung `dir` frei liegen
+const Layers = [edge][edge]u16;
+fn exposed(solid: *const Grid, hides: *const Cover, a: usize, dir: usize) Layers {
+    const Row = @Vector(edge, u8);
+    const facing: Row = @splat(@as(u8, 2) >> @intCast(dir) << @intCast(2 * a)); // Seite des Nachbarn, die her zeigt
+    const none: Row = @splat(0);
+    const full: *const [@sizeOf(Grid)]u8 = @ptrCast(solid);
+    var out: Layers = undefined;
+    for (0..edge) |z| {
+        var rows: [edge]u16 = undefined; // je y ein Bit je x
+        for (&rows, 0..) |*row, y| {
+            const at = gridIndex(1, y + 1, z + 1);
+            const next = if (dir == 1) at + stride[a] else at - stride[a];
+            const here: Row = full[at..][0..edge].*;
+            const beside: Row = hides[next..][0..edge].*;
+            row.* = @as(u16, @bitCast(here != none)) & @as(u16, @bitCast(beside & facing == none));
+        }
+        switch (a) {
+            0 => for (transposed(rows), &out) |r, *slice| {
+                slice[z] = r;
+            },
+            1 => for (rows, &out) |r, *slice| {
+                slice[z] = r; // hier noch b und c vertauscht
+            },
+            else => out[z] = rows,
+        }
+    }
+    if (a == 1) for (&out) |*slice| {
+        slice.* = transposed(slice.*);
+    };
+    return out;
+}
+/// Bit j von Zeile k wird Bit k von Zeile j
+fn transposed(rows: [edge]u16) [edge]u16 {
+    var x = rows;
+    inline for (.{ .{ 8, 0x00ff }, .{ 4, 0x0f0f }, .{ 2, 0x3333 }, .{ 1, 0x5555 } }) |s| {
+        var k: usize = 0;
+        while (k < edge) : (k = (k | s[0]) + 1 & ~@as(usize, s[0])) {
+            const t = (x[k] >> s[0] ^ x[k | s[0]]) & s[1];
+            x[k] ^= t << s[0];
+            x[k | s[0]] ^= t;
+        }
+    }
+    return x;
+}
+
 /// Flächen aller `solid`-Elemente, die der Nachbar nicht verdeckt. Hört auf, sobald `m`
 /// mehr als `most` Dreiecke hat.
 pub fn surface(m: *Mesh, gpa: Allocator, solid: *const Grid, hides: *const Cover, scale: f32, origin: [3]f32, most: usize) !void {
     for (0..3) |a| {
         const b = (a + 1) % 3;
         const c = (a + 2) % 3;
-        for (0..2) |dir| for (0..edge) |i| {
-            const facing = @as(u8, 2) >> @intCast(dir) << @intCast(2 * a); // Seite des Nachbarn, die her zeigt
-            var rows: [edge]u32 = @splat(0); // je Zeile eine Bitmaske sichtbarer Flächen
-            var any: u32 = 0;
-            for (&rows, 0..) |*row, k| {
-                for (0..edge) |j| {
-                    const at = (i + 1) * stride[a] + (j + 1) * stride[b] + (k + 1) * stride[c];
-                    const next = if (dir == 1) at + stride[a] else at - stride[a];
-                    if (solid[at] and hides[next] & facing == 0) row.* |= @as(u32, 1) << @intCast(j);
-                }
-                any |= row.*;
+        for (0..2) |dir| {
+            var across: [3]f32 = @splat(0);
+            across[a] = if (dir == 1) 1 else -1;
+            const normal = pack12(across);
+            for (exposed(solid, hides, a, dir), 0..) |slice, i| {
+                const any = @reduce(.Or, @as(@Vector(edge, u16), slice));
+                var rows: [edge]u32 = @as(@Vector(edge, u16), slice);
+                if (any == 0) continue;
+                if (m.len() > most) return;
+                for (0..edge) |k| while (rows[k] != 0) {
+                    const j = @ctz(rows[k]);
+                    const w = @ctz(~(rows[k] >> @intCast(j)));
+                    const run = (@as(u32, 1) << @intCast(w)) - 1 << @intCast(j);
+                    var h: usize = 1;
+                    while (k + h < edge and rows[k + h] & run == run) h += 1;
+                    for (rows[k..][0..h]) |*r| r.* &= ~run;
+                    var q: [4][3]f32 = undefined; // von außen gegen den Uhrzeiger
+                    for (&q, 0..) |*p, z| {
+                        p[a] = origin[a] + scale * @as(f32, @floatFromInt(i + dir));
+                        p[b] = origin[b] + scale * @as(f32, @floatFromInt(j + @as(usize, if (z == 2 or z == 3 - 2 * dir) w else 0)));
+                        p[c] = origin[c] + scale * @as(f32, @floatFromInt(k + if (z == 2 or z == 1 + 2 * dir) h else 0));
+                    }
+                    try m.triangles.appendSlice(gpa, &.{ .{ q[0], q[1], q[2] }, .{ q[0], q[2], q[3] } });
+                    try m.attributes.appendNTimes(gpa, .{ .normal = normal, .material = 0 }, 2);
+                };
             }
-            if (any == 0) continue;
-            if (m.len() > most) return;
-            for (0..edge) |k| while (rows[k] != 0) {
-                const j = @ctz(rows[k]);
-                const w = @ctz(~(rows[k] >> @intCast(j)));
-                const run = (@as(u32, 1) << @intCast(w)) - 1 << @intCast(j);
-                var h: usize = 1;
-                while (k + h < edge and rows[k + h] & run == run) h += 1;
-                for (rows[k..][0..h]) |*r| r.* &= ~run;
-                var q: [4][3]f32 = undefined; // von außen gegen den Uhrzeiger
-                for (&q, 0..) |*p, z| {
-                    p[a] = origin[a] + scale * @as(f32, @floatFromInt(i + dir));
-                    p[b] = origin[b] + scale * @as(f32, @floatFromInt(j + @as(usize, if (z == 2 or z == 3 - 2 * dir) w else 0)));
-                    p[c] = origin[c] + scale * @as(f32, @floatFromInt(k + if (z == 2 or z == 1 + 2 * dir) h else 0));
-                }
-                try m.add(gpa, .{ q[0], q[1], q[2] }, 0);
-                try m.add(gpa, .{ q[0], q[2], q[3] }, 0);
-            };
-        };
+        }
     }
 }
 
 /// Flächen eines Rasters aus `size` Materialien (0 = Luft) samt Rand, nach Material
 /// zusammengefasst: die des durchsichtigen oder die des übrigen. Durchsichtiges verdeckt nur
 /// Durchsichtiges; was `flat` ist, steht im obersten Würfel nur bis zur Höhe `heights[0]`. Materialien mit
-/// `layer` sind dünne Schichten am Boden ihres Würfels, `heights[1]` hoch.
+/// `slice` sind dünne Schichten am Boden ihres Würfels, `heights[1]` hoch.
 pub fn blocks(m: *Mesh, gpa: Allocator, size: [3]u32, grid: []const u16, clear: []const bool, flat: []const bool, water: bool, heights: [2]f32) !void {
     const step = [3]usize{ 1, size[0] + 2, @as(usize, size[0] + 2) * (size[1] + 2) };
     const n = @max(size[0], size[1], size[2]);

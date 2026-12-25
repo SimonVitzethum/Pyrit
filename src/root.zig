@@ -31,6 +31,7 @@ pub const Hit = worldm.Hit;
 pub const Distant = worldm.Block;
 pub const Camera = renderer.Camera;
 pub const Settings = renderer.Settings;
+pub const overlap = renderer.overlap;
 pub const RenderStats = renderer.RenderStats;
 pub const CommitStats = worldm.CommitStats;
 
