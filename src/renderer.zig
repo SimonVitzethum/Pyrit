@@ -318,7 +318,7 @@ pub const Renderer = struct {
     pub fn begin(r: *Renderer, world: *const World, c: *const Camera, s: *const Settings) !void {
         _ = try r.finish();
         // Dauert es zu lange, holt sich nur noch ein Viertel der Pixel je Bild neues Licht statt der Hälfte
-        r.hurry = s.budget_ms > 0 and r.took > s.budget_ms * @as(f32, if (r.hurry) 0.8 else 1);
+        r.hurry = r.g.rivals.count == 0 and s.budget_ms > 0 and r.took > s.budget_ms * @as(f32, if (r.hurry) 0.8 else 1);
         var p = try r.prepare(world, c, s);
         // Nach Änderungen gilt altes Licht nur noch wenig, alte Lichtauswahl gar nicht
         if (r.scene_changed or r.lights_changed) r.settle = settle_frames;

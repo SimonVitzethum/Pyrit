@@ -284,9 +284,11 @@
 // One hit path for every geometry. Per triangle: normal (24 bits), material (16), smooth normals (24).
 // Material 0 = ask the DAG; the upper bits then number the cell (or, with bit 23, section). Leaves the true normal in n and the smooth one in s_n; both
 // face the ray. MASK 1: everything but water, 3: all.
-#define CLOSEST(MASK) { .reg .u32 h_, pr, ii, on, sg_, sm, o0, o1, o2, b0_, b1_;  .reg .u64 a_;  .reg .f32 dc, sn;  .reg .pred q_; \
+#define SEEK(MASK) { CROWDED(cm_, MASK)  TRAVERSE(ox, oy, oz, dx, dy, dz, 1e5, 1, cm_) }
+#define CLOSEST(MASK) SEEK(MASK)  SURFACE
+// what the last ray has hit
+#define SURFACE { .reg .u32 h_, pr, ii, on, sg_, sm, o0, o1, o2, b0_, b1_;  .reg .u64 a_;  .reg .f32 dc, sn;  .reg .pred q_; \
     mov.u32 mover, 0;  mov.u32 pr, 0;  mov.u32 ii, 0;  mov.u32 b0_, 0;  mov.u32 b1_, 0;  BENDING(.reg .u32 a_l;  mov.u32 coarse, 0;) \
-    { CROWDED(cm_, MASK)  TRAVERSE(ox, oy, oz, dx, dy, dz, 1e5, 1, cm_) } \
     call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 hit, h_, 0;  @!hit bra CLEND; \
     call (th), _optix_hitobject_get_ray_tmax, (); \
     call (ii), _optix_hitobject_get_hitkind, ();  setp.gt.u32 q_, ii, 127;  @q_ bra MESH; \
@@ -675,28 +677,16 @@ ENTRY(render)
     .reg .u64 am;  MOVING(.reg .u32 crowd;)
     .reg .f32 mz, d0x, d0y, d0z, ppx, ppy, pz, hr, hg, hb, hl, hw, ex, ey, ez;
     .reg .f32 c0r, c0g, c0b, c0v, c1r, c1g, c1b, c1v, c2r, c2g, c2b, c2v, gr, gg, gb, a1r, a1g, a1b, ns1, sr, sg, sb, sv;
-    .reg .pred hit, p, vis, rest, haspp, f0, f1, f2;
+    .reg .pred hit, p, vis, rest, haspp, f0, f1, f2, sent;
 
-    // some ways through the kernel read these before a hit has set them; bench/uninit.py finds such registers
-    TEXTURED(mov.f32 glr, 0.0;  mov.f32 glg, 0.0;  mov.f32 glb, 0.0;)
-    setp.ne.u32 haspp, 0, 0;  mov.u32 num, 0;  mov.u32 trimat, 0;  mov.u32 mprim, 0;
-    mov.f32 ppx, 0.0;  mov.f32 ppy, 0.0;  mov.f32 pz, 0.0;  mov.f32 th, 0.0;  mov.f32 nx, 0.0;  mov.f32 ny, 0.0;  mov.f32 nz, 0.0;  mov.f32 snx, 0.0;  mov.f32 sny, 0.0;
-    mov.f32 snz, 0.0;  mov.f32 c0r, 0.0;  mov.f32 c0g, 0.0;  mov.f32 c0b, 0.0;  mov.f32 hr, 0.0;  mov.f32 hg, 0.0;  mov.f32 hb, 0.0;  mov.f32 mvu, 0.0;  mov.f32 mvv, 0.0;
-    BENDING(mov.u32 skin, 0;  mov.u32 leaves, 0;  mov.f32 gsr, 0.0;  mov.f32 gsg, 0.0;  mov.f32 gsb, 0.0;)
+    // The first ray goes out before anything else is set: what is alive while a ray is on its way has to be kept for it,
+    // and here that is only the ray itself (3 % of the pass)
     INDEX(px, py)
 #ifdef DUST
     // the rows below the picture belong to the particles
-    { .reg .u32 h_;  .reg .pred p_;  CU(h_, P_H)  setp.ge.u32 p_, py, h_;  @p_ bra PARTICLE; }
+    { .reg .u32 h_;  .reg .pred p_;  CU(h_, P_H)  setp.ge.u32 p_, py, h_;  @p_ bra SENT; }
 #endif
-    CU(pw, P_W)  CU(ph, P_H)  CP(as, P_AS)  CP(am, P_MOVERS)  MOVING(mov.u32 crowd, 48;)  CU(flags, P_FLAGS)
-    mad.lo.u32 pix, py, pw, px;
-    CU(rng, P_FRAME)
-    mad.lo.u32 rng, rng, 747796405, 2891336453;
-    xor.b32 rng, rng, pix;
-    RNDU(tu)
-    mov.u32 rng, tu;
-    RNDU(tu)
-
+    CU(pw, P_W)  CU(ph, P_H)  CP(as, P_AS)  MOVING(mov.u32 crowd, 48;)
     cvt.rn.f32.u32 u, px;  cvt.rn.f32.u32 v, py;  cvt.rn.f32.u32 r0, pw;  cvt.rn.f32.u32 r1, ph;
     CF(r2, P_JX)  add.f32 u, u, r2;  CF(r2, P_JY)  add.f32 v, v, r2;
     add.f32 u, u, 0.5;  add.f32 v, v, 0.5;
@@ -710,6 +700,29 @@ ENTRY(render)
     mul.f32 dx, dx, zv;  mul.f32 dy, dy, zv;  mul.f32 dz, dz, zv;
     mov.f32 d0x, dx;  mov.f32 d0y, dy;  mov.f32 d0z, dz;
     CV3(ox, oy, oz, P_EYE)
+    CV3(sx, sy, sz, P_SUN)  CV3(scr, scg, scb, P_SUNC)
+    SEEK(3)
+SENT:
+    setp.eq.u32 sent, 0, 0;
+
+    // some ways through the kernel read these before a hit has set them; bench/uninit.py finds such registers
+    TEXTURED(mov.f32 glr, 0.0;  mov.f32 glg, 0.0;  mov.f32 glb, 0.0;)
+    setp.ne.u32 haspp, 0, 0;  mov.u32 num, 0;  mov.u32 trimat, 0;  mov.u32 mprim, 0;
+    mov.f32 ppx, 0.0;  mov.f32 ppy, 0.0;  mov.f32 pz, 0.0;  mov.f32 th, 0.0;  mov.f32 nx, 0.0;  mov.f32 ny, 0.0;  mov.f32 nz, 0.0;  mov.f32 snx, 0.0;  mov.f32 sny, 0.0;
+    mov.f32 snz, 0.0;  mov.f32 c0r, 0.0;  mov.f32 c0g, 0.0;  mov.f32 c0b, 0.0;  mov.f32 hr, 0.0;  mov.f32 hg, 0.0;  mov.f32 hb, 0.0;  mov.f32 mvu, 0.0;  mov.f32 mvv, 0.0;
+    BENDING(mov.u32 skin, 0;  mov.u32 leaves, 0;  mov.f32 gsr, 0.0;  mov.f32 gsg, 0.0;  mov.f32 gsb, 0.0;)
+#ifdef DUST
+    { .reg .u32 h_;  .reg .pred p_;  CU(h_, P_H)  setp.ge.u32 p_, py, h_;  @p_ bra PARTICLE; }
+#endif
+    CP(am, P_MOVERS)  CU(flags, P_FLAGS)
+    mad.lo.u32 pix, py, pw, px;
+    CU(rng, P_FRAME)
+    mad.lo.u32 rng, rng, 747796405, 2891336453;
+    xor.b32 rng, rng, pix;
+    RNDU(tu)
+    mov.u32 rng, tu;
+    RNDU(tu)
+
     CV3(sx, sy, sz, P_SUN)  CV3(scr, scg, scb, P_SUNC)
     // a point on the sun disc for this pixel: soft shadow edges
     BLUE(r0, r1, 3)
@@ -736,7 +749,10 @@ ENTRY(render)
     // ---------------- primary visibility, followed through water and metal
 PRIM:
     DUSTY(mov.f32 fromx, ox;  mov.f32 fromy, oy;  mov.f32 fromz, oz;)
-    CLOSEST(mask0)  MOVING(mov.u32 crowd, 32;)
+    @sent bra SEEN;
+    SEEK(mask0)
+SEEN:
+    SURFACE  setp.ne.u32 sent, 0, 0;  MOVING(mov.u32 crowd, 32;)
     mov.u32 pmov, mover;  mov.u32 mold, 0;  mov.f32 mvx, 0.0;  mov.f32 mvy, 0.0;  mov.f32 mvz, 0.0;
 #ifdef MOVERS
     setp.eq.u32 p, mover, 0;  @p bra STANDS;

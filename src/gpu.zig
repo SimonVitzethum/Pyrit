@@ -177,6 +177,7 @@ pub const Gpu = struct {
     rivals: Rivals = .{},
     round_modules: [2][2]optix.Module = @splat(@splat(null)), // Schnitt mit Kugeln und runden Strecken; ohne, mit Teilchen
     field_modules: [2]optix.Module = @splat(null),
+    field_source: []const u8 = @embedFile("field_ptx"),
     groups: [7]optix.ProgramGroup = @splat(null), // Strahlenkernel, Fehlschuss, Treffer je Art
     pipeline: optix.Pipeline = null,
     sbt: optix.ShaderBindingTable = undefined,
@@ -518,7 +519,7 @@ pub const Gpu = struct {
 
     fn createPipeline(g: *Gpu) Error!void {
         try g.checkOx(g.ox.ft.optixDeviceContextCreate(g.context, &.{}, &g.optix_context), "");
-        try g.build(ray_kernels[0], false);
+        try g.build(ray_kernels[0], false, 0);
     }
 
     const ray_kernels = blk: {
@@ -552,12 +553,13 @@ pub const Gpu = struct {
             std.mem.swap(Ptr, &g.sbt_memory, &old[3]);
             g.sbt = old[4];
         }
-        try g.build(ray_kernels[kernel], kernel & 8 != 0);
+        try g.build(ray_kernels[kernel], kernel & 8 != 0, 0);
         g.kernel = kernel;
         g.rivals.load(g);
     }
 
-    fn build(g: *Gpu, source: []const u8, dusty: bool) Error!void {
+    /// `registers`: höchstens so viele je Strahl, 0 überlässt es OptiX (128)
+    fn build(g: *Gpu, source: []const u8, dusty: bool, registers: u16) Error!void {
         const ptx = exact(source) catch return noRoom();
         defer gpa.free(ptx);
         var log: [4096]u8 = @splat(0);
@@ -571,11 +573,11 @@ pub const Gpu = struct {
             .pipelineLaunchParamsSizeInBytes = @sizeOf(Params),
             .usesPrimitiveTypeFlags = optix.primitive_type_flags_custom | optix.primitive_type_flags_triangle | optix.primitive_type_flags_sphere | optix.primitive_type_flags_round_linear,
         };
-        try g.checkOx(ft.optixModuleCreate(g.optix_context, &.{}, &po, ptx.ptr, ptx.len, &log, &n, &g.module), &log);
+        try g.checkOx(ft.optixModuleCreate(g.optix_context, &.{ .maxRegisterCount = registers }, &po, ptx.ptr, ptx.len, &log, &n, &g.module), &log);
         const round = &g.round_modules[@intFromBool(dusty)];
         const field_module = &g.field_modules[@intFromBool(dusty)];
         if (field_module.* == null) {
-            const field = exact(@embedFile("field_ptx")) catch return noRoom();
+            const field = exact(g.field_source) catch return noRoom();
             defer gpa.free(field);
             n = log.len;
             try g.checkOx(ft.optixModuleCreate(g.optix_context, &.{}, &po, field.ptr, field.len, &log, &n, field_module), &log);
@@ -627,7 +629,7 @@ pub const Gpu = struct {
     }
 
     /// Vergleicht Kernel im laufenden Betrieb: PYRIT_COMPARE nennt Ordner (mit : getrennt) mit anderen
-    /// Fassungen von raysN.ptx und image.ptx. Alle 16 Bilder kommt die nächste dran, so trifft Takt, Wärme und
+    /// Fassungen von raysN.ptx, field.ptx und image.ptx, Ordner@96 mit höchstens 96 Registern. Jedes Bild verfolgt dabei gleich viele Strahlen. Alle 16 Bilder kommt die nächste dran, so trifft Takt, Wärme und
     /// Inhalt alle gleich; nach je 700 Bildern stehen die Mittel auf stderr.
     const Rivals = struct {
         const most = 6;
@@ -650,17 +652,25 @@ pub const Gpu = struct {
             const list = std.mem.span(std.c.getenv("PYRIT_COMPARE") orelse return);
             v.* = .{};
             var it = std.mem.splitScalar(u8, list, ':');
-            while (it.next()) |folder| {
+            while (it.next()) |entry| {
                 if (v.count == most) break;
+                const at = std.mem.indexOfScalar(u8, entry, '@') orelse entry.len;
+                const folder = entry[0..at];
+                const registers = if (at < entry.len) std.fmt.parseInt(u16, entry[at + 1 ..], 10) catch 0 else 0;
                 var name: [32]u8 = undefined;
                 if (fetch(folder, std.fmt.bufPrint(&name, "rays{d}.ptx", .{g.kernel}) catch unreachable)) |source| {
                     const mine = Fields{ g.pipeline, g.groups, g.module, g.sbt_memory, g.sbt };
-                    if (g.build(source, g.kernel & 8 != 0)) v.rays[v.count] = .{ g.pipeline, g.groups, g.module, g.sbt_memory, g.sbt } else |_| std.debug.print("Vergleich: {s}: {s}\n", .{ folder, std.mem.sliceTo(&message, 0) });
+                    // ein eigenes Schnittprogramm nur, wo der Ordner eines hat
+                    const field = &g.field_modules[@intFromBool(g.kernel & 8 != 0)];
+                    const usual = .{ field.*, g.field_source };
+                    if (fetch(folder, "field.ptx")) |x| field.*, g.field_source = .{ null, x };
+                    defer field.*, g.field_source = usual;
+                    if (g.build(source, g.kernel & 8 != 0, registers)) v.rays[v.count] = .{ g.pipeline, g.groups, g.module, g.sbt_memory, g.sbt } else |_| std.debug.print("Vergleich: {s}: {s}\n", .{ folder, std.mem.sliceTo(&message, 0) });
                     g.pipeline, g.groups, g.module, g.sbt_memory, g.sbt = mine;
                 }
                 if (fetch(folder, "image.ptx")) |source| {
                     const mine = .{ g.image_module, g.kernels };
-                    if (g.loadImage(source)) v.images[v.count] = g.kernels else |_| std.debug.print("Vergleich: {s}: {s}\n", .{ folder, std.mem.sliceTo(&message, 0) });
+                    if (g.loadImage(source, registers)) v.images[v.count] = g.kernels else |_| std.debug.print("Vergleich: {s}: {s}\n", .{ folder, std.mem.sliceTo(&message, 0) });
                     g.image_module, g.kernels = mine;
                 }
                 v.count += 1;
@@ -684,15 +694,15 @@ pub const Gpu = struct {
 
     /// Durchläufe ohne Strahlen sind gewöhnliche CUDA-Kernel
     fn loadKernels(g: *Gpu) Error!void {
-        try g.loadImage(@embedFile("image_ptx"));
+        try g.loadImage(@embedFile("image_ptx"), 0);
     }
-    fn loadImage(g: *Gpu, source: []const u8) Error!void {
+    fn loadImage(g: *Gpu, source: []const u8, registers: u16) Error!void {
         const ptx = exact(source) catch return noRoom();
         defer gpa.free(ptx);
         var log: [4096]u8 = @splat(0);
-        const options = [_]c_int{ cuda.jit_error_log_buffer, cuda.jit_error_log_buffer_size };
-        const values = [_]?*anyopaque{ &log, @ptrFromInt(log.len) };
-        const e = g.cu.cuModuleLoadDataEx(&g.image_module, ptx.ptr, options.len, &options, &values);
+        const options = [_]c_int{ cuda.jit_error_log_buffer, cuda.jit_error_log_buffer_size, cuda.jit_max_registers };
+        const values = [_]?*anyopaque{ &log, @ptrFromInt(log.len), @ptrFromInt(registers) };
+        const e = g.cu.cuModuleLoadDataEx(&g.image_module, ptx.ptr, if (registers == 0) 2 else options.len, &options, &values);
         if (e != 0) {
             setMessage("CUDA: {s}\n{s}", .{ g.cu.errorString(e), std.mem.sliceTo(&log, 0) });
             return error.Gpu;

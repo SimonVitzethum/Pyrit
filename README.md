@@ -99,6 +99,8 @@ Nsight Systems at 20 kHz, last 1.6 s of continuous rendering, mean throughput of
 
 The image passes, a quarter of the frame, trace no rays. While tracing, the shader registers are
 83 to 86 % taken, so few more rays fit in flight, and 15 of 32 lanes per warp are active.
+Neither memory nor the RT cores are at their limit then: rays wait. With fewer warps in flight the
+time of a pass of primary rays rises almost in proportion.
 
 ### Minecraft worlds
 

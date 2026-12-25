@@ -12,6 +12,7 @@ pub const CUevent = ?*opaque {};
 pub const CUmodule = ?*opaque {};
 pub const CUfunction = ?*opaque {};
 pub const jit_error_log_buffer: c_int = 5;
+pub const jit_max_registers: c_int = 0;
 pub const jit_error_log_buffer_size: c_int = 6;
 
 /// Feldnamen = exportierte Symbolnamen
