@@ -59,6 +59,7 @@ pub const Renderer = struct {
     image: gpu.Ptr = 0,
     images: [2]gpu.Ptr = @splat(0), // abwechselnd: das letzte darf noch jemand lesen, während das nächste entsteht
     accumulation: gpu.Ptr = 0,
+    bounce: gpu.Ptr = 0,
     hdr: gpu.Ptr = 0,
     mover_pixels: gpu.Ptr = 0,
     resolved: [2]gpu.Ptr = .{ 0, 0 },
@@ -111,6 +112,7 @@ pub const Renderer = struct {
         for (&r.shade) |*p| r.g.free(p);
         for (&r.resolved) |*p| r.g.free(p);
         for (&r.glow) |*p| r.g.free(p);
+        r.g.free(&r.bounce);
         r.g.free(&r.mover_pixels);
         r.g.free(&r.hdr);
         for (&r.images) |*p| r.g.free(p);
@@ -129,6 +131,7 @@ pub const Renderer = struct {
         for (r.guide[0..2]) |*p| p.* = try r.g.allocZero(n * 16);
         for (&r.reservoir) |*p| p.* = try r.g.allocZero(n * 8);
         for (&r.light) |*p| p.* = try r.g.allocZero(n * 8);
+        r.bounce = try r.g.allocZero(n * 40 + 16);
         for (&r.shade) |*p| p.* = try r.g.allocZero(n * 8);
         for (&r.resolved) |*p| p.* = try r.g.allocZero(m * 8);
         r.params.glow_width = (width + 7) / 8;
@@ -295,6 +298,7 @@ pub const Renderer = struct {
         r.image = r.images[p.frame & 1];
         p.image = r.image;
         p.accumulation = r.accumulation;
+        p.bounce = r.bounce;
         return p.*;
     }
 
@@ -345,6 +349,7 @@ pub const Renderer = struct {
                     .splat => .{ caustic.lattice - 1, caustic.lattice - 1 },
                     .settle => .{ caustic.edge, caustic.edge },
                     .veil, .project => .{ dustm.row, (q.dust_count + dustm.row - 1) / dustm.row },
+                    .bounce => .{ q.width * q.height, 1 },
                     .reach => .{ (q.width + 3) / 4, (q.height + 3) / 4 },
                     .collect => .{ q.dust_wide, (q.height + 31) / 32 },
                     // unter dem Bild holen sich die Teilchen ihr Licht
@@ -367,6 +372,7 @@ pub const Renderer = struct {
             }
         }
         add(&passes, &n, .render, p);
+        for ([_]gpu.Program{ .gather, .bounce }) |x| add(&passes, &n, x, p);
         for (0..s.filter_passes) |i| {
             p.step = @as(u32, 1) << @intCast(i);
             p.last = @intFromBool(i + 1 == s.filter_passes);

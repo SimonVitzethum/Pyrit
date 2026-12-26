@@ -12,9 +12,10 @@ pub fn build(b: *std.Build) void {
     // PTX ist von Hand geschrieben, der C-Präprozessor löst nur die Makros auf
     var ptx = Ptx{ .rays = undefined, .image = expand(b, &.{"-DIMAGE"}, "image.ptx"), .field = preprocess(b, "src/field.ptx.S", &.{}, "field.ptx") };
     for (&ptx.rays, 0..) |*x, i| { // je Fähigkeit ein Bit, siehe Gpu.enable
-        var defines: [5][]const u8 = undefined;
+        var defines: [6][]const u8 = undefined;
         defines[0] = "-DRAYS";
-        var n: usize = 1;
+        defines[1] = "-DSPLIT";
+        var n: usize = 2;
         for ([_][]const u8{ "-DTEXTURES", "-DMOVERS", "-DGLASS", "-DDUST" }, 0..) |d, k| if (i >> @intCast(k) & 1 != 0) {
             defines[n] = d;
             n += 1;

@@ -9,7 +9,7 @@
 .version 8.0
 .target sm_80
 .address_size 64
-.const .align 16 .b8 params[896];
+.const .align 16 .b8 params[912];
 
 #define P_EYE 160                                                          // w: size of a pixel at distance 1
 #define P_RECORDS 512
@@ -68,7 +68,7 @@
     .reg .pred p, sub;
     .reg .u32 place, u0, seen;                                            // seen: 0 = the ray passes through water
     .reg .f32 pixel, limit, start;
-    .reg .u64 exact;
+    .reg .u64 exact;  .reg .u32 kinds;
     LEVEL(A) LEVEL(B) LEVEL(C) LEVEL(D)
     call (prim), _optix_read_primitive_idx, ();
     call (inst), _optix_read_instance_id, ();
@@ -76,7 +76,9 @@
     shr.u32 side, inst, 27;  shl.b32 side, side, 3;                       // 8: what light passes through
     setp.eq.u32 p, side, 0;  selp.b32 seen, 2, seen, p;
     and.b32 inst, inst, 0x7ffffff;  add.u32 prim, prim, inst;
-    ld.const.u64 a, [params+P_RECORDS];  mad.wide.u32 a, prim, 12, a;  ld.global.u32 pos, [a];
+    ld.const.u64 a, [params+P_RECORDS];  mad.wide.u32 a, prim, 12, a;
+    ld.global.u32 pos, [a];  ld.global.u32 first, [a+4];  ld.global.u32 list, [a+8];  // together, not one after the other
+    ld.const.u64 masks, [params+P_MASKS];
     RAY(x, A) RAY(y, A) RAY(z, A)
     and.b32 i, pos, 127;  cvt.rn.f32.u32 u, i;  fma.rn.f32 oxA, u, -8.0, oxA;
     bfe.u32 i, pos, 7, 7;  cvt.rn.f32.u32 u, i;  fma.rn.f32 oyA, u, -8.0, oyA;
@@ -89,21 +91,21 @@
     min.f32 u, f0, f1;  min.f32 u, u, f2;  min.f32 tmax, u, tmax;  setp.ge.f32 p, t, tmax;  @p ret;  mov.f32 start, t;
     mov.f32 u, 0.0;  FROM_EYE(x, 0, u) FROM_EYE(y, 4, u) FROM_EYE(z, 8, u)
     sqrt.approx.f32 u, u;  ld.const.f32 pixel, [params+P_EYE+12];  mul.f32 pixel, pixel, u;
-    ld.global.u32 first, [a+4];  ld.global.u32 list, [a+8];
     shr.u32 i, pos, 21;  cvt.u64.u32 ma, i;
-    ld.const.u64 masks, [params+P_MASKS];
     ENTER(A, 4.0, 0.25, 1)
 BRICK:
     INDEX2(A, i)
     TEST(ma, i, k, BRICK_NEXT)
     add.u32 n, first, k;  mad.wide.u32 b, n, 8, masks;  ld.global.u64 mb, [b];
+    // what the brick is made of is asked for along with where it is: most bricks a ray gets into stop it
+    ld.const.u64 a, [params+P_REFS];  mad.wide.u32 b, n, 2, a;  ld.global.u16 kinds, [b];
     DESCEND(A, B, 4.0)
     ENTER(B, 1.0, 1.0, 3)
 CELL:
     INDEX(B, i)
     TEST(mb, i, k, CELL_NEXT)
     // which cell: one for the whole brick, or a list
-    ld.const.u64 a, [params+P_REFS];  mad.wide.u32 b, n, 2, a;  ld.global.u16 ref, [b];
+    mov.u32 ref, kinds;
     setp.lt.u32 p, ref, 0x8000;  @p bra KNOWN;
     and.b32 ref, ref, 0x7fff;  add.u32 ref, ref, k;  add.u32 ref, ref, list;
     ld.const.u64 a, [params+P_LISTS];  mad.wide.u32 b, ref, 2, a;  ld.global.u16 ref, [b];
