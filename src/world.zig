@@ -214,6 +214,7 @@ pub const World = struct {
     dirty: std.ArrayList(u32) = .empty,
     dag_gpu: gpu.Buffer = .{},
     dag_uploaded: usize = 0,
+    dag_moved: bool = false, // aufgeräumt, aber auf der GPU steht noch der alte Stand, den das Bild liest
     dag_limit: usize = 1 << 22, // darüber wird aufgeräumt
     /// Stand auf der GPU; Änderungen gelten erst nach dem nächsten commit
     root: u32 = 0,
@@ -1408,6 +1409,11 @@ pub const World = struct {
             shape[66] = try w.exactShape(f, cell_handle, side);
             try w.g.write(f.shapes_gpu + q[1] * @sizeOf(fieldm.Shape), std.mem.asBytes(&shape));
         }
+        // Zu sehen ist das schon im nächsten Bild, nicht erst mit dem nächsten Stand der Welt: was die Nummer nennt, muss dann da sein
+        try w.uploadDag();
+        if (w.nodes_all or w.nodes.items.len * 4 > w.nodes_gpu.capacity) try w.uploadNodes() else for (kind.what) |q| {
+            if (q[0] >> 12 != 0) try w.uploadNode(q[0] >> 12);
+        }
         try w.g.write(f.kinds_gpu + k * @sizeOf(fieldm.Kind), std.mem.asBytes(&kind));
         f.handles[k] = cell_handle;
         if (f.filler == 0 and kind.what[0][1] == fieldm.full) f.filler = cell_handle;
@@ -1819,7 +1825,7 @@ pub const World = struct {
             // Was schon feststeht, gleich hinüber: dann bleibt fürs Umschalten wenig
             if (!w.following) try w.uploadInstances();
             const n = @min(w.dag.words.items.len, w.dag_gpu.capacity / 4);
-            if (n > w.dag_uploaded) try w.uploadWords(@min(n, w.dag_uploaded + (1 << 18)));
+            if (n > w.dag_uploaded and !w.dag_moved) try w.uploadWords(@min(n, w.dag_uploaded + (1 << 18)));
             return out;
         }
         // Eine Änderung mitten im Flug: gezeigt wird nur sie. Was `follow` schon bereitgelegt hat,
@@ -1920,6 +1926,7 @@ pub const World = struct {
             try w.uploadWords(words);
         }
         w.root = w.dag.root;
+        w.dag_moved = false;
     }
     fn uploadWords(w: *World, until: usize) Error!void {
         try w.g.write(w.dag_gpu.ptr + w.dag_uploaded * 4, std.mem.sliceAsBytes(w.dag.words.items[w.dag_uploaded..until]));
@@ -2026,6 +2033,7 @@ pub const World = struct {
         defer map.deinit(w.gpa);
         w.remapCells(cells, &map);
         w.dag_uploaded = 0;
+        w.dag_moved = true;
     }
     fn keepList(w: *World) Error![]Dag.Keep {
         const keep = try w.gpa.alloc(Dag.Keep, w.cells.count());

@@ -66,6 +66,7 @@ pub fn main() !void {
     if (std.c.getenv("NUR")) |_| { // schneller Durchlauf für die Arbeit an Glas und Teilchen
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "feld")) return fieldShapes();
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "ueber")) return overlapping();
+        if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "raeumen")) return tidying();
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "wind")) return wind();
         for ([_]*const fn () anyerror!void{ glass, particles, aura, caustic }) |f| {
             var one: ?*p.Context = null;
@@ -96,6 +97,7 @@ pub fn main() !void {
     try beside();
     try wind();
     try travel();
+    try tidying();
 
     ok(p.pyr_create(&.{ .cells = land, .width = w, .height = h }, &c));
     ctx = c.?;
@@ -497,6 +499,67 @@ fn travel() !void {
 }
 
 /// Wandernder Ausschnitt und Fernabschnitte
+/// Der Baum der Zellen wird aufgeräumt, während das Bild ihn noch liest: tief unten ändert sich dauernd alles,
+/// zu sehen ist davon nichts.
+fn tidying() !void {
+    const gpa = std.heap.c_allocator;
+    const tall = 16; // Abschnitte
+    var kept = std.heap.ArenaAllocator.init(gpa);
+    defer kept.deinit();
+    var c: ?*p.Context = null;
+    ok(p.pyr_create(&.{ .cells = .{ 128, tall * 16, 128 }, .width = w, .height = h }, &c));
+    ctx = c.?;
+    defer p.pyr_destroy(ctx);
+    ok(p.pyr_set_sun(ctx, &.{ 0, 1, 0 }, &.{ 0, 0, 0 }));
+    ok(p.pyr_set_environment(ctx, 64, &@as([64 * 64][4]f32, @splat(@splat(0)))));
+    var kinds: [9]u32 = @splat(0);
+    for (kinds[1..], 1..) |*k, i| {
+        if (i < 7) ok(p.pyr_set_material(ctx, @intCast(i), &.{ .color = .{ @floatFromInt(@intFromBool(i % 3 == 1)), @floatFromInt(@intFromBool(i % 3 == 2)), @floatFromInt(@intFromBool(i % 3 == 0)) }, .emission = 1 }));
+        var v: [4096]u16 = undefined;
+        for (&v, 0..) |*m, q| m.* = switch (i) {
+            7 => @intCast(1 + ((q & 15) / 4 + (q >> 8) / 4) % 6),
+            8 => if ((q >> 4 & 15) < 5 or (q & 15) / 3 == (q >> 8) / 3) @intCast(1 + (q & 15) % 6) else 0,
+            else => @intCast(i),
+        };
+        ok(p.pyr_create_cell(ctx, &v, k));
+    }
+    const parts: [9]u8 = @splat(1);
+    ok(p.pyr_open_field(ctx, &.{ 0, 0, 0 }, &.{ 128, tall * 16, 128 }, kinds[1..], 8));
+    var prng = std.Random.DefaultPrng.init(9);
+    const r = prng.random();
+    const put = struct {
+        fn f(room: std.mem.Allocator, random: std.Random, s: [3]u32) !void {
+            var v: p.Section = undefined;
+            for (&v, 0..) |*m, q| m.* = if (s[1] < tall - 1) random.intRangeAtMost(u16, 1, 7) else if (q >> 4 & 15 > 8) 0 else if (q >> 4 & 15 == 8) (if ((q ^ q >> 8) & 3 == 0) 8 else 0) else 7;
+            const to = try room.alignedAlloc(u8, .@"8", p.section_bytes);
+            const n = p.pyr_pack_section(&parts, 8, &v, to.ptr);
+            ok(p.pyr_set_sections(ctx, &.{s}, &.{if (n == 0) null else to.ptr}, 1, 0));
+        }
+    }.f;
+    for (0..8) |x| for (0..tall) |y| for (0..8) |z| try put(kept.allocator(), r, .{ @intCast(x), @intCast(y), @intCast(z) });
+    ok(p.pyr_commit(ctx, null));
+    const cam = look(.{ 64, tall * 16 + 6, 20 }, .{ 64, tall * 16 - 8, 60 });
+    const first = try gpa.create([w * h]u8);
+    defer gpa.destroy(first);
+    var worst: usize = 0;
+    for (0..500) |i| {
+        ok(p.pyr_begin_render(ctx, &cam, &.{ .flags = 6, .glow = 0 }));
+        if (i > 20) {
+            ok(p.pyr_commit(ctx, null));
+            for (0..60) |_| try put(kept.allocator(), r, .{ r.uintLessThan(u32, 8), r.uintLessThan(u32, tall - 2), r.uintLessThan(u32, 8) });
+        }
+        ok(p.pyr_follow(ctx, &cam.eye, 0.4, null));
+        ok(p.pyr_finish_render(ctx, null));
+        ok(p.pyr_read_image(ctx, @ptrCast(&img), @sizeOf(@TypeOf(img))));
+        var wrong: usize = 0;
+        for (first, 0..) |*q, k| {
+            const now: u8 = @intCast(classify(k));
+            if (i == 20) q.* = now else wrong += @intFromBool(q.* != now);
+        }
+        if (i > 20) worst = @max(worst, wrong);
+    }
+    report("Aufräumen neben dem Zeichnen", worst < w * h / 1000, "höchstens {d:.3} % der Pixel verschieden", .{@as(f64, @floatFromInt(worst)) * 100 / (w * h)});
+}
 fn window() !void {
     ok(p.pyr_set_sun(ctx, &.{ 0, 1, 0 }, &.{ 0, 0, 0 }));
     const night: [64 * 64][4]f32 = @splat(@splat(0));

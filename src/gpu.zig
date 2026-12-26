@@ -207,6 +207,7 @@ pub const Gpu = struct {
     side: cuda.CUstream = null,
     haul: cuda.CUstream = null, // bringt Daten fürs nächste Bild, während die Karte noch zeichnet
     hauled: cuda.CUevent = null,
+    queued: cuda.CUevent = null, // was in `stream` vor Nebenarbeit steht
     hauling: bool = false,
     out: cuda.CUstream = null, // holt fertige Bilder ab
     order: [2]cuda.CUevent = @splat(null), // Instanzen liegen bereit; neue Szene fertig
@@ -278,6 +279,7 @@ pub const Gpu = struct {
         for (&g.events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         for (&g.order) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         try g.check(g.cu.cuEventCreate(&g.hauled, 0));
+        try g.check(g.cu.cuEventCreate(&g.queued, 0));
         for (&g.chore_events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         var ring: ?*anyopaque = null;
         try g.check(g.cu.cuMemHostAlloc(&ring, ring_size, 0));
@@ -326,7 +328,7 @@ pub const Gpu = struct {
         g.crew.stop();
         if (g.ring) |r| _ = g.cu.cuMemFreeHost(r);
         if (g.image_module != null) _ = g.cu.cuModuleUnload(g.image_module);
-        for (g.events ++ g.order ++ g.chore_events ++ g.late_events ++ [1]cuda.CUevent{g.hauled}) |e| if (e != null) {
+        for (g.events ++ g.order ++ g.chore_events ++ g.late_events ++ [2]cuda.CUevent{ g.hauled, g.queued }) |e| if (e != null) {
             _ = g.cu.cuEventDestroy_v2(e);
         };
         for ([_]cuda.CUstream{ g.stream, g.side, g.out, g.haul, g.late }) |x| if (x != null) {
@@ -468,7 +470,15 @@ pub const Gpu = struct {
     }
     /// Schreibt gleich: nur für Speicher, den kein laufendes Bild liest (`upload`).
     pub fn writeSide(g: *Gpu, dst: Ptr, bytes: []const u8) Error!void {
+        try g.lineUp();
         return g.send(if (g.drawing) g.stream else g.side, dst, bytes);
+    }
+    /// Zwischen zwei Bildern kommt Nebenarbeit erst nach dem, was schon in `stream` steht: dort warten
+    /// vielleicht noch Netze, die neben dem vorigen Bild aufgetragen wurden und aus `upload` lesen.
+    fn lineUp(g: *Gpu) Error!void {
+        if (g.drawing or !g.busy) return;
+        try g.check(g.cu.cuEventRecord(g.queued, g.stream));
+        try g.check(g.cu.cuStreamWaitEvent(g.side, g.queued, 0));
     }
     fn send(g: *Gpu, stream: cuda.CUstream, dst: Ptr, all: []const u8) Error!void {
         var to = dst;
@@ -869,6 +879,7 @@ pub const Gpu = struct {
         var first: usize = 0;
         var at = vertices;
         if (g.drawing) return g.buildLoose(boxes, vertices, counts, out);
+        try g.lineUp();
         while (first < counts.len) {
             var size: [batch]optix.AccelBufferSizes = undefined;
             var temp: usize = 0;
@@ -957,9 +968,14 @@ pub const Gpu = struct {
 
     pub fn buildTriangles(g: *Gpu, triangles: []const mesher.Triangle) Error!Accel {
         try g.upload.reserve(g, triangles.len * @sizeOf(mesher.Triangle));
-        try g.writeSide(g.upload.ptr, std.mem.sliceAsBytes(triangles));
         var a = [1]Accel{.{}};
         errdefer g.freeAccel(&a[0]);
+        if (g.busy and triangles.len <= 4096) { // zu klein, um darauf zu warten
+            try g.write(g.upload.ptr, std.mem.sliceAsBytes(triangles));
+            try g.buildLoose(false, g.upload.ptr, &.{@intCast(triangles.len)}, &a);
+            return a[0];
+        }
+        try g.writeSide(g.upload.ptr, std.mem.sliceAsBytes(triangles));
         try g.buildMeshes(g.upload.ptr, &.{@intCast(triangles.len)}, &a);
         return a[0];
     }
