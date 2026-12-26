@@ -12,6 +12,12 @@ def feld():
         i+=1
     k=f[f.index('    and.b32 i, pos, 127;'):f.rindex('NOTHING:')]
     k=k.replace('HIT:\n    { .reg .u32 one','HIT:\n    { .reg .u32 one')
+    def e(a,b):
+        nonlocal k
+        assert k.count(a)==1,(a,k.count(a)); k=k.replace(a,b)
+    e('mad.wide.u32 b, n, 8, masks;','ld.const.u64 b, [params+P_MASKS];  mad.wide.u32 b, n, 8, b;')
+    e('cvt.u64.u32 a, side;','shr.u32 side, inst, 27;  shl.b32 side, side, 3;  cvt.u64.u32 a, side;')
+    e('setp.ne.u32 p, seen, 0;','and.b32 seen, mask, 2;  setp.eq.u32 p, side, 0;  setp.ne.or.u32 p, seen, 0, p;')
     for a in 'xyz': k=k.replace('-8.0, o%sA'%a,'-8.0, q%s'%a)
     k=k.replace('call (t), _optix_get_ray_tmin, ();  max.f32 t, t, v;','max.f32 t, v, 0.0;')
     k=k.replace('call (tmax), _optix_get_ray_tmax, ();','mov.f32 tmax, best;')
@@ -22,18 +28,19 @@ def feld():
     return m,k
 def funktion():
     m,k=feld()
-    if 'define LEVEL' not in m: m+='\n#define LEVEL(L) .reg .f32 ox##L, oy##L, oz##L;\n'
     return m+'''
 #define MARK 0x5a0000
 ZAEHLDEF
 #define TST(o, a, b, c, d) st.volatile.shared.v4.b32 [mk+MARK+o], {a, b, c, d};
 #define TLD(o, a, b, c, d) ld.volatile.shared.v4.b32 {a, b, c, d}, [mk+MARK+o];
-#define TBEGIN st.volatile.shared.u32 [mk+MARK+0x7000], c3;  st.volatile.shared.u32 [mk+MARK+0x7010], c3;  st.volatile.shared.u32 [mk+MARK+0x7030], c3;  st.volatile.shared.u32 [mk+MARK+0x7040], c3;  st.volatile.shared.u32 [mk+MARK+0x7050], c3;  st.volatile.shared.u32 [mk+MARK+0x7060], c3;  st.volatile.shared.u32 [mk+MARK+0x7070], c3;  st.volatile.shared.u32 [mk+MARK+0x7080], c3;  st.volatile.shared.u32 [mk+MARK+0x7090], c3;  st.volatile.shared.u32 [mk+MARK+0x70a0], c3;  st.volatile.shared.u32 [mk+MARK+0x70b0], c3; 
-#define TASK TST(0x000, c0, c1, c2, c3) TST(0x040, Ox, Oy, Oz, zero) TST(0x050, Dx, Dy, Dz, best) TST(0x080, k0, k1, c2, c3)
+#define TBEGIN { .reg .u32 w_;  mov.b32 w_, dx;  and.b32 mk, w_, 0xffff0; }  mov.u32 c3, 0;  st.volatile.shared.u32 [mk+MARK+0x7000], c3;  st.volatile.shared.u32 [mk+MARK+0x7010], c3;  st.volatile.shared.u32 [mk+MARK+0x7030], c3;  st.volatile.shared.u32 [mk+MARK+0x7040], c3;  st.volatile.shared.u32 [mk+MARK+0x7050], c3;  st.volatile.shared.u32 [mk+MARK+0x7060], c3;  st.volatile.shared.u32 [mk+MARK+0x7070], c3;  st.volatile.shared.u32 [mk+MARK+0x7080], c3;  st.volatile.shared.u32 [mk+MARK+0x7090], c3;  st.volatile.shared.u32 [mk+MARK+0x70a0], c3;  st.volatile.shared.u32 [mk+MARK+0x70b0], c3; 
+#define TASK WORTE TST(0x000, c0, c1, c2, c3) TST(0x040, Ox, Oy, Oz, zero) TST(0x050, dx, dy, dz, best) TST(0x080, k0, k1, c2, c3)
+#define WORTE shl.b32 c0, mask, 24;  shl.b32 word, flags, 5;  and.b32 word, word, 0x80;  or.b32 c0, c0, word;  or.b32 k0, c0, 0x00030407;  or.b32 c0, c0, 0x00030207; \\
+    mov.u32 c1, 0x5a455420;  mov.u32 k1, 0x5a400420;  shl.b32 c2, mask, 16;  mov.f32 zero, 0.0;
 #define TREPLY st.volatile.shared.u32 [mk+MARK+0x7020], c3; \\
     TLD(0x380, s0, s1, s2, s3) TLD(0x3c0, s4, s5, s6, s7) TLD(0x3d0, s8, s9, s10, s11) TLD(0x320, g0, g1, g2, g3) TLD(0x300, h0, h1, h2, h3)
 #define RAYN(a) { .reg .f32 f_, n_;  .reg .pred q_;  abs.f32 f_, D##a;  setp.lt.f32 q_, f_, 1e-7;  mov.f32 n_, 1e-7;  copysign.f32 n_, D##a, n_;  selp.f32 d##a, n_, D##a, q_; \\
-      rcp.approx.f32 r##a, d##a;  abs.f32 w##a, r##a;  setp.gt.f32 q_, d##a, 0.0;  selp.b32 up##a, 1, 0, q_;  selp.b32 s##a, 1, -1, q_; }
+      rcp.approx.f32 r##a, d##a; }
 #define FROM_EYE(a, off, sum) { .reg .f32 f_, g_;  ld.const.f32 g_, [params+P_EYE+off];  sub.f32 f_, O##a, g_;  fma.rn.f32 f_, d##a, t, f_;  fma.rn.f32 sum, f_, f_, sum; }
 .func (.param .align 16 .b8 r0[24]) trace(.param .b32 a0, .param .b32 a1, .param .b32 a2, .param .b32 a3, .param .b32 a4, .param .b32 a5, .param .b32 a6, .param .b32 a7, .param .b32 a8) NOINLINE
 {
@@ -43,20 +50,16 @@ ZAEHLDEF
     .reg .pred many;
     .reg .u32 prim, inst, side, pos, first, list, i, k, n, ref, kind, axis, shape;
     .reg .u64 a, b, ma, mb, mc, md, masks;
-    .reg .f32 dx, dy, dz, rx, ry, rz, wx, wy, wz, t, tmax, u, v, n0, n1, n2, f0, f1, f2;
-    .reg .s32 upx, upy, upz, sx, sy, sz;
+    .reg .f32 dx, dy, dz, rx, ry, rz, oxA, oyA, ozA, tx, ty, tz, t, tmax, u, v, n0, n1, n2, f0, f1, f2;
+    .reg .s32 X, Y, Z;
     .reg .pred p, sub, found, inside;
-    .reg .f32 gx, gy, gz, ex, ey, ez;  .reg .s32 tox, toy, toz, atx, aty, atz, lox, loy, loz, size, mask_, moved;  .reg .u32 level, faceted;  .reg .u64 cur;  .reg .pred gox, goy, goz;
     .reg .u32 place, u0, seen;
     .reg .f32 pixel, limit, start;
     .reg .u64 exact;  .reg .u32 kinds;
-    LEVEL(A) LEVEL(B) LEVEL(C) LEVEL(D)
     ld.param.f32 Ox, [a0];  ld.param.f32 Oy, [a1];  ld.param.f32 Oz, [a2];  ld.param.f32 Dx, [a3];  ld.param.f32 Dy, [a4];  ld.param.f32 Dz, [a5];
     ld.param.f32 best, [a6];  ld.param.b32 mask, [a7];  ld.param.b32 flags, [a8];
-    mov.u32 hinst, 0xffffffff;  mov.u32 hprim, 0;  mov.u32 h_a, 0;  mov.u32 h_b, 0;  mov.u32 hkind, 0;  mov.f32 zero, 0.0;  mov.u32 c3, 0;  mov.u32 turns, 0;
-    ld.const.u64 as, [params+0];  and.b64 as, as, -16;  { .reg .u32 w_;  mov.b32 w_, Dx;  and.b32 mk, w_, 0xffff0; }
-    shl.b32 c0, mask, 24;  shl.b32 word, flags, 5;  and.b32 word, word, 0x80;  or.b32 c0, c0, word;  or.b32 k0, c0, 0x00030407;  or.b32 c0, c0, 0x00030207;
-    mov.u32 c1, 0x5a455420;  mov.u32 k1, 0x5a400420;  shl.b32 c2, mask, 16;
+    mov.u32 hinst, 0xffffffff;  mov.u32 hprim, 0;  mov.u32 h_a, 0;  mov.u32 h_b, 0;  mov.u32 hkind, 0;  mov.u32 turns, 0;
+    ld.const.u64 as, [params+0];  and.b64 as, as, -16;
     ld.global.u64 a, [as+0x20];  add.u64 a, a, as;  cvt.u32.u64 s0, a;  shr.u64 a, a, 32;  cvt.u32.u64 s1, a;  or.b32 s1, s1, 0x10000000;  mov.u32 s2, 0;  mov.u32 s3, 0;
     RAYN(x) RAYN(y) RAYN(z)
     TBEGIN TASK TST(0x200, s0, s1, s2, s3) TREPLY
@@ -68,14 +71,14 @@ ANSWER:
     setp.ne.u32 p, word, 0xa0000000;  @p bra MORE;  setp.eq.u32 p, cnt, 0;  @p bra MORE;
     // a leaf: boxes of one tile of the field
     and.b32 h1, h1, 0x7fff;  cvt.u64.u32 leaf, h1;  shl.b64 leaf, leaf, 32;  cvt.u64.u32 a, h0;  or.b64 leaf, leaf, a;  shl.b64 leaf, leaf, 3;
-    sub.u32 here, g0, 1;  ld.const.u64 insts, [params+336];  mad.wide.u32 a, here, 80, insts;
-    ld.global.f32 qx, [a+12];  ld.global.f32 qy, [a+28];  ld.global.f32 qz, [a+44];  ld.global.u32 inst, [a+48];
-    sub.f32 qx, Ox, qx;  sub.f32 qy, Oy, qy;  sub.f32 qz, Oz, qz;
-    and.b32 seen, mask, 2;  shr.u32 side, inst, 27;  shl.b32 side, side, 3;  setp.eq.u32 p, side, 0;  selp.b32 seen, 2, seen, p;  and.b32 inst, inst, 0x7ffffff;
+    sub.u32 here, g0, 1;
 BOX:
     ZAEHL(22)
-    ld.global.u32 ii, [leaf];  add.u64 leaf, leaf, 8;  sub.u32 cnt, cnt, 1;  add.u32 prim, ii, inst;
-    ld.const.u64 recs, [params+P_RECORDS];  mad.wide.u32 a, prim, 12, recs;  ld.global.u32 pos, [a];  ld.global.u32 first, [a+4];  ld.global.u32 list, [a+8];  ld.const.u64 masks, [params+P_MASKS];
+    ld.const.u64 insts, [params+336];  mad.wide.u32 a, here, 80, insts;
+    ld.global.f32 qx, [a+12];  ld.global.f32 qy, [a+28];  ld.global.f32 qz, [a+44];  ld.global.u32 inst, [a+48];
+    sub.f32 qx, Ox, qx;  sub.f32 qy, Oy, qy;  sub.f32 qz, Oz, qz;
+    ld.global.u32 ii, [leaf];  add.u64 leaf, leaf, 8;  sub.u32 cnt, cnt, 1;  and.b32 prim, inst, 0x7ffffff;  add.u32 prim, prim, ii;
+    ld.const.u64 recs, [params+P_RECORDS];  mad.wide.u32 a, prim, 12, recs;  ld.global.u32 pos, [a];  ld.global.u32 first, [a+4];  ld.global.u32 list, [a+8];
 '''+k+'''
     bra WALKED;
 FOUND:

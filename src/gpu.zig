@@ -652,7 +652,7 @@ pub const Gpu = struct {
         images: [most]?[program_count]cuda.CUfunction = @splat(null),
         count: usize = 0,
         seen: usize = 0,
-        direct: [most]?struct { cuda.CUfunction, u64 } = @splat(null),
+        direct: [2][most]?struct { cuda.CUfunction, u64 } = @splat(@splat(null)), // bench/direct: erster Durchlauf, Streulicht
         sums: [most + 1][3]f64 = @splat(@splat(0)),
 
         fn fetch(folder: []const u8, name: []const u8) ?[]u8 {
@@ -683,7 +683,7 @@ pub const Gpu = struct {
                     if (g.build(source, g.kernel & 8 != 0, registers)) v.rays[v.count] = .{ g.pipeline, g.groups, g.module, g.sbt_memory, g.sbt } else |_| std.debug.print("Vergleich: {s}: {s}\n", .{ folder, std.mem.sliceTo(&message, 0) });
                     g.pipeline, g.groups, g.module, g.sbt_memory, g.sbt = mine;
                 }
-                if (fetch(folder, "bounce.cubin")) |source| {
+                for ([_][]const u8{ "render.cubin", "bounce.cubin" }, &v.direct) |file, *slot| if (fetch(folder, file)) |source| {
                     var m: cuda.CUmodule = undefined;
                     var f: cuda.CUfunction = undefined;
                     var at_: u64 = 0;
@@ -691,9 +691,9 @@ pub const Gpu = struct {
                     var e = g.cu.cuModuleLoadDataEx(&m, source.ptr, 0, undefined, undefined);
                     if (e == 0) e = g.cu.cuModuleGetFunction(&f, m, "render");
                     if (e == 0) e = g.cu.cuModuleGetGlobal_v2(&at_, &n_, m, "params");
-                    if (e == 0) v.direct[v.count] = .{ f, at_ };
+                    if (e == 0) slot[v.count] = .{ f, at_ };
                     std.debug.print("Direkt: {s}: {s} {d}\n", .{ folder, g.cu.errorString(e), n_ });
-                }
+                };
                 if (fetch(folder, "image.ptx")) |source| {
                     const mine = .{ g.image_module, g.kernels };
                     if (g.loadImage(source, registers)) v.images[v.count] = g.kernels else |_| std.debug.print("Vergleich: {s}: {s}\n", .{ folder, std.mem.sliceTo(&message, 0) });
@@ -767,14 +767,19 @@ pub const Gpu = struct {
                 filters += 1;
             }
             if (p.program == .gather) try g.check(g.cu.cuMemsetD8Async(p.params.bounce + @as(u64, p.width) * p.height * 40, 0, 8, g.stream));
-            if (p.program == .render) {
-                try g.write(g.params, std.mem.asBytes(&p.params));
-                try g.checkOx(g.ox.ft.optixLaunch(if (rival) |x| x[0] else g.pipeline, g.stream, g.params, @sizeOf(Params), if (rival) |*x| &x[4] else &g.sbt, p.width, p.height, 1), "");
-            } else if (p.program == .bounce and turn != 0 and g.rivals.direct[turn - 1] != null) {
-                const f = g.rivals.direct[turn - 1].?;
+            const direct = if (turn == 0) null else switch (p.program) {
+                .render => g.rivals.direct[0][turn - 1],
+                .bounce => g.rivals.direct[1][turn - 1],
+                else => null,
+            };
+            if (direct) |f| {
                 const n = if (std.c.getenv("PYRIT_WARPS")) |x| std.fmt.parseInt(c_uint, std.mem.span(x), 10) catch 1024 else 1024;
+                if (p.program == .render) try g.check(g.cu.cuMemsetD8Async(p.params.bounce + @as(u64, p.width) * p.height * 40 + 8, 0, 4, g.stream));
                 try g.write(f[1], std.mem.asBytes(&p.params));
                 try g.check(g.cu.cuLaunchKernel(f[0], n, 1, 1, 32, 1, 1, 0, g.stream, &.{}, null));
+            } else if (p.program == .render) {
+                try g.write(g.params, std.mem.asBytes(&p.params));
+                try g.checkOx(g.ox.ft.optixLaunch(if (rival) |x| x[0] else g.pipeline, g.stream, g.params, @sizeOf(Params), if (rival) |*x| &x[4] else &g.sbt, p.width, p.height, 1), "");
             } else if (p.program == .bounce) {
                 var sbt = if (rival) |x| x[4] else g.sbt;
                 sbt.raygenRecord += 7 * 32;
