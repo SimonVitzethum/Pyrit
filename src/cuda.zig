@@ -108,6 +108,7 @@ pub const Driver = struct {
     cuModuleLoadDataEx: *const fn (*CUmodule, [*]const u8, c_uint, [*]const c_int, [*]const ?*anyopaque) callconv(.c) CUresult,
     cuModuleUnload: *const fn (CUmodule) callconv(.c) CUresult,
     cuModuleGetFunction: *const fn (*CUfunction, CUmodule, [*:0]const u8) callconv(.c) CUresult,
+    cuModuleGetGlobal_v2: *const fn (*CUdeviceptr, *usize, CUmodule, [*:0]const u8) callconv(.c) CUresult,
     cuLaunchKernel: *const fn (CUfunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, CUstream, [*]const *const anyopaque, ?*const anyopaque) callconv(.c) CUresult,
 
     pub fn load() error{NotFound}!Driver {
