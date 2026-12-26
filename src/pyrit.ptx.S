@@ -721,8 +721,9 @@ ENTRY(render)
     // and here that is only the ray itself (3 % of the pass)
     INDEX(px, py)
 #ifdef DUST
-    // the rows below the picture belong to the particles
-    { .reg .u32 h_;  .reg .pred p_;  CU(h_, P_H)  setp.ge.u32 p_, py, h_;  @p_ bra SENT; }
+    // the rows below the picture belong to the particles. They leave here for good: led past the first ray
+    // and on through what follows it, the pipeline read an illegal address
+    { .reg .u32 h_;  .reg .pred p_;  CU(h_, P_H)  setp.ge.u32 p_, py, h_;  @p_ bra PARTICLE; }
 #endif
     CU(pw, P_W)  CU(ph, P_H)  CP(as, P_AS)  MOVING(mov.u32 crowd, 48;)
     cvt.rn.f32.u32 u, px;  cvt.rn.f32.u32 v, py;  cvt.rn.f32.u32 r0, pw;  cvt.rn.f32.u32 r1, ph;
@@ -740,7 +741,6 @@ ENTRY(render)
     CV3(ox, oy, oz, P_EYE)
     CV3(sx, sy, sz, P_SUN)  CV3(scr, scg, scb, P_SUNC)
     SEEK(3)
-SENT:
     setp.eq.u32 sent, 0, 0;
 
     // some ways through the kernel read these before a hit has set them; bench/uninit.py finds such registers
@@ -749,9 +749,6 @@ SENT:
     mov.f32 ppx, 0.0;  mov.f32 ppy, 0.0;  mov.f32 pz, 0.0;  mov.f32 th, 0.0;  mov.f32 nx, 0.0;  mov.f32 ny, 0.0;  mov.f32 nz, 0.0;  mov.f32 snx, 0.0;  mov.f32 sny, 0.0;
     mov.f32 snz, 0.0;  mov.f32 c0r, 0.0;  mov.f32 c0g, 0.0;  mov.f32 c0b, 0.0;  mov.f32 hr, 0.0;  mov.f32 hg, 0.0;  mov.f32 hb, 0.0;  mov.f32 mvu, 0.0;  mov.f32 mvv, 0.0;
     BENDING(mov.u32 skin, 0;  mov.u32 leaves, 0;  mov.f32 gsr, 0.0;  mov.f32 gsg, 0.0;  mov.f32 gsb, 0.0;)
-#ifdef DUST
-    { .reg .u32 h_;  .reg .pred p_;  CU(h_, P_H)  setp.ge.u32 p_, py, h_;  @p_ bra PARTICLE; }
-#endif
     CP(am, P_MOVERS)  CU(flags, P_FLAGS)
     mad.lo.u32 pix, py, pw, px;
     CU(rng, P_FRAME)
