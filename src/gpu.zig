@@ -125,6 +125,11 @@ pub const Params = extern struct {
     bounce: Ptr = 0, // je Pixel, was auf sein Streulicht wartet, dann Marken, Liste und ihre Länge
     pad1: u64 = 0,
 };
+/// Was der Kernel `sway` bekommt
+pub const Sway = extern struct { from: Ptr, to: Ptr, count: u32, pixel: f32, eye: [3]f32, strength: [2]f32, direction: [2]f32, box: [4]f32, phase: [3]f32, phase_before: [3]f32, pad: u32 = 0 };
+comptime {
+    std.debug.assert(@sizeOf(Sway) == 96 and @offsetOf(Sway, "eye") == 24 and @offsetOf(Sway, "box") == 52 and @offsetOf(Sway, "phase_before") == 80);
+}
 /// Licht aus leuchtenden Teilchen, für ein Bild zusammengefasst
 pub const Glow = extern struct { position: [3]f32 = @splat(0), radius2: f32 = 0, color: [3]f32 = @splat(0), pad: f32 = 0 };
 comptime {
@@ -187,6 +192,7 @@ pub const Gpu = struct {
     kernel: u4 = 0, // Strahlkernel: 1 mit Texturen, 2 mit Bewegtem, 4 mit Glas, 8 mit Teilchen
     image_module: cuda.CUmodule = null,
     kernels: [program_count]cuda.CUfunction = @splat(null), // Bildfilter; [0] und [1] bleiben leer
+    sway_kernel: cuda.CUfunction = null,
     params: Ptr = 0,
     /// Was das nächste Bild nicht braucht, rechnet hier neben dessen Strahlen (`submit` mit `overlap`)
     late: cuda.CUstream = null,
@@ -734,6 +740,13 @@ pub const Gpu = struct {
             return error.Gpu;
         }
         inline for (@typeInfo(Program).@"enum".field_names[3..], g.kernels[3..]) |name, *k| try g.check(g.cu.cuModuleGetFunction(k, g.image_module, name));
+        try g.check(g.cu.cuModuleGetFunction(&g.sway_kernel, g.image_module, "sway"));
+    }
+
+    /// Biegt die Instanzen, die im Wind stehen, und schreibt sie von `from` nach `to`
+    pub fn sway(g: *Gpu, w: *const Sway) Error!void {
+        const args = [_]*const anyopaque{w};
+        try g.check(g.cu.cuLaunchKernel(g.sway_kernel, (w.count + 127) / 128, 1, 1, 128, 1, 1, 0, g.stream, &args, null));
     }
 
     /// Trägt alle Durchläufe auf, ohne zu warten. Mit `overlap` läuft alles nach dem ersten Filter in

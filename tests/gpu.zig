@@ -66,6 +66,7 @@ pub fn main() !void {
     if (std.c.getenv("NUR")) |_| { // schneller Durchlauf für die Arbeit an Glas und Teilchen
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "feld")) return fieldShapes();
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "ueber")) return overlapping();
+        if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "wind")) return wind();
         for ([_]*const fn () anyerror!void{ glass, particles, aura, caustic }) |f| {
             var one: ?*p.Context = null;
             ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &one));
@@ -93,6 +94,7 @@ pub fn main() !void {
     try field();
     try fieldShapes();
     try beside();
+    try wind();
     try travel();
 
     ok(p.pyr_create(&.{ .cells = land, .width = w, .height = h }, &c));
@@ -1073,6 +1075,91 @@ fn moving() !void {
         seen += @intFromBool(@abs(@as(i32, x[0]) - x[2]) > 24);
     }
     report("Bewegtes so scharf wie Stehendes", wrong < seen / 25 and seen > w * h / 50 and busy == 2, "{d} von {d} Objektpunkten anders", .{ wrong, seen });
+}
+
+/// Pflanzen im Wind: sie biegen sich, behalten dabei ihre Farben, sind unterwegs so scharf wie in Ruhe und stehen
+/// ohne Wind wieder genau da, wo sie waren
+fn wind() !void {
+    var c: ?*p.Context = null;
+    ok(p.pyr_create(&.{ .cells = .{ 32, 32, 32 }, .width = w, .height = h }, &c));
+    const before = ctx;
+    ctx = c.?;
+    defer {
+        p.pyr_destroy(ctx);
+        ctx = before;
+    }
+    for ([_][3]f32{ .{ 0.6, 0.6, 0.6 }, .{ 0.8, 0.05, 0.05 }, .{ 0.05, 0.05, 0.8 } }, 1..) |color, i| ok(p.pyr_set_material(ctx, @intCast(i), &.{ .color = color }));
+    var v: [4096]u16 = @splat(1);
+    var ground: u32 = 0;
+    ok(p.pyr_create_cell(ctx, &v, &ground));
+    var kinds: [3]u32 = undefined; // unterer und oberer Teil einer hohen Pflanze, Laub
+    for (&kinds, 0..) |*k, n| {
+        for (&v, 0..) |*m, i| {
+            const x = i & 15;
+            const y = i >> 4 & 15;
+            const z = i >> 8;
+            const there = if (n == 2) (x / 4 + y / 4 + z / 4) % 2 == 0 else (x == z or x == 15 - z) and x > 2 and x < 13;
+            m.* = if (!there) 0 else if ((y / 4) % 2 == 0) 2 else 3;
+            if (n == 1 and y == 15) m.* = 0; // sonst wären beide Hälften dieselbe Zelle
+        }
+        ok(p.pyr_create_cell(ctx, &v, k));
+    }
+    ok(p.pyr_set_sway(ctx, kinds[0], 0, 0.15));
+    ok(p.pyr_set_sway(ctx, kinds[1], 0.15, 0.3));
+    ok(p.pyr_set_sway(ctx, kinds[2], 0.1, 0.1));
+    const refused = p.pyr_set_sway(ctx, ground, 0.1, 0.1);
+    const cells = try std.heap.c_allocator.alloc(u32, 32 * 32 * 32);
+    defer std.heap.c_allocator.free(cells);
+    @memset(cells, 0);
+    for (0..32) |z| for (0..32) |x| {
+        cells[x + 32 * 32 * z] = ground;
+        if (x % 3 == 0 and z % 2 == 0) {
+            cells[x + 32 * (1 + 32 * z)] = kinds[0];
+            cells[x + 32 * (2 + 32 * z)] = kinds[1];
+        }
+        if (z > 20 and x % 5 == 1) cells[x + 32 * (4 + 32 * z)] = kinds[2];
+    };
+    ok(p.pyr_set_cells(ctx, &.{ 0, 0, 0 }, &.{ 32, 32, 32 }, cells.ptr));
+    ok(p.pyr_commit(ctx, null));
+    const cam = look(.{ 16, 4.5, 10 }, .{ 15.5, 2.5, 18 });
+    const time = 7.3;
+    const Look = struct {
+        strength: f32,
+        moves: bool,
+    };
+    var pictures: [4][w * h][4]u8 = undefined;
+    for ([4]Look{ .{ .strength = 0, .moves = false }, .{ .strength = 1, .moves = false }, .{ .strength = 1, .moves = true }, .{ .strength = 0, .moves = false } }, &pictures) |q, *out| {
+        for (0..96) |i| {
+            ok(p.pyr_set_wind(ctx, &.{ 1, 0.4 }, q.strength, if (q.moves) time - @as(f64, @floatFromInt(95 - i)) / 120 else time));
+            ok(p.pyr_render(ctx, &cam, &.{ .flags = if (i == 0) 2 else 0, .glow = 0 }, null));
+        }
+        ok(p.pyr_read_image(ctx, @ptrCast(out), @sizeOf(@TypeOf(out.*))));
+        if (std.c.getenv("BILDER")) |dir| {
+            var name: [256]u8 = undefined;
+            const n = @divExact(@intFromPtr(out) - @intFromPtr(&pictures), @sizeOf(@TypeOf(out.*)));
+            const f = std.c.fopen(try std.fmt.bufPrintSentinel(&name, "{s}/wind{d}.ppm", .{ std.mem.span(dir), n }, 0), "wb").?;
+            defer _ = std.c.fclose(f);
+            _ = std.c.fwrite("P6 320 200 255\n", 1, 15, f);
+            for (out) |x| _ = std.c.fwrite(&[3]u8{ x[2], x[1], x[0] }, 1, 3, f);
+        }
+    }
+    const Count = struct {
+        fn differ(a: *const [w * h][4]u8, b: *const [w * h][4]u8) usize {
+            var n: usize = 0;
+            for (a, b) |x, y| n += @intFromBool(@abs(@as(i32, x[0]) - y[0]) > 24 or @abs(@as(i32, x[2]) - y[2]) > 24);
+            return n;
+        }
+        fn red(a: *const [w * h][4]u8) i32 {
+            var n: i32 = 0;
+            for (a) |x| n += @intFromBool(@as(i32, x[2]) - x[0] > 40);
+            return n;
+        }
+    };
+    const bent = Count.differ(&pictures[0], &pictures[1]);
+    const blurred = Count.differ(&pictures[1], &pictures[2]);
+    const back = Count.differ(&pictures[0], &pictures[3]);
+    const reds = [2]i32{ Count.red(&pictures[0]), Count.red(&pictures[1]) };
+    report("im Wind", bent > w * h / 20 and blurred < bent / 3 and back < 20 and @abs(reds[0] - reds[1]) < @divTrunc(reds[0], 6) and refused == 2, "{d} Pixel gebogen, unterwegs {d} anders als in Ruhe, danach {d}; rot {d} und {d}", .{ bent, blurred, back, reds[0], reds[1] });
 }
 
 /// Dieselbe Fahrt einmal Bild für Bild und einmal mit überlappenden Bildern: Bewegtes, Teilchen, die kommen

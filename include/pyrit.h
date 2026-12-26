@@ -294,6 +294,14 @@ int pyr_set_sun(PyrContext *ctx, const float direction[3], const float color[3])
  * centre: x/s and z/s with s = |x|+|y|+|z|, lower half folded outwards. 4 floats per
  * pixel: radiance without the sun disc, and how much of the sun disc shines through. */
 int pyr_set_environment(PyrContext *ctx, uint32_t size, const float *rgba);
+/* Cells that sway in the wind: at strength 1 it carries their foot by about `low` and their top by about `high` units
+ * (0 to 1, at most 0.45 in effect). Both alike: the cell sways as a whole, else it bends; for cells on top of
+ * each other `low` of the upper one should be `high` of the lower. Not for full cells and round shapes, and only
+ * before the cell is first shown near the eye. */
+int pyr_set_sway(PyrContext *ctx, uint32_t cell, float low, float high);
+/* Direction (x, z), strength (0: none, 1: fresh, up to 4) and time in seconds. Call it before each picture; the wind depends on
+ * nothing else, so it can stand still, run slowly or backwards. */
+int pyr_set_wind(PyrContext *ctx, const float direction[2], float strength, double time);
 /* Haze: optical density per unit at base_height (as a power of 2), halving every
  * half_height units above. Takes its colour from the sky at the horizon. */
 int pyr_set_fog(PyrContext *ctx, float density, float base_height, float half_height);

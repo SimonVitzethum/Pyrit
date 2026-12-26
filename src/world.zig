@@ -113,6 +113,7 @@ const Cell = struct {
     small: ?[]const Small = null, // Netz, wenn es klein ist: erst die `solid` deckenden Dreiecke
     solid: u32 = 0,
     sized: bool = false, // `small` ist entschieden
+    sway: [2]f32 = .{ 0, 0 }, // so weit trägt der Wind Fuß und Spitze
     state: enum { bare, queued, built } = .bare, // `shared` fehlt, ist vorgemerkt oder angelegt
 };
 
@@ -184,6 +185,18 @@ const Movers = struct {
     adapt: bool = false, // seither nur wenig verschoben
     how: gpu.Building = .once,
     tree: u64 = 0,
+};
+
+const Wind = struct {
+    direction: [2]f32 = .{ 1, 0 },
+    strength: f32 = 0,
+    time: f64 = 0,
+    /// Böen und zwei schnellere Schwingungen, als Winkel: so bleibt es nach Stunden noch genau
+    fn phases(q: *const Wind) [3]f32 {
+        var out: [3]f32 = undefined;
+        for (&out, [3]f64{ 1.5, 4.2, 3.1 }) |*x, speed| x.* = @floatCast(@mod(q.time * speed, 2 * std.math.pi));
+        return out;
+    }
 };
 
 pub const World = struct {
@@ -265,6 +278,9 @@ pub const World = struct {
     movers: Movers = .{},
     shown: gpu.Buffer = .{}, // Instanzen der sichtbaren Szene, und derer, die nebenher entsteht
     shown_next: gpu.Buffer = .{},
+    wind: Wind = .{},
+    wind_before: Wind = .{}, // im vorigen Bild
+    swaying: bool = false, // es gibt Zellen, die er bewegt
     shown_count: usize = 0,
     shown_turn: u32 = 1, // zählt, wie oft sie gewechselt haben
     shown_next_count: usize = 0,
@@ -1262,12 +1278,13 @@ pub const World = struct {
     };
     /// Welt und Bewegtes in einer Szene, für jedes Bild neu: so genügt jedem Strahl ein Durchlauf.
     /// Zwei Szenen nacheinander kosten bei jedem Strahl fast das Doppelte, der Neubau nur einmal.
-    pub fn join(w: *World) Error!void {
+    pub fn join(w: *World, eye: [3]f32, pixel: f32) Error!void {
         const m = &w.movers;
         m.accel_handle = 0;
         const count = if (m.present) m.count else 0;
-        if (count == 0) return;
         const base = if (w.scene.handle != 0) w.shown_count else 0;
+        const windy = w.swaying and w.wind.strength > 0 and base != 0;
+        if (count == 0 and !windy) return;
         const size = @sizeOf(optix.Instance);
         const set = &m.sets[m.set];
         const copy = w.g.cu.cuMemcpyDtoDAsync_v2;
@@ -1284,6 +1301,15 @@ pub const World = struct {
         }
         if (base != 0 and set.turn != w.shown_turn) try w.g.check(copy(set.instances.ptr, w.shown.ptr, base * size, w.g.stream));
         set.turn = w.shown_turn;
+        if (windy) {
+            const wind = &w.wind;
+            const old = if (w.wind_before.strength > 0) &w.wind_before else wind;
+            const b = &w.near_box;
+            try w.g.sway(&.{ .from = w.shown.ptr, .to = set.instances.ptr, .count = @intCast(base), .pixel = pixel, .eye = eye, .strength = .{ wind.strength, old.strength }, .direction = wind.direction, .box = .{ b[0][0], b[0][1], b[1][0], b[1][1] }, .phase = wind.phases(), .phase_before = old.phases() });
+            // beim nächsten Mal ohne Wind steht alles wieder an seinem Platz
+            set.turn = 0;
+        }
+        w.wind_before = w.wind;
         const total = base + count;
         const how: gpu.Building = if (total < 4096) .once else if (m.adapt and m.how != .once and m.built_total == total and m.built_world == w.shown_turn) .adapt else .keep;
         m.accel_handle = try w.g.buildFast(&m.accel, set.instances.ptr, total, how, m.tree);
@@ -1293,6 +1319,26 @@ pub const World = struct {
         m.built_world = w.shown_turn;
         m.adapt = true;
         m.base = @intCast(base);
+    }
+    /// Wie weit der Wind (Stärke 1) Fuß und Spitze einer Zelle trägt. Gleich weit: sie schwankt als
+    /// Ganzes, sonst biegt sie sich. Nur bevor sie zum ersten Mal in der Nähe steht.
+    pub fn setSway(w: *World, cell_handle: u32, low: f32, high: f32) Error!void {
+        if (cell_handle == 0 or cell_handle >= w.handles.items.len) return invalid("Zelle {d} gibt es nicht", .{cell_handle});
+        if (!(@abs(low) <= 1 and @abs(high) <= 1)) return invalid("Zellen schwanken um höchstens 1", .{});
+        const c = w.cells.getPtr(w.handles.items[cell_handle]) orelse return invalid("Zelle {d} gibt es nicht mehr", .{cell_handle});
+        if (c.sway[0] == low and c.sway[1] == high) return;
+        if (c.kind != .mixed) return invalid("ganz gefüllte Zellen schwanken nicht", .{});
+        if (c.shape != 0 and w.shapes.items[c.shape - 1].mesh.points.items.len != 0) return invalid("runde Formen schwanken nicht", .{});
+        if (c.sized or c.state != .bare) return invalid("die Zelle ist schon vernetzt", .{});
+        c.sway = .{ low, high };
+        w.swaying = true;
+        if (w.wind.strength > 0) try w.g.enable(2);
+    }
+    pub fn setWind(w: *World, direction: [2]f32, strength: f32, time: f64) Error!void {
+        const l = @sqrt(direction[0] * direction[0] + direction[1] * direction[1]);
+        if (!(strength >= 0 and strength <= 4) or !(l > 0) or !std.math.isFinite(l + time)) return invalid("Wind braucht eine Richtung und eine Stärke von 0 bis 4", .{});
+        if (strength > 0 and w.swaying) try w.g.enable(2);
+        w.wind = .{ .direction = .{ direction[0] / l, direction[1] / l }, .strength = strength, .time = time };
     }
     /// Hält fest, woraus die Szene besteht, die gerade gebaut wird
     fn preserve(w: *World, to: *gpu.Buffer) Error!void {
@@ -2364,8 +2410,9 @@ pub const World = struct {
         const m = &w.mesh;
         m.clear();
         const middle = try w.addCell(m, id, small_limit);
+        const sways = c.sway[0] != 0 or c.sway[1] != 0;
         const round = c.shape != 0 and w.shapes.items[c.shape - 1].mesh.points.items.len != 0;
-        if (!round and m.len() <= small_limit) {
+        if (!round and !sways and m.len() <= small_limit) {
             const list = try w.gpa.alloc(Small, m.len());
             for (list, m.triangles.items, m.attributes.items) |*x, t, a| {
                 x.* = .{ .triangle = t, .attribute = a, .side = 6 };
@@ -2397,6 +2444,9 @@ pub const World = struct {
                 const c = k.w.cells.get(id).?;
                 if (c.shape == 0) for (k.mesh.attributes.items[start..]) |*x| {
                     x.index = @intCast(c.number);
+                };
+                if (c.sway[0] != 0 or c.sway[1] != 0) for (k.mesh.attributes.items[start..]) |*x| {
+                    x.material |= mesher.sways;
                 };
                 k.counts[2 * i] = @intCast(middle - start);
                 k.counts[2 * i + 1] = @intCast(k.mesh.len() - middle);
@@ -2704,6 +2754,7 @@ pub const World = struct {
             const c = w.cells.getPtr(u.id).?;
             for (c.shared, 0..) |x, side| if (x.accel.handle != 0) {
                 to[i] = instance(x, maskOf(side, c.glass), base, o);
+                to[i].pad = @bitCast(c.sway);
                 i += 1;
             };
         }

@@ -269,6 +269,8 @@ pub const layer: u16 = 0x8000;
 pub const own_color: u16 = 0x1000;
 /// Merkmal im Material: Dreieck eines freien Netzes, die Normale dreht sich mit der Instanz.
 pub const placed: u16 = 0x2000;
+/// Merkmal im Material: Dreieck einer Zelle, die im Wind schwankt
+pub const sways: u16 = 0x4000;
 
 /// Dasselbe Raster als glatte Fläche (Surface Nets). `fill` sagt je Würfel, wie viel von ihm
 /// besetzt ist (255 = ganz): die Fläche liegt dort, wo sie im Mittel wirklich ist, und nicht auf
