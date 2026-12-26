@@ -169,6 +169,7 @@ pub fn main(init: std.process.Init) !void {
     };
     print("Welt {d}x{d}x{d} Voxel, {d} Lichter: erzeugt in {d:.0} ms, auf der GPU in {d:.0} ms\n", .{ size[0] * 16, size[1] * 16, size[2] * 16, world.lights.items.len, t1 - t0, st.ms });
     print("HashDAG {d:.1} MB, {d} Abschnitte, {d} Dreiecke, {d} Instanzen, RT-Strukturen {d:.0} MB\n", .{ mb(st.dag_bytes), st.sections, st.triangles, st.instances, mb(st.gpu_bytes) });
+    if (o.rain != 0) try check(p.pyr_set_wet(ctx, 0.85, 0.7));
     dust = .{ .gpa = init.gpa, .ctx = ctx, .world = &world, .weather = if (o.rain != 0) .rain else if (o.snow != 0) .snow else .none, .drops = o.rain + o.snow };
     defer dust.deinit();
     try dust.open(o.minecraft);

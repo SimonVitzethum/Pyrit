@@ -460,6 +460,13 @@ pub export fn pyr_set_environment(c: *Context, size: u32, rgba: [*]const [4]f32)
     return result(c.r.setSky(size, rgba[0 .. @as(usize, size) * size]));
 }
 
+/// Nässe auf allem mit Textur, was offen unter dem Himmel liegt, und wie dicht Tropfen in Wasser und Pfützen fallen, je 0..1
+pub export fn pyr_set_wet(c: *Context, wet: f32, drops: f32) c_int {
+    if (!(wet >= 0 and wet <= 1 and drops >= 0 and drops <= 1)) return bad("Nässe und Tropfen gehen von 0 bis 1");
+    c.r.params.wet = wet;
+    c.r.params.drops = drops;
+    return 0;
+}
 /// Zelle, die im Wind schwankt: um so viel ihr Fuß und ihre Spitze bei Stärke 1
 pub export fn pyr_set_sway(c: *Context, cell: u32, low: f32, high: f32) c_int {
     c.g.push() catch |e| return code(e);

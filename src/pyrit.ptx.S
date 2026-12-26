@@ -115,6 +115,8 @@
 #define P_OH 876
 #define P_AMBIENT 880
 #define P_BOUNCE 896
+#define P_WET 904
+#define P_DROPS 908
 // ---------------- light gathered by bodies of glass (caustic.zig). Around each a map across the sun, 6 radii wide,
 // holds how much sunlight arrives there and how deep; `cast` sends a lattice of rays through the body, `splat`
 // lays each mesh of it on the map as densely as it was squeezed, `settle` averages over the disc of the sun
@@ -303,7 +305,7 @@
 #define CLOSEST(MASK) SEEK(MASK)  SURFACE
 // what the last ray has hit
 #define SURFACE { .reg .u32 h_, pr, ii, on, sg_, sm, o0, o1, o2, b0_, b1_;  .reg .u64 a_;  .reg .f32 dc, sn;  .reg .pred q_; \
-    mov.u32 mover, 0;  MOVING(.reg .u32 sw_;  mov.u32 sw_, 0;  mov.f32 swx, 0.0;  mov.f32 swz, 0.0;)  mov.u32 pr, 0;  mov.u32 ii, 0;  mov.u32 b0_, 0;  mov.u32 b1_, 0;  BENDING(.reg .u32 a_l;  mov.u32 coarse, 0;) \
+    mov.u32 mover, 0;  MOVING(.reg .u32 sw_;  mov.u32 limp, 0;  mov.u32 sw_, 0;  mov.f32 swx, 0.0;  mov.f32 swz, 0.0;)  mov.u32 pr, 0;  mov.u32 ii, 0;  mov.u32 b0_, 0;  mov.u32 b1_, 0;  BENDING(.reg .u32 a_l;  mov.u32 coarse, 0;) \
     call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 hit, h_, 0;  @!hit bra CLEND; \
     call (th), _optix_hitobject_get_ray_tmax, (); \
     call (ii), _optix_hitobject_get_hitkind, ();  setp.gt.u32 q_, ii, 127;  @q_ bra MESH; \
@@ -325,7 +327,7 @@
       call (b0_), _optix_hitobject_get_attribute, (zero_);  call (b1_), _optix_hitobject_get_attribute, (one_);  mov.b32 mvu, b0_;  mov.b32 mvv, b1_; \
     RESTING: }) \
     add.u32 pr, pr, ii;  CP(a_, P_ATTR)  mad.wide.u32 a_, pr, 8, a_;  ld.global.v2.u32 {on, sm}, [a_]; \
-    MOVING(and.b32 sw_, sm, 64;)  and.b32 sg_, sm, 32;  and.b32 trimat, sm, 31;  shl.b32 trimat, trimat, 8;  shr.u32 o0, on, 24;  or.b32 trimat, trimat, o0;  and.b32 on, on, 0xffffff;  shr.u32 sm, sm, 8;  mov.u32 num, sm; \
+    MOVING(and.b32 sw_, sm, 64;  or.b32 limp, sw_, mover;)  and.b32 sg_, sm, 32;  and.b32 trimat, sm, 31;  shl.b32 trimat, trimat, 8;  shr.u32 o0, on, 24;  or.b32 trimat, trimat, o0;  and.b32 on, on, 0xffffff;  shr.u32 sm, sm, 8;  mov.u32 num, sm; \
     { .reg .f32 px, py, pz, pr_, qx_, qy_, qz_, qr_; \
       .reg .f32 a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, i0, i1, i2, det, vx_, vy_, vz_, l2, al, k_, h_l;  .reg .u32 in_; \
     setp.eq.u32 q_, on, 0x800800;  @q_ bra BALL;  setp.eq.u32 q_, on, 0x800801;  @q_ bra TUBE; \
@@ -578,6 +580,23 @@
 #define DUSTY(...)
 #endif
 
+// Rings of raindrops on still water: a drop per cell of 1/INV units and 1/RATE seconds, where and whether hangs on both.
+// Adds to the slope (gx, gz); gone where a ring is narrower than a pixel
+#define SCRAMBLE(h) { .reg .u32 v_;  shr.u32 v_, h, 15;  xor.b32 h, h, v_;  mul.lo.u32 h, h, 0x2c1b3c6d;  shr.u32 v_, h, 12;  xor.b32 h, h, v_;  mul.lo.u32 h, h, 0x297a2d39;  shr.u32 v_, h, 15;  xor.b32 h, h, v_; }
+#define RINGS(INV, RATE, SEED) { .reg .f32 u_, w_, a_, t_, k_, c_, r_, d_;  .reg .s32 i_, j_;  .reg .u32 h_, n_;  .reg .pred q_; \
+    mul.f32 u_, ox, INV;  cvt.rmi.f32.f32 a_, u_;  sub.f32 u_, u_, a_;  cvt.rmi.s32.f32 i_, a_;  mul.f32 w_, oz, INV;  cvt.rmi.f32.f32 a_, w_;  sub.f32 w_, w_, a_;  cvt.rmi.s32.f32 j_, a_; \
+    mul.lo.s32 i_, i_, 73856093;  mul.lo.s32 j_, j_, 19349663;  xor.b32 i_, i_, j_;  mov.b32 h_, i_;  add.u32 h_, h_, SEED;  SCRAMBLE(h_) \
+    shr.u32 n_, h_, 8;  cvt.rn.f32.u32 t_, n_;  mul.f32 t_, t_, 5.9604645e-8;  CF(k_, P_TIME)  fma.rn.f32 t_, k_, RATE, t_;  cvt.rmi.f32.f32 a_, t_;  sub.f32 t_, t_, a_;  cvt.rmi.u32.f32 n_, a_; \
+    mul.lo.u32 n_, n_, 83492791;  xor.b32 h_, h_, n_;  SCRAMBLE(h_) \
+    and.b32 n_, h_, 1023;  cvt.rn.f32.u32 a_, n_;  fma.rn.f32 a_, a_, -3.9e-4, -0.3;  add.f32 u_, u_, a_;  bfe.u32 n_, h_, 10, 10;  cvt.rn.f32.u32 a_, n_;  fma.rn.f32 a_, a_, -3.9e-4, -0.3;  add.f32 w_, w_, a_; \
+    shr.u32 n_, h_, 22;  cvt.rn.f32.u32 a_, n_;  mul.f32 a_, a_, 9.765625e-4;  CF(k_, P_DROPS)  setp.ge.f32 q_, a_, k_;  @q_ bra NODROP; \
+    mul.f32 r_, u_, u_;  fma.rn.f32 r_, w_, w_, r_;  add.f32 r_, r_, 1e-6;  sqrt.approx.f32 r_, r_;  fma.rn.f32 d_, t_, -0.3, r_;  mul.f32 d_, d_, 32.0; \
+    fma.rn.f32 a_, d_, d_, 1.0;  mul.f32 a_, a_, a_;  div.approx.f32 d_, d_, a_;  sub.f32 a_, 1.0, t_;  mul.f32 d_, d_, a_;  mul.f32 a_, t_, 8.0;  min.f32 a_, a_, 1.0;  mul.f32 d_, d_, a_; \
+    CF(k_, P_EYE+12)  mul.f32 k_, k_, tsum;  mul.f32 k_, k_, INV;  fma.rn.f32 k_, k_, -25.0, 1.25;  max.f32 k_, k_, 0.0;  min.f32 k_, k_, 1.0;  mul.f32 d_, d_, k_;  mul.f32 d_, d_, 0.9;  div.approx.f32 d_, d_, r_; \
+    fma.rn.f32 gx, u_, d_, gx;  fma.rn.f32 gz, w_, d_, gz; \
+  NODROP: }
+#define RAINED { .reg .f32 k_;  .reg .pred q_;  CF(k_, P_DROPS)  setp.le.f32 q_, k_, 0.0;  @q_ bra NORAIN;  RINGS(2.6, 1.3, 11)  RINGS(3.7, 1.7, 5077)  RINGS(1.9, 1.1, 90001)  NORAIN: }
+
 // slope of the water surface at (ox, oz): sum of travelling sines, calmer with distance. Where the surface
 // itself is tilted, small ones run downhill: twice, each starting over while only the other one shows
 #define WAVE(kx, kz, om, amp) mul.f32 w_, wx_, kx;  fma.rn.f32 w_, wz_, kz, w_;  fma.rn.f32 w_, tm, om, w_;  cos.approx.f32 w_, w_; \
@@ -594,7 +613,7 @@
     div.approx.f32 sx_, nx, ny;  div.approx.f32 sz_, nz, ny;  mov.f32 wx_, ox;  mov.f32 wz_, oz;  mov.f32 much_, 1.0;  SWELL \
     abs.f32 f_, sx_;  abs.f32 t_, sz_;  add.f32 f_, f_, t_;  mul.f32 f_, f_, 8.0;  min.f32 tilt_, f_, 1.0; \
     mul.f32 t_, tm, 0.5;  DOWNHILL  add.f32 t_, t_, 0.5;  DOWNHILL \
-    fma.rn.f32 f_, tsum, 0.012, 1.0;  rcp.approx.f32 f_, f_;  mul.f32 gx, gx, f_;  mul.f32 gz, gz, f_; \
+    fma.rn.f32 f_, tsum, 0.012, 1.0;  rcp.approx.f32 f_, f_;  mul.f32 gx, gx, f_;  mul.f32 gz, gz, f_;  RAINED \
     sub.f32 nx, sx_, gx;  mov.f32 ny, 1.0;  sub.f32 nz, sz_, gz;  NORMALIZE(nx, ny, nz) }
 
 // how the waves above gather the sun on the ground at (X, Y, Z), YS the level of the water: K = 1 without waves.
@@ -719,7 +738,7 @@ ENTRY(render)
     .reg .f32 gz, gsr, gsg, gsb, eta, f0_, eps;            // depth of the first; log2 of what is left after one unit
 #endif
     .reg .u32 reach, mover, pmov, mprim, mold;
-    .reg .f32 mvu, mvv, mvx, mvy, mvz;  MOVING(.reg .f32 swx, swz;)
+    .reg .f32 mvu, mvv, mvx, mvy, mvz;  MOVING(.reg .f32 swx, swz;  .reg .u32 limp;)
     DUSTY(.reg .u32 bent;  .reg .f32 fromx, fromy, fromz;)
     .reg .u64 am;  MOVING(.reg .u32 crowd;)
     .reg .f32 mz, d0x, d0y, d0z, ppx, ppy, pz, hr, hg, hb, hl, hw, ex, ey, ez;
@@ -1134,6 +1153,30 @@ SOLID:
         setp.eq.u64 q, ts, 0;  @q bra TEXEND;
         tex.grad.2d.v4.f32.f32 {ds, dt, rough, f0}, [ts, {s, t}], {a0, a1}, {b0, b1};
         fma.rn.f32 ds, ds, 2.0, -1.0;  fma.rn.f32 dt, dt, 2.0, -1.0;
+        // wet, where nothing is above: darker and smoother, and in hollows (a pattern of the place) water stands, level and
+        // with rings of the drops in it. What sways or walks holds none
+        CF(l, P_WET)  setp.le.f32 q, l, 0.0;  setp.lt.or.f32 q, ny, 0.3, q;  setp.gt.or.f32 q, f0, 0.9, q;  @q bra DRYLAND;
+        {
+            .reg .f32 up0_, up1_, x_, y_, z_, gx, gz, pool_;
+            mov.f32 up0_, 0.0;  mov.f32 up1_, 1.0;  { CROWDED(cm_, 11)  .reg .u32 h_;  TRAVERSE(ox, oy, oz, up0_, up1_, up0_, 1e5, 13, cm_)  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 q, h_, 0; }  @q bra DRYLAND;   // water and glass cover, too
+            mov.f32 pool_, 0.0;  setp.lt.f32 q, ny, 0.95;  MOVING(setp.ne.or.u32 q, limp, 0, q;)  @q bra FILM;
+            mul.f32 x_, oz, 0.63;  sin.approx.f32 x_, x_;  mul.f32 x_, x_, 1.7;  fma.rn.f32 x_, ox, 0.9, x_;  sin.approx.f32 x_, x_;
+            mul.f32 y_, ox, 0.47;  sin.approx.f32 y_, y_;  mul.f32 y_, y_, 1.3;  fma.rn.f32 y_, oz, 0.8, y_;  sin.approx.f32 y_, y_;  mul.f32 z_, x_, y_;
+            mul.f32 x_, oz, 1.9;  fma.rn.f32 x_, ox, 2.7, x_;  sin.approx.f32 x_, x_;  mul.f32 y_, ox, -2.1;  fma.rn.f32 y_, oz, 3.1, y_;  sin.approx.f32 y_, y_;  mul.f32 y_, y_, x_;  fma.rn.f32 z_, y_, 0.35, z_;
+            mul.f32 x_, oz, 7.3;  fma.rn.f32 x_, ox, 6.1, x_;  sin.approx.f32 x_, x_;  fma.rn.f32 z_, x_, 0.05, z_;
+            fma.rn.f32 z_, l, 0.95, z_;  add.f32 z_, z_, -1.0;  mul.f32 z_, z_, 10.0;  max.f32 z_, z_, 0.0;  min.f32 z_, z_, 1.0;
+            fma.rn.f32 x_, z_, -2.0, 3.0;  mul.f32 z_, z_, z_;  mul.f32 pool_, z_, x_;
+            fma.rn.f32 x_, tsum, -0.02, 2.0;  max.f32 x_, x_, 0.0;  min.f32 x_, x_, 1.0;  mul.f32 pool_, pool_, x_;
+        FILM:
+            // what is rough stays too rough for a mirror ray
+            mul.f32 x_, rough, -0.3;  fma.rn.f32 x_, x_, l, rough;  max.f32 x_, x_, 0.6;  min.f32 rough, rough, x_;
+            mul.f32 y_, l, -0.38;  fma.rn.f32 y_, pool_, -0.12, y_;  add.f32 y_, y_, 1.0;  mul.f32 ar, ar, y_;  mul.f32 ag, ag, y_;  mul.f32 ab, ab, y_;
+            setp.le.f32 q, pool_, 0.0;  @q bra DRYLAND;
+            mov.f32 gx, 0.0;  mov.f32 gz, 0.0;  RAINED
+            sub.f32 x_, 1.0, pool_;  mul.f32 ds, ds, x_;  mul.f32 dt, dt, x_;  neg.f32 y_, pool_;  fma.rn.f32 ds, gx, y_, ds;  fma.rn.f32 dt, gz, y_, dt;
+            sub.f32 y_, 0.03, rough;  fma.rn.f32 rough, y_, pool_, rough;  sub.f32 y_, 0.02, f0;  fma.rn.f32 f0, y_, pool_, f0;  sub.f32 y_, 1.0, dent;  fma.rn.f32 dent, y_, pool_, dent;
+        }
+      DRYLAND:
         mul.f32 l, ds, ds;  fma.rn.f32 l, dt, dt, l;  sub.f32 l, 1.0, l;  max.f32 l, l, 0.05;  sqrt.approx.f32 l, l;
         mul.f32 bx, nx, l;  mul.f32 by, ny, l;  mul.f32 bz, nz, l;
         not.pred q, level;  and.pred xs, xs, q;
@@ -1673,7 +1716,7 @@ STORE:
 // ---------------- light for particles, one ray of each kind per picture: from anywhere, from the sun,
 // from one lamp. What a particle has seen before is kept under its id.
 PARTICLE: {
-    .reg .u32 px, py, i, count, rng, trimat, mat, num, mover, mprim, coarse, leaves, id, left, n, w0, w1, w2, w3, ck1, cn1, tu;  MOVING(.reg .f32 swx, swz;)
+    .reg .u32 px, py, i, count, rng, trimat, mat, num, mover, mprim, coarse, leaves, id, left, n, w0, w1, w2, w3, ck1, cn1, tu;  MOVING(.reg .f32 swx, swz;  .reg .u32 limp;)
     .reg .u64 as, am, a, m, sl1;  MOVING(.reg .u32 crowd;)
     .reg .f32 ox, oy, oz, dx, dy, dz, nx, ny, nz, snx, sny, snz, th, ar, ag, ab, aw, r0, r1, r2, r3, r4, qx, qy, qz, gr, gg, gb, mvu, mvv;
     .reg .f32 sx, sy, sz, scr, scg, scb, c2r, c2g, c2b, c2v, lr, lg, lb, lv, sr, sg, sb, k, cr, cg, cb, glow, fr, fg, fb, x0, y0, z0;
@@ -1829,7 +1872,7 @@ GIDONE:
 // has to keep here is small, and every lane of a warp has work
 ENTRY(bounce)
 {
-    .reg .u32 px, py, i, few, pix, rng, trimat, mat, num, mover, mprim, coarse, leaves, sel, w0, w1, w2, w3, ck0, cn0, ck1, cn1, ck2, cn2, tu, reach;  MOVING(.reg .f32 swx, swz;)
+    .reg .u32 px, py, i, few, pix, rng, trimat, mat, num, mover, mprim, coarse, leaves, sel, w0, w1, w2, w3, ck0, cn0, ck1, cn1, ck2, cn2, tu, reach;  MOVING(.reg .f32 swx, swz;  .reg .u32 limp;)
     .reg .u64 as, am, a, m, rec, sl0, sl1, sl2;  MOVING(.reg .u32 crowd;)
     .reg .f32 ox, oy, oz, dx, dy, dz, nx, ny, nz, snx, sny, snz, th, ar, ag, ab, aw, r0, r1, r2, r3, r4, qx, qy, qz, gr, gg, gb, mvu, mvv, wsum, selp_;
     .reg .f32 sx, sy, sz, scr, scg, scb, c0r, c0g, c0b, c0v, c1r, c1g, c1b, c1v, c2r, c2g, c2b, c2v, sr, sg, sb, sv, a1r, a1g, a1b, ns1, sv0, ir, ig, ib;
@@ -1865,7 +1908,7 @@ ENTRY(bounce)
 ENTRY(cast)
 {
 #ifdef GLASS
-    .reg .u32 px, py, trimat, mat, num, mover, mprim, coarse, leaves, within, faces, sig, tu, look;  MOVING(.reg .f32 swx, swz;)
+    .reg .u32 px, py, trimat, mat, num, mover, mprim, coarse, leaves, within, faces, sig, tu, look;  MOVING(.reg .f32 swx, swz;  .reg .u32 limp;)
     .reg .u64 as, am, a, h, to;
     .reg .f32 ox, oy, oz, dx, dy, dz, nx, ny, nz, snx, sny, snz, th, ar, ag, ab, aw, r0, r1, r2, r3, mvu, mvv, sx, sy, sz;
     .reg .f32 cx, cy, cz, R, ax, ay, az, bx, by, bz, wx, wy, wz, tr, tg, tb, gsr, gsg, gsb, eta, eps, f0_, u, v;

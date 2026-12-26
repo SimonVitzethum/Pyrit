@@ -123,7 +123,8 @@ pub const Params = extern struct {
     other_height: u32 = 0,
     ambient: [4]f32 = @splat(0), // Licht, das kein Dach aufhält
     bounce: Ptr = 0, // je Pixel, was auf sein Streulicht wartet, dann Marken, Liste und ihre Länge
-    pad1: u64 = 0,
+    wet: f32 = 0, // was offen unter dem Himmel liegt: 0 trocken, 1 voller Pfützen
+    drops: f32 = 0, // wie dicht Regentropfen darauf fallen
 };
 /// Was der Kernel `sway` bekommt
 pub const Sway = extern struct { from: Ptr, to: Ptr, count: u32, pixel: f32, eye: [3]f32, strength: [2]f32, direction: [2]f32, box: [4]f32, phase: [3]f32, phase_before: [3]f32, pad: u32 = 0 };

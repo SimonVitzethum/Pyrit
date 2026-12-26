@@ -294,6 +294,9 @@ int pyr_set_sun(PyrContext *ctx, const float direction[3], const float color[3])
  * centre: x/s and z/s with s = |x|+|y|+|z|, lower half folded outwards. 4 floats per
  * pixel: radiance without the sun disc, and how much of the sun disc shines through. */
 int pyr_set_environment(PyrContext *ctx, uint32_t size, const float *rgba);
+/* Wet weather, both 0 to 1. wet: textured surfaces with nothing above them get darker and smoother, and puddles grow in the hollows.
+ * drops: how densely drops make rings in puddles and water. */
+int pyr_set_wet(PyrContext *ctx, float wet, float drops);
 /* Cells that sway in the wind: at strength 1 it carries their foot by about `low` and their top by about `high` units
  * (0 to 1, at most 0.45 in effect). Both alike: the cell sways as a whole, else it bends; for cells on top of
  * each other `low` of the upper one should be `high` of the lower. Not for full cells and round shapes, and only
