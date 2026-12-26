@@ -474,11 +474,7 @@ pub export fn pyr_set_ambient(c: *Context, radiance: *const [3]f32) c_int {
     return 0;
 }
 
-fn now() f64 {
-    var t: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &t);
-    return @as(f64, @floatFromInt(t.sec)) * 1e3 + @as(f64, @floatFromInt(t.nsec)) * 1e-6;
-}
+const now = @import("system.zig").now;
 
 pub export fn pyr_commit(c: *Context, stats: ?*CommitStats) c_int {
     return commit(c, null, true, stats);

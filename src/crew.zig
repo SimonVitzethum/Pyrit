@@ -2,7 +2,7 @@
 //! Der Rufer arbeitet mit und kehrt zurück, wenn alles fertig ist.
 
 const std = @import("std");
-const c = std.c;
+const system = @import("system.zig");
 
 pub const Crew = struct {
     const most = 15;
@@ -10,9 +10,9 @@ pub const Crew = struct {
 
     threads: [most]std.Thread = undefined,
     count: usize = 0,
-    lock: c.pthread_mutex_t = .{},
-    wake: c.pthread_cond_t = .{},
-    done: c.pthread_cond_t = .{},
+    lock: system.Mutex = .{},
+    wake: system.Cond = .{},
+    done: system.Cond = .{},
     work: ?*Work = null,
     turn: u64 = 0,
     busy: usize = 0, // so viele Helfer sind noch dran
@@ -25,29 +25,29 @@ pub const Crew = struct {
         while (q.count < n) : (q.count += 1) q.threads[q.count] = std.Thread.spawn(.{}, serve, .{q}) catch return;
     }
     pub fn stop(q: *Crew) void {
-        _ = c.pthread_mutex_lock(&q.lock);
+        q.lock.lock();
         q.quit = true;
-        _ = c.pthread_cond_broadcast(&q.wake);
-        _ = c.pthread_mutex_unlock(&q.lock);
+        q.wake.broadcast();
+        q.lock.unlock();
         for (q.threads[0..q.count]) |t| t.join();
         q.* = .{};
     }
     fn serve(q: *Crew) void {
         var seen: u64 = 0;
-        _ = c.pthread_mutex_lock(&q.lock);
+        q.lock.lock();
         while (true) {
-            while (!q.quit and (q.work == null or q.turn == seen)) _ = c.pthread_cond_wait(&q.wake, &q.lock);
+            while (!q.quit and (q.work == null or q.turn == seen)) q.wake.wait(&q.lock);
             if (q.quit) break;
             seen = q.turn;
             const w = q.work.?;
             q.busy += 1;
-            _ = c.pthread_mutex_unlock(&q.lock);
+            q.lock.unlock();
             share(w);
-            _ = c.pthread_mutex_lock(&q.lock);
+            q.lock.lock();
             q.busy -= 1;
-            if (q.busy == 0) _ = c.pthread_cond_signal(&q.done);
+            if (q.busy == 0) q.done.signal();
         }
-        _ = c.pthread_mutex_unlock(&q.lock);
+        q.lock.unlock();
     }
     fn share(w: *Work) void {
         while (true) {
@@ -67,16 +67,16 @@ pub const Crew = struct {
             }
         }.call;
         var w = Work{ .run = call, .what = @ptrCast(@constCast(what)), .count = count, .grain = grain };
-        _ = c.pthread_mutex_lock(&q.lock);
+        q.lock.lock();
         q.work = &w;
         q.turn +%= 1;
-        _ = c.pthread_cond_broadcast(&q.wake);
-        _ = c.pthread_mutex_unlock(&q.lock);
+        q.wake.broadcast();
+        q.lock.unlock();
         share(&w);
-        _ = c.pthread_mutex_lock(&q.lock);
+        q.lock.lock();
         q.work = null; // wer jetzt erst aufwacht, findet nichts mehr
-        while (q.busy != 0) _ = c.pthread_cond_wait(&q.done, &q.lock);
-        _ = c.pthread_mutex_unlock(&q.lock);
+        while (q.busy != 0) q.done.wait(&q.lock);
+        q.lock.unlock();
     }
 
     /// Große Stücke schneller als mit einem Faden

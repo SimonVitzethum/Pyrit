@@ -67,11 +67,7 @@ const GpuLight = extern struct { position: [3]f32, intensity: f32, color: [3]f32
 pub const light_reach = 14.0;
 const LightCell = extern struct { count: u32 = 0, index: [31]u32 = @splat(0) };
 
-fn now() f64 {
-    var t: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &t);
-    return @as(f64, @floatFromInt(t.sec)) * 1e3 + @as(f64, @floatFromInt(t.nsec)) * 1e-6;
-}
+const now = @import("system.zig").now;
 
 pub const Hit = extern struct { voxel: [3]i32, normal: [3]i32, t: f32, material: u32 };
 pub const Voxel = extern struct { x: i32, y: i32, z: i32, material: u32 };

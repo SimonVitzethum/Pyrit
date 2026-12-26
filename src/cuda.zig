@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const system = @import("system.zig");
 
 pub const CUresult = c_int;
 pub const error_out_of_memory: CUresult = 2;
@@ -112,10 +113,7 @@ pub const Driver = struct {
     cuLaunchKernel: *const fn (CUfunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, CUstream, [*]const *const anyopaque, ?*const anyopaque) callconv(.c) CUresult,
 
     pub fn load() error{NotFound}!Driver {
-        const names: []const []const u8 = if (builtin.os.tag == .windows) &.{"nvcuda.dll"} else &.{ "libcuda.so.1", "libcuda.so" };
-        var lib = for (names) |n| {
-            if (std.DynLib.open(n)) |l| break l else |_| {}
-        } else return error.NotFound;
+        var lib = try system.Library.open(if (builtin.os.tag == .windows) &.{"nvcuda.dll"} else &.{ "libcuda.so.1", "libcuda.so" });
         var out: Driver = undefined;
         const info = @typeInfo(Driver).@"struct";
         inline for (info.field_names, info.field_types) |name, T| @field(out, name) = lib.lookup(T, name) orelse return error.NotFound;
