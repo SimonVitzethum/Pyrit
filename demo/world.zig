@@ -1168,7 +1168,7 @@ const palette = [_]Row{
 /// Himmelskarte (Kantenlänge 2048, siehe pyr_set_environment) und Farbe der Sonne
 fn writeLight(gpa: Allocator, dir: []const u8) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
-    const map = try sky.build(gpa, 2048, norm(sun_direction), sun_strength);
+    const map = try sky.build(gpa, 2048, norm(sun_direction), sun_strength, 0);
     defer gpa.free(map);
     var name: [512]u8 = undefined;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}/sky.bin", .{dir}), .data = std.mem.sliceAsBytes(map) });
@@ -1184,7 +1184,7 @@ pub fn daylight(gpa: Allocator, ctx: *p.Context) !void {
     const strength = sun_strength;
     const color = sky.sunlight(norm(sun_direction)) * splat(strength);
     try check(p.pyr_set_sun(ctx, &sun_direction, &@as([3]f32, color)));
-    const map = try sky.build(gpa, 2048, norm(sun_direction), strength);
+    const map = try sky.build(gpa, 2048, norm(sun_direction), strength, 0);
     defer gpa.free(map);
     try check(p.pyr_set_environment(ctx, 2048, map.ptr));
 }

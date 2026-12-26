@@ -106,7 +106,7 @@ const Noise = struct {
     }
 };
 
-fn cloud(n: *const Noise, p: V3, fine: bool) f32 {
+fn cloud(n: *const Noise, p: V3, fine: bool, dull: f32) f32 {
     const h = (p[1] - cloud_low) / (cloud_high - cloud_low);
     if (h <= 0 or h >= 1) return 0;
     // unten flach, oben rund
@@ -114,7 +114,7 @@ fn cloud(n: *const Noise, p: V3, fine: bool) f32 {
     const q = p * s3(1.0 / 1150.0) + V3{ 3.7, 0, 9.1 };
     const cover = n.at(q * V3{ 0.33, 0.0, 0.33 } + V3{ 5, 7, 2 });
     var x = n.at(q) * 0.55 + n.at(q * s3(2.17)) * 0.27 + n.at(q * s3(4.6)) * 0.13;
-    x = x * 1.05 - (0.80 - 0.47 * cover) + 0.20 * shape - 0.12;
+    x = x * 1.05 - (0.80 - 0.47 * cover) + 0.20 * shape - 0.12 + 0.34 * dull;
     if (x <= 0) return 0;
     if (fine) x -= (n.at(q * s3(9.7)) * 0.10 + n.at(q * s3(21.3)) * 0.055 + n.at(q * s3(43.0)) * 0.025) * (1 - @min(1, x * 3));
     return std.math.clamp(x * 7, 0, 1) * shape;
@@ -125,6 +125,7 @@ const Job = struct {
     size: usize,
     sun: V3, // was die Wolken bescheint: die Sonne oder nachts der Mond
     color: V3,
+    dull: f32, // 1: ganz bedeckt
     night: f32, // 1: tiefe Nacht mit Sternen und Mond
     low: []const V3, // Luft allein, kleinere Karte
     low_size: usize,
@@ -176,14 +177,14 @@ const Job = struct {
         const start = @as(f32, @floatFromInt(h % 64)) / 64;
         for (0..steps) |i| {
             const p = d * s3(near + (@as(f32, @floatFromInt(i)) + start) * step);
-            const q = cloud(j.noise, p, true);
+            const q = cloud(j.noise, p, true, j.dull);
             if (q <= 0) continue;
             var shade: f32 = 0;
             var reach: f32 = 60;
             var pos = p;
             for (0..5) |_| {
                 pos += j.sun * s3(reach);
-                shade += cloud(j.noise, pos, false) * reach;
+                shade += cloud(j.noise, pos, false, j.dull) * reach;
                 reach *= 1.7;
             }
             const sigma: f32 = 0.011;
@@ -238,7 +239,7 @@ pub fn direction(size: usize, x: usize, y: usize) V3 {
 }
 
 /// Karte mit size x size Punkten; `strength` ist die Stärke der Sonne über der Luft.
-pub fn build(gpa: std.mem.Allocator, size: usize, sun: [3]f32, strength: f32) ![][4]f32 {
+pub fn build(gpa: std.mem.Allocator, size: usize, sun: [3]f32, strength: f32, dull: f32) ![][4]f32 {
     const noise = try gpa.create(Noise);
     defer gpa.destroy(noise);
     noise.init();
@@ -253,10 +254,12 @@ pub fn build(gpa: std.mem.Allocator, size: usize, sun: [3]f32, strength: f32) ![
         const n = d / s3(@sqrt(dot(d, d)));
         p.* = atmosphere(n, sun);
         if (night > 0) p.* += atmosphere(n, moon) * moonlight * s3(night);
+        // unter der Wolkendecke verliert auch der Dunst seine Farbe
+        p.* += (@as(V3, @splat(dot(p.*, .{ 0.3, 0.5, 0.2 }) * 0.7)) - p.*) * s3(dull * 0.8);
     }
     const out = try gpa.alloc([4]f32, size * size);
     errdefer gpa.free(out);
-    var job = Job{ .noise = noise, .size = size, .sun = if (night > 0) moon else sun, .color = if (night > 0) sunlight(moon) * moonlight * s3(night) else sunlight(sun), .night = night, .low = low, .low_size = low_size, .out = out };
+    var job = Job{ .noise = noise, .size = size, .sun = if (night > 0) moon else sun, .color = if (night > 0) sunlight(moon) * moonlight * s3(night) else sunlight(sun), .night = night, .dull = dull, .low = low, .low_size = low_size, .out = out };
     var threads: [32]?std.Thread = @splat(null);
     const n = @min(threads.len, std.Thread.getCpuCount() catch 1);
     for (threads[1..n]) |*t| t.* = std.Thread.spawn(.{}, Job.run, .{&job}) catch null;
