@@ -14,6 +14,7 @@ const noise = @import("noise.zig");
 const texture = @import("texture.zig");
 const dustm = @import("dust.zig");
 const caustic = @import("caustic.zig");
+const clouds = @import("clouds.zig");
 const World = @import("world.zig").World;
 const Gpu = gpu.Gpu;
 
@@ -25,6 +26,8 @@ pub const reset = 2;
 pub const no_aa = 4;
 pub const overlap = 8;
 
+/// Was ein Material über seine Farbe hinaus tut, wie der Kernel es liest
+pub const Trait = extern struct { through: f32 = 0, depth: f32 = 0, film: f32 = 0, stain: [4]u8 = @splat(64) };
 /// Einträge im Lichtcache, je 16 Byte
 const cache_entries = 1 << 21;
 /// Kantenlänge der groben Umgebung für Streulicht
@@ -50,7 +53,7 @@ pub const Renderer = struct {
     scale: f32 = 1,
     took: f32 = 0, // Zeichenzeit des letzten Bildes in ms
     params: gpu.Params = .{}, // Kamera des letzten Bildes und feste Werte
-    palette: gpu.Ptr = 0, // 4096 Farben, dahinter 4096 texture.Set
+    palette: gpu.Ptr = 0, // 4096 Farben, dahinter 4096 texture.Set, dahinter 4096 Trait
     guide: [3]gpu.Ptr = @splat(0), // der dritte erst, wenn sich Bilder überlappen
     guide_at: u32 = 0,
     reservoir: [2]gpu.Ptr = .{ 0, 0 },
@@ -71,6 +74,10 @@ pub const Renderer = struct {
     sky_low: gpu.Ptr = 0,
     dust: dustm.Dust = .{},
     lenses: caustic.Caustics = .{},
+    heavens: clouds.Heavens = .{},
+    zenith: [3]f32 = @splat(0), // Farbe des klaren Himmels oben
+    sky_fresh: bool = true,
+    traits: bool = false, // es gibt Materialien mit Eigenheiten
     settle: u32 = 0, // so viele Bilder lang lernt der Lichtcache noch schnell um
     fresh: bool = true, // keine brauchbare Historie
     scene_changed: bool = false,
@@ -79,7 +86,7 @@ pub const Renderer = struct {
     pub fn init(g: *Gpu, width: u32, height: u32) !Renderer {
         var r = Renderer{ .g = g };
         errdefer r.deinit();
-        r.palette = try g.allocZero(4096 * (16 + @sizeOf(texture.Set)));
+        r.palette = try g.allocZero(4096 * (16 + @sizeOf(texture.Set) + @sizeOf(Trait)));
         const air = [4]f32{ 0.35, 0.33, 0.30, -3 };
         try g.write(r.palette, std.mem.asBytes(&air));
         var blue: [noise.size * noise.size][2]f32 = undefined;
@@ -102,6 +109,7 @@ pub const Renderer = struct {
         r.freeImages();
         r.dust.deinit(r.g);
         r.lenses.deinit(r.g);
+        r.heavens.deinit(r.g);
         for ([_]*gpu.Ptr{ &r.palette, &r.noise, &r.meter, &r.cache, &r.sky, &r.sky_low }) |p| r.g.free(p);
     }
 
@@ -176,6 +184,9 @@ pub const Renderer = struct {
         r.g.free(&r.sky);
         r.sky = full;
         r.params.sky_size = size;
+        r.sky_fresh = true;
+        const top = low_size / 2 * low_size + low_size / 2;
+        for (&r.zenith, 0..) |*z, i| z.* = (@as(f32, low[top][i]) + low[top - 1][i] + low[top - low_size][i] + low[top - low_size - 1][i]) / 4;
         r.scene_changed = true;
     }
 
@@ -336,7 +347,9 @@ pub const Renderer = struct {
         p.flags = @as(u32, if (s.flags & no_restir == 0 and !r.lights_changed) gpu.flag_restir else 0) |
             @as(u32, if (r.fresh or s.flags & reset != 0) gpu.flag_reset else 0) |
             @as(u32, if (s.flags & no_aa != 0) gpu.flag_no_aa else 0) |
-            @as(u32, if (r.hurry) gpu.flag_hurry else 0);
+            @as(u32, if (r.hurry) gpu.flag_hurry else 0) |
+            @as(u32, if (r.traits) gpu.flag_traits else 0);
+        p.flicker = @intFromBool(world.flickers);
         const k = p.frame & 1;
         var passes: [Gpu.max_launches]gpu.Pass = undefined;
         var n: usize = 0;
@@ -362,6 +375,8 @@ pub const Renderer = struct {
             }
         }.f;
         sunAxes(&p);
+        try r.heavens.prepare(r.g, &p, r.zenith, r.sky_fresh);
+        r.sky_fresh = false;
         if (try r.lenses.prepare(r.g, &p, world.lenses.items, r.scene_changed)) for ([_]gpu.Program{ .cast, .splat, .settle }) |x| add(&passes, &n, x, p);
         if (r.dust.count != 0) {
             const front = try r.dust.prepare(r.g, &p, over);

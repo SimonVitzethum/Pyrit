@@ -123,6 +123,19 @@ fn parse(args: []const [:0]const u8) !Options {
             var v: [5]f32 = undefined;
             for (&v) |*x| x.* = try std.fmt.parseFloat(f32, it.next() orelse return error.Usage);
             o.view = v;
+        } else if (std.mem.eql(u8, a, "--effects")) {
+            var it = std.mem.splitScalar(u8, args[i], ',');
+            next: while (it.next()) |entry| {
+                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.Usage;
+                inline for (@typeInfo(Effects).@"struct".field_names) |name| if (std.mem.eql(u8, name, entry[0..eq])) {
+                    @field(effects, name) = try std.fmt.parseFloat(f32, entry[eq + 1 ..]);
+                    continue :next;
+                };
+                return error.Usage;
+            }
+        } else if (std.mem.eql(u8, a, "--sun")) {
+            var it = std.mem.splitScalar(u8, args[i], ',');
+            for (&worldm.sun_direction) |*x| x.* = try std.fmt.parseFloat(f32, it.next() orelse return error.Usage);
         } else if (std.mem.eql(u8, a, "--out")) {
             o.out = args[i];
         } else return error.Usage;
@@ -147,6 +160,7 @@ pub fn main(init: std.process.Init) !void {
     try check(p.pyr_create(&.{ .cells = .{ size[0], size[1], size[2] }, .width = o.width, .height = o.height }, &c));
     try check(p.pyr_set_scale(c.?, o.scale));
     const ctx = c.?;
+    scene = ctx;
     defer p.pyr_destroy(ctx);
     var world = if (o.minecraft) |dir| try over(init.gpa, ctx, dir, o) else if (o.shapes) |path| try worldm.World.shapes(init.gpa, ctx, path) else try worldm.World.build(init.gpa, ctx, o.region, o.dump);
     defer world.deinit();
@@ -238,8 +252,26 @@ fn panorama(s: f32) p.Camera {
 }
 
 var serial = false; // `--serial`: Bilder überlappen sich nicht, zum Vergleich
+/// Was `--effects` einstellt, etwa "clouds=0.3,snow=1,rainbow=1,aurora=1,flash=1,foam=1"; clouds unter -1: keine
+const Effects = struct { clouds: f32 = 0.05, snow: f32 = 0, rainbow: f32 = 0, aurora: f32 = 0, flash: f32 = 0, foam: f32 = 1, wake: f32 = 0 };
+var effects: Effects = .{};
+var scene: *p.Context = undefined;
+fn weather(time: f32) !void {
+    const e = effects;
+    try check(p.pyr_set_clouds(scene, if (e.clouds < -1) null else &.{ .low = 1300, .high = 2700, .size = 1150, .cover = e.clouds, .drift = .{ time * 9, time * 5 }, .change = time * 0.004, .shadow = 1 }));
+    try check(p.pyr_set_heavens(scene, e.rainbow, e.aurora));
+    try check(p.pyr_set_snow(scene, e.snow));
+    try check(p.pyr_set_flash(scene, &.{ 600, 500, -300 }, &.{ 9 * e.flash, 10 * e.flash, 13 * e.flash }));
+    var rings: [24]p.Ripple = undefined;
+    for (&rings, 0..) |*r, i| {
+        const t = @floor(time * 8) / 8 - @as(f32, @floatFromInt(i)) / 8;
+        r.* = .{ .position = .{ worldm.wake[0] + 6 * @cos(t * 0.5), worldm.wake[1], worldm.wake[2] + 6 * @sin(t * 0.5) }, .age = (time - t) / 3.2, .strength = 0.8 };
+    }
+    try check(p.pyr_set_foam(scene, e.foam, &rings, if (e.wake != 0) rings.len else 0));
+}
 fn look(time: f32) p.Settings {
     if (worldm.plain) return .{ .exposure = 0.92 };
+    weather(time) catch |e| std.debug.panic("{t}", .{e});
     return .{ .exposure = 0.92, .adapt = 0.4, .time = time, .budget_ms = 8, .flags = if (serial) 0 else p.overlap };
 }
 

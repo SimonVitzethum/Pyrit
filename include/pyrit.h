@@ -47,10 +47,15 @@ enum {
 
 /* Mean appearance of a material where it is too small for its texture; linear, 0..1 */
 typedef struct { float side[3], top[3]; uint32_t kind; float emission; } PyrLook;
-/* A triangle with a colour of its own; material != 0 is used instead of it */
+/* A triangle with a colour of its own; material != 0 is used instead of it. material + PYR_OWN_COLOR: its own
+ * colour, but the glow and the traits (pyr_set_trait) of that material */
+#define PYR_OWN_COLOR 4096u
 typedef struct { float position[3][3], color[3]; uint32_t material; } PyrFacet;
 typedef struct { int32_t x, y, z; uint32_t material; } PyrVoxel;   /* material 0 = air */
-typedef struct { float position[3], intensity, color[3]; } PyrLight; /* reach: 14 units */
+typedef struct {
+    float position[3], intensity, color[3];  /* reach: 14 units */
+    float flicker;            /* 0: steady, 1: as restless as an open fire */
+} PyrLight;
 
 typedef struct {
     int32_t voxel[3];         /* voxel hit */
@@ -110,6 +115,19 @@ int pyr_memory(PyrContext *ctx, uint64_t *free, uint64_t *total);
 
 /* index 1..4095 */
 int pyr_set_material(PyrContext *ctx, uint32_t index, const PyrMaterial *material);
+
+/* What a material does beyond its colour, all 0 to 1. */
+typedef struct {
+    float through;            /* share of the sunlight that shines through: leaves, grass, wax, honey, ice, skin */
+    float depth;              /* solid bodies: how deep half of it gets, in units. Loose foliage: what is behind
+                                 the hit casts its shadow from this distance on */
+    uint32_t loose;           /* != 0: thin sheets such as leaves, brightest against the sun */
+    float film;               /* thin film: its colours turn with the angle of view */
+    float shimmer;            /* bands of light in the colour `stain` that run over it; not with film */
+    float flicker;            /* how restless its emission is, in time with PyrLight.flicker in the same cell */
+    float stain[3];           /* what comes through is multiplied by this, 0..3.98; 1, 1, 1 = colour of the surface */
+} PyrTrait;
+int pyr_set_trait(PyrContext *ctx, uint32_t material, const PyrTrait *trait);
 
 /* Texture for a material, after pyr_set_material; one tile per world unit. faces: 1 sides,
  * 2 top, 4 bottom, added up. size: power of two, 4..4096. color: sRGB; its mean
@@ -297,11 +315,40 @@ int pyr_set_environment(PyrContext *ctx, uint32_t size, const float *rgba);
 /* Wet weather, both 0 to 1. wet: textured surfaces with nothing above them get darker and smoother, and puddles grow in the hollows.
  * drops: how densely drops make rings in puddles and water. */
 int pyr_set_wet(PyrContext *ctx, float wet, float drops);
+/* Snow, 0 to 1: grows from patches to a closed blanket on textured surfaces that face up and have nothing above them. */
+int pyr_set_snow(PyrContext *ctx, float amount);
+/* Clouds that drift over the world and throw shadows; the environment then holds the clear sky. They have the
+ * colour of the sun and of the environment at its zenith. Seen from below. Call it before each picture with new drift; NULL: none. */
+typedef struct {
+    float low, high;          /* height of their base and top, in units */
+    float size;               /* width of one cloud, in units */
+    float cover;              /* 0: fair weather, 1: overcast, below 0 fewer */
+    double drift[2];          /* how far the wind has carried them (x, z) */
+    float change;             /* how far their shape has changed: grows slowly with time */
+    float shadow;             /* 0..1: how dark their shadows are on the ground */
+} PyrClouds;
+int pyr_set_clouds(PyrContext *ctx, const PyrClouds *clouds);
+/* A rainbow opposite the sun and northern lights, how strong each is; 0: none. */
+int pyr_set_heavens(PyrContext *ctx, float rainbow, float aurora);
+/* A flash of lightning: `color` arrives from `position` wherever nothing is in between, undimmed by distance,
+ * with hard shadows and without afterglow, and lights up the sky around it. Holds until the next call; 0, 0, 0: none. */
+int pyr_set_flash(PyrContext *ctx, const float position[3], const float color[3]);
+/* Foam on water where something stands in it and where it falls, 0 to 1. ripples: rings that bodies left
+ * behind on it, new list for each picture, the nearest 32 count; many in a row make a wake. */
+typedef struct {
+    float position[3];        /* where it began, at the height of the water */
+    float age;                /* 0 to 1, about 2.5 seconds */
+    float strength;           /* 0 to 1 */
+} PyrRipple;
+int pyr_set_foam(PyrContext *ctx, float foam, const PyrRipple *ripples, uint32_t count);
 /* Cells that sway in the wind: at strength 1 it carries their foot by about `low` and their top by about `high` units
  * (0 to 1, at most 0.45 in effect). Both alike: the cell sways as a whole, else it bends; for cells on top of
  * each other `low` of the upper one should be `high` of the lower. Not for full cells and round shapes, and only
  * before the cell is first shown near the eye. */
 int pyr_set_sway(PyrContext *ctx, uint32_t cell, float low, float high);
+/* The same for what grows in water: a slow current carries it, whatever the strength of the wind. Runs with the time of
+ * pyr_set_wind. Cells on top of each other hang together if `low` and `high` are alike. */
+int pyr_set_current(PyrContext *ctx, uint32_t cell, float low, float high);
 /* Direction (x, z), strength (0: none, 1: fresh, up to 4) and time in seconds. Call it before each picture; the wind depends on
  * nothing else, so it can stand still, run slowly or backwards. */
 int pyr_set_wind(PyrContext *ctx, const float direction[2], float strength, double time);

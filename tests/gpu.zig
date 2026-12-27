@@ -68,6 +68,7 @@ pub fn main() !void {
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "ueber")) return overlapping();
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "raeumen")) return tidying();
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "wind")) return wind();
+        if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "effekte")) return effects();
         for ([_]*const fn () anyerror!void{ glass, particles, aura, caustic }) |f| {
             var one: ?*p.Context = null;
             ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = w, .height = h }, &one));
@@ -96,6 +97,7 @@ pub fn main() !void {
     try fieldShapes();
     try beside();
     try wind();
+    try effects();
     try travel();
     try tidying();
 
@@ -1223,6 +1225,196 @@ fn wind() !void {
     const back = Count.differ(&pictures[0], &pictures[3]);
     const reds = [2]i32{ Count.red(&pictures[0]), Count.red(&pictures[1]) };
     report("im Wind", bent > w * h / 20 and blurred < bent / 3 and back < 20 and @abs(reds[0] - reds[1]) < @divTrunc(reds[0], 6) and refused == 2, "{d} Pixel gebogen, unterwegs {d} anders als in Ruhe, danach {d}; rot {d} und {d}", .{ bent, blurred, back, reds[0], reds[1] });
+}
+
+/// Eigenheiten von Materialien und alles, was vom Himmel kommt: jedes ändert, was es soll, und lässt nichts zurück
+fn effects() !void {
+    const gpa = std.heap.c_allocator;
+    const wide = 960;
+    const high = 540;
+    const Picture = [wide * high][4]u8;
+    var c: ?*p.Context = null;
+    ok(p.pyr_create(&.{ .cells = .{ 64, 32, 64 }, .width = wide, .height = high }, &c));
+    const before = ctx;
+    ctx = c.?;
+    defer {
+        p.pyr_destroy(ctx);
+        ctx = before;
+    }
+    // 1 Boden mit Textur, 2 bis 5 vier Würfel, 6 Leuchtendes, 7 Halme, 8 Wasser
+    for ([_]p.Material{
+        .{ .color = .{ 0.4, 0.35, 0.3 } },   .{ .color = .{ 0.8, 0.45, 0.08 } },              .{ .color = .{ 0.4, 0.25, 0.6 } },   .{ .color = .{ 0.1, 0.1, 0.12 } },
+        .{ .color = .{ 0.15, 0.45, 0.05 } }, .{ .color = .{ 1, 0.6, 0.2 }, .emission = 0.6 }, .{ .color = .{ 0.1, 0.5, 0.1 } },   .{ .color = .{ 0.02, 0.12, 0.14 }, .kind = 1 },
+    }, 1..) |m, i| ok(p.pyr_set_material(ctx, @intCast(i), &m));
+    var color: [64 * 64][4]u8 = undefined;
+    var surface: [64 * 64][4]u8 = undefined;
+    for (&color, &surface, 0..) |*a, *b, i| {
+        const seam = i % 16 == 0 or i / 64 % 16 == 0;
+        a.* = if (seam) .{ 70, 66, 60, 150 } else .{ 150, 140, 125, 255 };
+        b.* = .{ 128, 128, 230, 10 };
+    }
+    ok(p.pyr_set_texture(ctx, 1, 7, 64, @ptrCast(&color), @ptrCast(&surface)));
+    const sky = try gpa.alloc([4]f32, 256 * 256);
+    defer gpa.free(sky);
+    @memset(sky, .{ 0.25, 0.4, 0.7, 1 });
+    ok(p.pyr_set_environment(ctx, 256, sky.ptr));
+    ok(p.pyr_set_sun(ctx, &.{ 0.35, 0.6, -0.7 }, &.{ 6, 5.6, 5 }));
+    var cells: [9]u32 = undefined;
+    for (cells[1..], 1..) |*id, k| {
+        var v: [4096]u16 = @splat(@intCast(k));
+        for (&v, 0..) |*m, i| {
+            const x = i & 15;
+            const y = i >> 4 & 15;
+            const z = i >> 8;
+            if (k == 5 and (z != 8 or x == 0) or k == 7 and !(x == z or x == 15 - z)) m.* = 0;
+            if (k == 6 and (x < 5 or x > 10 or z < 5 or z > 10 or y > 9)) m.* = 0;
+        }
+        ok(p.pyr_create_cell(ctx, &v, id));
+    }
+    ok(p.pyr_set_current(ctx, cells[7], 0.2, 0.2));
+    ok(p.pyr_set_cells(ctx, &.{ 0, 0, 0 }, &.{ 64, 1, 64 }, &@as([64 * 64]u32, @splat(cells[1]))));
+    const spots = [_][3]i32{ .{ 24, 1, 30 }, .{ 27, 1, 30 }, .{ 30, 1, 30 }, .{ 33, 1, 30 }, .{ 36, 1, 30 }, .{ 39, 1, 30 } };
+    for (spots, 2..) |at, k| ok(p.pyr_set_cells(ctx, &at, &.{ 1, if (k == 7) 3 else 1, 1 }, &@as([3]u32, @splat(cells[k]))));
+    ok(p.pyr_set_lights(ctx, &.{.{ .position = .{ 36.5, 2, 30.5 }, .intensity = 6, .color = .{ 1, 0.6, 0.2 }, .flicker = 1 }}, 1));
+    ok(p.pyr_commit(ctx, null));
+
+    const eye = V3{ 32, 3.4, 37.5 };
+    const cam = look(eye, .{ 32, 1.6, 30 });
+    const Shot = struct {
+        fn take(view: *const p.Camera, name: []const u8, from: f64, step: f64) !*Picture {
+            const out = try gpa.create(Picture);
+            for (0..64) |i| {
+                const now = from + step * @as(f64, @floatFromInt(i));
+                ok(p.pyr_set_wind(ctx, &.{ 1, 0.4 }, 0, now));
+                ok(p.pyr_render(ctx, view, &.{ .flags = if (i == 0) 2 else 0, .glow = 0, .adapt = 0, .time = @floatCast(now) }, null));
+            }
+            ok(p.pyr_read_image(ctx, @ptrCast(out), @sizeOf(Picture)));
+            if (std.c.getenv("BILDER")) |dir| {
+                var path: [256]u8 = undefined;
+                const f = std.c.fopen(try std.fmt.bufPrintSentinel(&path, "{s}/{s}.ppm", .{ std.mem.span(dir), name }, 0), "wb").?;
+                defer _ = std.c.fclose(f);
+                _ = std.c.fwrite("P6 960 540 255\n", 1, 15, f);
+                for (out) |x| _ = std.c.fwrite(&[3]u8{ x[2], x[1], x[0] }, 1, 3, f);
+            }
+            return out;
+        }
+        /// mittlere Farbe (rot, grün, blau) um einen Punkt der Welt
+        fn mean(view: *const p.Camera, a: *const Picture, at: V3, radius: usize) [3]f32 {
+            const f = norm(view.forward);
+            const right = norm(cross(f, view.up));
+            const up = cross(right, f);
+            const d = at - @as(V3, view.eye);
+            const k = high / 2.0 / (@tan(view.fov_y / 2) * dot(d, f));
+            const x: usize = @intFromFloat(wide / 2.0 + dot(d, right) * k);
+            const y: usize = @intFromFloat(high / 2.0 - dot(d, up) * k);
+            var sum: [3]f32 = @splat(0);
+            for (y - radius..y + radius + 1) |j| for (x - radius..x + radius + 1) |i| {
+                for (&sum, [3]u8{ a[j * wide + i][2], a[j * wide + i][1], a[j * wide + i][0] }) |*q, v| q.* += @floatFromInt(v);
+            };
+            for (&sum) |*q| q.* /= @floatFromInt((2 * radius + 1) * (2 * radius + 1));
+            return sum;
+        }
+        fn bright(a: *const Picture) f32 {
+            var n: f64 = 0;
+            for (a) |x| n += @floatFromInt(@as(u32, x[0]) + x[1] + x[2]);
+            return @floatCast(n / (3 * wide * high));
+        }
+        fn differ(a: *const Picture, b: *const Picture) usize {
+            var n: usize = 0;
+            for (a, b) |x, y| n += @intFromBool(@abs(@as(i32, x[0]) - y[0]) > 24 or @abs(@as(i32, x[2]) - y[2]) > 24);
+            return n;
+        }
+    };
+    const plain = try Shot.take(&cam, "schlicht", 10, 0);
+    defer gpa.destroy(plain);
+    // die Strömung wirkt ohne Wind, und unterwegs ist nichts verwischt
+    {
+        const later = try Shot.take(&cam, "stroemung", 13, 0);
+        defer gpa.destroy(later);
+        const moving_ = try Shot.take(&cam, "stroemung2", 13 - 63.0 / 120.0, 1.0 / 120.0);
+        defer gpa.destroy(moving_);
+        const bent = Shot.differ(plain, later);
+        const blurred = Shot.differ(later, moving_);
+        report("Strömung", bent > 400 and blurred < bent / 3, "{d} Pixel gebogen, unterwegs {d} anders", .{ bent, blurred });
+    }
+    ok(p.pyr_set_trait(ctx, 2, &.{ .through = 0.7, .depth = 0.35, .stain = .{ 1.2, 1, 0.6 } }));
+    ok(p.pyr_set_trait(ctx, 3, &.{ .film = 1 }));
+    ok(p.pyr_set_trait(ctx, 4, &.{ .shimmer = 1 }));
+    ok(p.pyr_set_trait(ctx, 5, &.{ .through = 0.6, .depth = 0.9, .loose = 1, .stain = .{ 1.25, 1.3, 0.5 } }));
+    ok(p.pyr_set_trait(ctx, 6, &.{ .flicker = 1 }));
+    const special = try Shot.take(&cam, "eigenheiten", 10, 0);
+    defer gpa.destroy(special);
+    var lift: [4]f32 = undefined;
+    for (&lift, 0..) |*q, k| {
+        const at = V3{ @floatFromInt(spots[k][0]), 1, 30 } + V3{ 0.5, 0.6, 1 };
+        const a = Shot.mean(&cam, plain, at, 12);
+        const b = Shot.mean(&cam, special, at, 12);
+        q.* = @max(@abs(b[0] - a[0]), @abs(b[1] - a[1]), @abs(b[2] - a[2]));
+        if (k == 0 or k == 3) q.* = b[1] - a[1];
+    }
+    report("Durchscheinendes, Film, Schimmer", lift[0] > 8 and lift[1] > 8 and lift[2] > 8 and lift[3] > 15, "Masse {d:.1}, Film {d:.1}, Schimmer {d:.1}, Blatt {d:.1} anders", .{ lift[0], lift[1], lift[2], lift[3] });
+    { // Flackern: die Helligkeit schwankt, das Bild steht
+        ok(p.pyr_set_sun(ctx, &.{ 0.35, 0.6, -0.7 }, &.{ 0, 0, 0 }));
+        defer ok(p.pyr_set_sun(ctx, &.{ 0.35, 0.6, -0.7 }, &.{ 6, 5.6, 5 }));
+        const still = try Shot.take(&cam, "flackern", 10, 0);
+        defer gpa.destroy(still);
+        var least: f32 = 255;
+        var most: f32 = 0;
+        var rest: f32 = 0;
+        for (0..10) |i| {
+            const a = try Shot.take(&cam, "flackern", 10 + 0.13 * @as(f64, @floatFromInt(i)), 0);
+            defer gpa.destroy(a);
+            const near = Shot.mean(&cam, a, .{ 36.5, 1, 32.2 }, 14)[0];
+            least = @min(least, near);
+            most = @max(most, near);
+            const far = Shot.mean(&cam, a, .{ 26, 1, 34 }, 14)[0];
+            rest = @max(rest, @abs(far - Shot.mean(&cam, still, .{ 26, 1, 34 }, 14)[0]));
+        }
+        report("Feuer flackert", most - least > 3 and rest < 2, "am Licht {d:.1} bis {d:.1}, fern davon {d:.1}", .{ least, most, rest });
+    }
+    { // Blitz: hell, danach wie vorher
+        ok(p.pyr_set_flash(ctx, &.{ -60, 90, 80 }, &.{ 20, 22, 28 }));
+        const lit = try Shot.take(&cam, "blitz", 10, 0);
+        defer gpa.destroy(lit);
+        ok(p.pyr_set_flash(ctx, &.{ 0, 0, 0 }, &.{ 0, 0, 0 }));
+        const after = try Shot.take(&cam, "blitz2", 10, 0);
+        defer gpa.destroy(after);
+        report("Blitz", Shot.bright(lit) > Shot.bright(special) * 1.15 and Shot.differ(special, after) < 1500, "Helligkeit {d:.1} statt {d:.1}, danach {d} Pixel anders", .{ Shot.bright(lit), Shot.bright(special), Shot.differ(special, after) });
+    }
+    { // Schnee liegt oben auf, nicht an den Seiten
+        ok(p.pyr_set_snow(ctx, 1));
+        const white = try Shot.take(&cam, "schnee", 10, 0);
+        defer gpa.destroy(white);
+        ok(p.pyr_set_snow(ctx, 0));
+        const a = Shot.mean(&cam, special, .{ 26, 1, 34 }, 14);
+        const b = Shot.mean(&cam, white, .{ 26, 1, 34 }, 14);
+        report("Schnee", b[2] > a[2] + 25, "Boden {d:.0} statt {d:.0}", .{ b[2], a[2] });
+    }
+    { // Wolken verdecken Himmel und Sonne
+        ok(p.pyr_set_clouds(ctx, &.{ .low = 120, .high = 200, .size = 150, .cover = 1.5, .drift = .{ 0, 0 }, .change = 0, .shadow = 1 }));
+        const dull = try Shot.take(&cam, "wolken", 10, 0);
+        defer gpa.destroy(dull);
+        ok(p.pyr_set_clouds(ctx, null));
+        const after = try Shot.take(&cam, "wolken2", 10, 0);
+        defer gpa.destroy(after);
+        const a = Shot.mean(&cam, special, .{ 26, 1, 34 }, 14);
+        const b = Shot.mean(&cam, dull, .{ 26, 1, 34 }, 14);
+        report("Wolken", b[0] < a[0] - 20 and Shot.differ(special, after) < 1500, "Boden {d:.0} statt {d:.0}, danach {d} Pixel anders", .{ b[0], a[0], Shot.differ(special, after) });
+    }
+    { // Schaum: am Fuß der Würfel, nicht auf offenem Wasser
+        for (0..24) |z| ok(p.pyr_set_cells(ctx, &.{ 20, 1, @intCast(20 + z) }, &.{ 24, 1, 1 }, &@as([24]u32, @splat(if (z == 10) cells[1] else cells[8]))));
+        ok(p.pyr_set_cells(ctx, &.{ 20, 2, 30 }, &.{ 24, 1, 1 }, &@as([24]u32, @splat(cells[1]))));
+        ok(p.pyr_commit(ctx, null));
+        const calm = try Shot.take(&cam, "wasser", 10, 0);
+        defer gpa.destroy(calm);
+        ok(p.pyr_set_foam(ctx, 1, &.{.{ .position = .{ 32, 2, 34 }, .age = 0.2, .strength = 1 }}, 1));
+        const foam = try Shot.take(&cam, "schaum", 10, 0);
+        defer gpa.destroy(foam);
+        ok(p.pyr_set_foam(ctx, 0, null, 0));
+        const shore = Shot.mean(&cam, foam, .{ 26, 2, 31.15 }, 3)[0] - Shot.mean(&cam, calm, .{ 26, 2, 31.15 }, 3)[0];
+        const open = Shot.mean(&cam, foam, .{ 26, 2, 34.6 }, 8)[0] - Shot.mean(&cam, calm, .{ 26, 2, 34.6 }, 8)[0];
+        report("Schaum", shore > 10 and @abs(open) < 4, "am Ufer {d:.0} heller, draußen {d:.1}", .{ shore, open });
+    }
 }
 
 /// Dieselbe Fahrt einmal Bild für Bild und einmal mit überlappenden Bildern: Bewegtes, Teilchen, die kommen

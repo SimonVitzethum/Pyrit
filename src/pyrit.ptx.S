@@ -117,6 +117,17 @@
 #define P_BOUNCE 896
 #define P_WET 904
 #define P_DROPS 908
+#define P_SNOW 912
+#define P_SHADES 916
+#define P_SHADEMAP 920
+#define P_SHADEAT 928
+#define P_FLASH 944
+#define P_FLASHC 960
+#define P_RINGN 976
+#define P_FOAM 980
+#define P_FLICKER 984
+#define P_SHADOWED 988
+#define P_RING 992
 // ---------------- light gathered by bodies of glass (caustic.zig). Around each a map across the sun, 6 radii wide,
 // holds how much sunlight arrives there and how deep; `cast` sends a lattice of rays through the body, `splat`
 // lays each mesh of it on the map as densely as it was squeezed, `settle` averages over the disc of the sun
@@ -174,15 +185,15 @@
 // This file is built twice. The path tracer runs in OptiX; the image passes (IMAGE) trace no
 // rays and run as plain CUDA kernels, which start faster and get registers of their own.
 #ifdef IMAGE
-#define ENTRY(name) .visible .entry name(.param .align 16 .b8 params[928])
+#define ENTRY(name) .visible .entry name(.param .align 16 .b8 params[1520])
 #define FROM ld.param
 #define INDEX(px, py) { .reg .u32 a_, b_;  .reg .pred q_; \
     mov.u32 a_, %ctaid.x;  mov.u32 b_, %ntid.x;  mul.lo.u32 px, a_, b_;  mov.u32 a_, %tid.x;  add.u32 px, px, a_; \
     mov.u32 a_, %ctaid.y;  mov.u32 b_, %ntid.y;  mul.lo.u32 py, a_, b_;  mov.u32 a_, %tid.y;  add.u32 py, py, a_; \
-    ld.param.u32 a_, [params+912];  ld.param.u32 b_, [params+916]; \
+    ld.param.u32 a_, [params+1504];  ld.param.u32 b_, [params+1508]; \
     setp.ge.u32 q_, px, a_;  setp.ge.or.u32 q_, py, b_, q_;  @q_ ret; }
 #else
-.const .align 16 .b8 params[912];
+.const .align 16 .b8 params[1504];
 #define ENTRY(name) .visible .entry __raygen__##name()
 #define FROM ld.const
 #define INDEX(px, py) call (px), _optix_get_launch_index_x, ();  call (py), _optix_get_launch_index_y, ();
@@ -399,7 +410,7 @@
     VOXAXIS(vx, ox, nx)  VOXAXIS(vy, oy, ny)  VOXAXIS(vz, oz, nz) \
     mov.u32 mat, trimat;  setp.gt.u32 q, trimat, 4095;  @!q bra DAGN; \
     /* the triangle carries its colour itself, square root coded */ \
-    mov.u32 mat, 0;  mov.f32 aw, 0.0;  bfe.u32 t, num, 0, 8;  cvt.rn.f32.u32 ar, t;  bfe.u32 t, num, 8, 8;  cvt.rn.f32.u32 ag, t;  bfe.u32 t, num, 16, 8;  cvt.rn.f32.u32 ab, t; \
+    mov.u32 mat, 0;  mov.f32 aw, 0.0;  and.b32 t, trimat, 4095;  setp.eq.u32 q, t, 0;  @q bra GLOWLESS;  CP(a, P_PAL)  mad.wide.u32 a, t, 16, a;  ld.global.f32 aw, [a+12];  max.f32 aw, aw, 0.0;  GLOWLESS: bfe.u32 t, num, 0, 8;  cvt.rn.f32.u32 ar, t;  bfe.u32 t, num, 8, 8;  cvt.rn.f32.u32 ag, t;  bfe.u32 t, num, 16, 8;  cvt.rn.f32.u32 ab, t; \
     mul.f32 ar, ar, ar;  mul.f32 ar, ar, 1.5378701e-5;  mul.f32 ag, ag, ag;  mul.f32 ag, ag, 1.5378701e-5;  mul.f32 ab, ab, ab;  mul.f32 ab, ab, 1.5378701e-5;  bra DAGF; \
   DAGN: setp.ne.u32 q, trimat, 0;  @q bra DAGE; \
     CP(pool, P_POOL)  mov.u32 bx, vx;  mov.u32 by, vy;  mov.u32 bz, vz;  mov.u32 att, 0; \
@@ -597,6 +608,54 @@
   NODROP: }
 #define RAINED { .reg .f32 k_;  .reg .pred q_;  CF(k_, P_DROPS)  setp.le.f32 q_, k_, 0.0;  @q_ bra NORAIN;  RINGS(2.6, 1.3, 11)  RINGS(3.7, 1.7, 5077)  RINGS(1.9, 1.1, 90001)  NORAIN: }
 
+// share of the sun that the clouds leave at (X, Y, Z); clouds.zig, kernel `shade`
+#define CLOUDED(K, X, Y, Z) { .reg .u64 m_, a_;  .reg .f32 cx_, cz_, kx_, kz_, s_, u_, v_, t0_, t1_, t2_, t3_;  .reg .u32 i_, j_;  .reg .pred q_; \
+    mov.f32 K, 1.0;  CP(m_, P_SHADEMAP)  setp.eq.u64 q_, m_, 0;  @q_ bra CLOUDLESS;  CV4(cx_, cz_, kx_, kz_, P_SHADEAT)  CF(s_, P_SHADES) \
+    sub.f32 u_, X, cx_;  mul.f32 kx_, kx_, Y;  sub.f32 u_, u_, kx_;  fma.rn.f32 u_, u_, s_, 255.5;  max.f32 u_, u_, 0.0;  min.f32 u_, u_, 510.99; \
+    sub.f32 v_, Z, cz_;  mul.f32 kz_, kz_, Y;  sub.f32 v_, v_, kz_;  fma.rn.f32 v_, v_, s_, 255.5;  max.f32 v_, v_, 0.0;  min.f32 v_, v_, 510.99; \
+    cvt.rmi.f32.f32 t0_, u_;  cvt.rzi.u32.f32 i_, t0_;  sub.f32 u_, u_, t0_;  cvt.rmi.f32.f32 t0_, v_;  cvt.rzi.u32.f32 j_, t0_;  sub.f32 v_, v_, t0_; \
+    mad.lo.u32 i_, j_, 512, i_;  mad.wide.u32 a_, i_, 4, m_;  ld.global.f32 t0_, [a_];  ld.global.f32 t1_, [a_+4];  ld.global.f32 t2_, [a_+2048];  ld.global.f32 t3_, [a_+2052]; \
+    sub.f32 t1_, t1_, t0_;  fma.rn.f32 t0_, t1_, u_, t0_;  sub.f32 t3_, t3_, t2_;  fma.rn.f32 t2_, t3_, u_, t2_;  sub.f32 t2_, t2_, t0_;  fma.rn.f32 t0_, t2_, v_, t0_; \
+    CF(s_, P_SHADOWED)  add.f32 t0_, t0_, -1.0;  fma.rn.f32 K, t0_, s_, 1.0; \
+  CLOUDLESS: }
+// how bright the fire in the cell of (X, Y, Z) burns just now, around 1
+#define FLAME(F, X, Y, Z) { .reg .f32 t_, a_, h_;  cvt.rmi.f32.f32 a_, X;  mul.f32 h_, a_, 0.7548777;  cvt.rmi.f32.f32 a_, Y;  fma.rn.f32 h_, a_, 0.5698403, h_;  cvt.rmi.f32.f32 a_, Z;  fma.rn.f32 h_, a_, 0.3247180, h_; \
+    cvt.rmi.f32.f32 a_, h_;  sub.f32 h_, h_, a_;  mul.f32 h_, h_, 6.2831853;  CF(t_, P_TIME) \
+    fma.rn.f32 a_, t_, 8.3, h_;  sin.approx.f32 a_, a_;  fma.rn.f32 F, a_, 0.16, 1.0;  mul.f32 h_, h_, 3.0;  fma.rn.f32 a_, t_, 13.1, h_;  sin.approx.f32 a_, a_;  fma.rn.f32 F, a_, 0.11, F; \
+    mul.f32 h_, h_, 1.6666667;  fma.rn.f32 a_, t_, 4.1, h_;  sin.approx.f32 a_, a_;  fma.rn.f32 F, a_, 0.13, F; }
+// a restless pattern of place and time, -1.35 to 1.35: where foam holds together
+#define LACE(P, X, Z) { .reg .f32 t_, a_, b_;  CF(t_, P_TIME) \
+    mul.f32 a_, Z, 5.0;  fma.rn.f32 a_, t_, 0.8, a_;  sin.approx.f32 a_, a_;  mul.f32 a_, a_, 1.3;  fma.rn.f32 a_, X, 7.0, a_;  fma.rn.f32 a_, t_, 0.6, a_;  sin.approx.f32 a_, a_; \
+    mul.f32 b_, X, 6.0;  fma.rn.f32 b_, t_, -0.7, b_;  sin.approx.f32 b_, b_;  mul.f32 b_, b_, 1.2;  fma.rn.f32 b_, Z, 8.0, b_;  sin.approx.f32 b_, b_;  mul.f32 P, a_, b_; \
+    mul.f32 a_, X, 23.0;  fma.rn.f32 a_, Z, 9.0, a_;  fma.rn.f32 a_, t_, 1.7, a_;  sin.approx.f32 a_, a_;  mul.f32 b_, X, -11.0;  fma.rn.f32 b_, Z, 26.0, b_;  fma.rn.f32 b_, t_, -1.3, b_;  sin.approx.f32 b_, b_;  mul.f32 a_, a_, b_;  fma.rn.f32 P, a_, 0.35, P; }
+// Foam where something stands in the water (NEAR: distance to it), and where the surface is steep
+#define SHORERAY(DX_, DZ_) { CROWDED(cm_, 1)  .reg .u32 h_;  .reg .f32 x_, y_, z_, dx_, dy_, dz_, l_;  .reg .pred q_;  mov.f32 x_, ox;  add.f32 y_, oy, 0.03;  mov.f32 z_, oz;  mov.f32 dx_, DX_;  mov.f32 dy_, 0.0;  mov.f32 dz_, DZ_; \
+    TRAVERSE(x_, y_, z_, dx_, dy_, dz_, 0.5, 1, cm_)  call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 q_, h_, 0;  @q_ bra AFLOAT;  call (l_), _optix_hitobject_get_ray_tmax, ();  min.f32 near_, near_, l_;  AFLOAT: }
+#define SHORE { .reg .f32 k_, near_, p_, f_, e_;  .reg .pred q;  CF(k_, P_FOAM)  setp.le.f32 q, k_, 0.0;  setp.gt.or.f32 q, tsum, 48.0, q;  @q bra LANDLESS; \
+    mov.f32 near_, 0.5;  SHORERAY(1.0, 0.0)  SHORERAY(-1.0, 0.0)  SHORERAY(0.0, 1.0)  SHORERAY(0.0, -1.0) \
+    LACE(p_, ox, oz)  mul.f32 near_, near_, -3.0;  fma.rn.f32 f_, p_, 0.45, near_;  add.f32 f_, f_, 0.86;  mul.f32 f_, f_, 3.0; \
+    sub.f32 e_, 1.0, ny;  mul.f32 e_, e_, 9.0;  min.f32 e_, e_, 1.0;  mul.f32 p_, p_, e_;  fma.rn.f32 e_, p_, 0.5, e_;  add.f32 e_, e_, -0.45;  add.f32 e_, e_, e_;  max.f32 f_, f_, e_; \
+    max.f32 f_, f_, 0.0;  min.f32 f_, f_, 1.0;  fma.rn.f32 e_, tsum, -0.0416667, 2.0;  max.f32 e_, e_, 0.0;  min.f32 e_, e_, 1.0;  mul.f32 f_, f_, e_;  mul.f32 foam, f_, k_;  mul.f32 foam, foam, 0.8; \
+  LANDLESS: }
+// water that falls: streaks that rush down
+#define FALLING { .reg .f32 k_, h_, y_, t_, a_, b_;  .reg .pred q;  CF(k_, P_FOAM)  setp.le.f32 q, k_, 0.0;  @q bra NOFALL;  CF(t_, P_TIME) \
+    abs.f32 a_, nx;  abs.f32 b_, nz;  setp.gt.f32 q, a_, b_;  selp.f32 h_, oz, ox, q;  fma.rn.f32 y_, t_, 5.0, oy; \
+    mul.f32 a_, y_, 1.3;  sin.approx.f32 a_, a_;  mul.f32 a_, a_, 0.8;  fma.rn.f32 a_, h_, 19.0, a_;  sin.approx.f32 a_, a_;  fma.rn.f32 b_, h_, 7.3, 1.0;  sin.approx.f32 b_, b_;  mul.f32 a_, a_, b_; \
+    mul.f32 b_, h_, 11.0;  sin.approx.f32 b_, b_;  add.f32 b_, b_, b_;  fma.rn.f32 b_, y_, 2.1, b_;  sin.approx.f32 b_, b_;  fma.rn.f32 a_, b_, 0.6, a_; \
+    fma.rn.f32 b_, tsum, -0.02, 1.6;  max.f32 b_, b_, 0.0;  min.f32 b_, b_, 1.0;  mul.f32 a_, a_, b_;  fma.rn.f32 a_, a_, 0.42, 0.32;  max.f32 a_, a_, 0.0;  min.f32 a_, a_, 0.85;  mul.f32 foam, a_, k_; \
+  NOFALL: }
+// rings that bodies leave behind them (P_RING), many of them make a wake. Adds to the slope and, where they are young, foam
+#define WAKES { .reg .u32 n_, i_;  .reg .u64 a_;  .reg .f32 x_, y_, z_, w_, k_, r_, d_, e_;  .reg .pred q_;  CU(n_, P_RINGN)  mov.u32 i_, 0; \
+  WAKE: setp.ge.u32 q_, i_, n_;  @q_ bra WAKED;  mul.wide.u32 a_, i_, 16;  { .reg .u64 b_;  mov.u64 b_, params;  add.u64 a_, a_, b_; }  add.u32 i_, i_, 1;  ld.const.v4.f32 {x_, y_, z_, w_}, [a_+P_RING]; \
+    sub.f32 y_, y_, oy;  abs.f32 y_, y_;  setp.gt.f32 q_, y_, 1.2;  @q_ bra WAKE;  sub.f32 x_, ox, x_;  sub.f32 z_, oz, z_;  mul.f32 r_, x_, x_;  fma.rn.f32 r_, z_, z_, r_;  setp.gt.f32 q_, r_, 16.0;  @q_ bra WAKE; \
+    cvt.rmi.f32.f32 k_, w_;  sub.f32 w_, w_, k_;  mul.f32 k_, k_, 0.003921569;  add.f32 r_, r_, 1e-4;  sqrt.approx.f32 r_, r_; \
+    fma.rn.f32 d_, w_, -2.8, r_;  add.f32 d_, d_, -0.15;  mul.f32 d_, d_, 6.0;  fma.rn.f32 e_, d_, d_, 1.0;  mul.f32 e_, e_, e_;  div.approx.f32 d_, d_, e_; \
+    sub.f32 e_, 1.0, w_;  mul.f32 e_, e_, e_;  mul.f32 d_, d_, e_;  mul.f32 e_, w_, 14.0;  min.f32 e_, e_, 1.0;  mul.f32 d_, d_, e_;  mul.f32 d_, d_, k_;  mul.f32 d_, d_, 0.9; \
+    CF(e_, P_EYE+12)  mul.f32 e_, e_, tsum;  fma.rn.f32 e_, e_, -30.0, 1.25;  max.f32 e_, e_, 0.0;  min.f32 e_, e_, 1.0;  mul.f32 d_, d_, e_;  div.approx.f32 e_, d_, r_;  fma.rn.f32 gx, x_, e_, gx;  fma.rn.f32 gz, z_, e_, gz; \
+    fma.rn.f32 e_, w_, -3.0, 1.0;  mul.f32 e_, e_, k_;  setp.le.f32 q_, e_, 0.0;  @q_ bra WAKE;  fma.rn.f32 d_, r_, -1.7, 1.0;  max.f32 d_, d_, 0.0;  mul.f32 d_, d_, e_;  setp.le.f32 q_, d_, 0.0;  @q_ bra WAKE; \
+    LACE(e_, ox, oz)  fma.rn.f32 e_, e_, 0.5, 0.4;  max.f32 e_, e_, 0.0;  mul.f32 d_, d_, e_;  CF(e_, P_FOAM)  mul.f32 d_, d_, e_;  add.f32 foam, foam, d_;  min.f32 foam, foam, 0.9;  bra WAKE; \
+  WAKED: }
+
 // slope of the water surface at (ox, oz): sum of travelling sines, calmer with distance. Where the surface
 // itself is tilted, small ones run downhill: twice, each starting over while only the other one shows
 #define WAVE(kx, kz, om, amp) mul.f32 w_, wx_, kx;  fma.rn.f32 w_, wz_, kz, w_;  fma.rn.f32 w_, tm, om, w_;  cos.approx.f32 w_, w_; \
@@ -613,7 +672,7 @@
     div.approx.f32 sx_, nx, ny;  div.approx.f32 sz_, nz, ny;  mov.f32 wx_, ox;  mov.f32 wz_, oz;  mov.f32 much_, 1.0;  SWELL \
     abs.f32 f_, sx_;  abs.f32 t_, sz_;  add.f32 f_, f_, t_;  mul.f32 f_, f_, 8.0;  min.f32 tilt_, f_, 1.0; \
     mul.f32 t_, tm, 0.5;  DOWNHILL  add.f32 t_, t_, 0.5;  DOWNHILL \
-    fma.rn.f32 f_, tsum, 0.012, 1.0;  rcp.approx.f32 f_, f_;  mul.f32 gx, gx, f_;  mul.f32 gz, gz, f_;  RAINED \
+    fma.rn.f32 f_, tsum, 0.012, 1.0;  rcp.approx.f32 f_, f_;  mul.f32 gx, gx, f_;  mul.f32 gz, gz, f_;  RAINED  WAKES \
     sub.f32 nx, sx_, gx;  mov.f32 ny, 1.0;  sub.f32 nz, sz_, gz;  NORMALIZE(nx, ny, nz) }
 
 // how the waves above gather the sun on the ground at (X, Y, Z), YS the level of the water: K = 1 without waves.
@@ -662,6 +721,7 @@ MIRASK: \
     SHADOW(ox, oy, oz, sx, sy, sz, 1e5) \
     @!vis bra MIRSHADE; \
 MIRSUN: \
+    { .reg .f32 k_;  CLOUDED(k_, ox, oy, oz)  mul.f32 r3, r3, k_; } \
     fma.rn.f32 c2r, r3, scr, c2r;  fma.rn.f32 c2g, r3, scg, c2g;  fma.rn.f32 c2b, r3, scb, c2b; \
 MIRSHADE: \
     fma.rn.f32 gr, ar, c2r, gr;  fma.rn.f32 gg, ag, c2g, gg;  fma.rn.f32 gb, ab, c2b, gb; \
@@ -723,6 +783,8 @@ ENTRY(render)
     .reg .u32 num;
     .reg .f32 sns, sdist, hv, hd, hn;                      // sun: n.s, distance to what blocks it, history
     .reg .f32 level_;                                       // of the water the view went through
+    .reg .f32 shd, foam;                                    // sun the clouds let through; foam on the water
+    .reg .f32 trt, trd, trf, spark;  .reg .u32 trc;          // traits of the material (clouds of foliage, wax, film ...), glitter of snow
     .reg .f32 pnl, spr, spg, spb;                          // textured: n.s of the bent normal, glint of the sun
     .reg .f32 glr, glg, glb;                               // what rough surfaces mirror, as light on their colour
     .reg .pred fresh;
@@ -798,6 +860,7 @@ ENTRY(render)
       fma.rn.f32 sx, tx, r2, sx;  fma.rn.f32 sz, tz, r2, sz;
       fma.rn.f32 sx, ex, r3, sx;  fma.rn.f32 sy, ey, r3, sy;  fma.rn.f32 sz, ez, r3, sz;  NORMALIZE(sx, sy, sz) }
     mov.f32 mr, 1.0;  mov.f32 mg, 1.0;  mov.f32 mb, 1.0;  mov.f32 tsum, 0.0;  mov.u32 nmir, 0;  mov.u32 wet, 0;  mov.u32 mask0, 3;  mov.f32 mz, 0.0;  mov.f32 level_, -1e9;
+    mov.f32 shd, 1.0;  mov.f32 trt, 0.0;  mov.f32 trd, 0.0;  mov.f32 trf, 0.0;  mov.u32 trc, 0;  mov.f32 spark, 0.0;
     DUSTY(mov.u32 bent, 0;)
     BENDING(mov.u32 within, 0;  mov.u32 faces, 0;  mov.f32 gz, 0.0;  mov.f32 eps, 2e-3;)
     mov.f32 er, 0.0;  mov.f32 eg, 0.0;  mov.f32 eb, 0.0;
@@ -978,7 +1041,7 @@ GLASSY:
       mov.f32 dx, s;  mov.f32 dy, t;  mov.f32 dz, a0;
       mov.f32 ox, kx;  mov.f32 oy, ky;  mov.f32 oz, kz;  mov.f32 nx, ka;  mov.f32 ny, kb;  mov.f32 nz, kc;  mov.f32 snx, kd;  mov.f32 sny, ke;  mov.f32 snz, kf;  mov.u32 mat, km;
     COVERED:
-      mul.f32 mr, mr, k;  mul.f32 mg, mg, k;  mul.f32 mb, mb, k;  mov.f32 aw, 0.0;  mov.u32 leaves, 0;  bra SOLID;
+      mul.f32 mr, mr, k;  mul.f32 mg, mg, k;  mul.f32 mb, mb, k;  mov.f32 aw, 0.0;  mov.u32 leaves, 0;  mov.u32 trimat, mat;  bra SOLID;
     UNCOVERED: }
 #endif
     setp.eq.f32 p, gz, 0.0;  @p mul.f32 gz, zv, tsum;
@@ -1061,15 +1124,33 @@ METAL:
 WATER:
     // body colour lit by the sky; used by the refracted ray above
     SKYLOW(r0, r1, r2, 0.0, 1.0, 0.0)
-    fma.rn.f32 r0, scr, 0.35, r0;  fma.rn.f32 r1, scg, 0.35, r1;  fma.rn.f32 r2, scb, 0.35, r2;
+    CLOUDED(r3, ox, oy, oz)  mul.f32 r4, r3, 0.35;
+    fma.rn.f32 r0, scr, r4, r0;  fma.rn.f32 r1, scg, r4, r1;  fma.rn.f32 r2, scb, r4, r2;
     mul.f32 c0r, ar, r0;  mul.f32 c0g, ag, r1;  mul.f32 c0b, ab, r2;
     BENDING(mov.u32 within, 0;)
+    mov.f32 foam, 0.0;
     setp.lt.f32 p, ny, 0.2;
-    @p bra CALM;
+    @p bra STEEP;
     mov.f32 level_, oy;
+    SHORE
     mov.f32 nx, snx;  mov.f32 ny, sny;  mov.f32 nz, snz;  max.f32 ny, ny, 0.1;    // the smooth one: no facets in bent water
     WAVES
+    bra CALM;
+STEEP:
+    FALLING
 CALM:
+    setp.le.f32 p, foam, 0.01;  @p bra FOAMLESS;
+    // foam: white, lit by sun and sky where nothing covers it; it hides what is below
+    { .reg .f32 x_, y_, z_, f0_, f1_;  .reg .u32 h_;  fma.rn.f32 x_, nx, 0.02, ox;  fma.rn.f32 y_, ny, 0.02, oy;  fma.rn.f32 z_, nz, 0.02, oz;  mov.f32 f0_, 0.0;  mov.f32 f1_, 1.0;
+      { CROWDED(cm_, 11)  TRAVERSE(x_, y_, z_, f0_, f1_, f0_, 1e5, 13, cm_) }  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 p, h_, 0;  @p bra FOAMLESS;
+      SKYLOW(r0, r1, r2, 0.0, 1.0, 0.0)  mov.f32 f1_, 0.0;
+      { CROWDED(cm_, 1)  TRAVERSE(x_, y_, z_, sx, sy, sz, 1e5, 13, cm_) }  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 p, h_, 0;  @p bra FOAMSHADE;
+      DOT(f1_, nx, ny, nz, sx, sy, sz)  max.f32 f1_, f1_, 0.0;  fma.rn.f32 f1_, f1_, 0.8, 0.2;  mul.f32 f1_, f1_, r3;
+    FOAMSHADE:
+      fma.rn.f32 r0, scr, f1_, r0;  fma.rn.f32 r1, scg, f1_, r1;  fma.rn.f32 r2, scb, f1_, r2;  mul.f32 f0_, foam, 0.82;
+      mul.f32 r0, r0, f0_;  fma.rn.f32 er, r0, mr, er;  mul.f32 r1, r1, f0_;  fma.rn.f32 eg, r1, mg, eg;  mul.f32 r2, r2, f0_;  fma.rn.f32 eb, r2, mb, eb;
+      sub.f32 f0_, 1.0, foam;  mul.f32 mr, mr, f0_;  mul.f32 mg, mg, f0_;  mul.f32 mb, mb, f0_; }
+FOAMLESS:
     DOT(r0, dx, dy, dz, nx, ny, nz)
     min.f32 r0, r0, -0.01;
     add.f32 r1, r0, 1.0;  mul.f32 r2, r1, r1;  mul.f32 r2, r2, r2;  mul.f32 r2, r2, r1;  fma.rn.f32 F, r2, 0.98, 0.02;
@@ -1098,6 +1179,12 @@ MIRRORED:
     bra PRIM;
 SOLID:
     LIFT
+    // what this material does beyond its colour (pyr_set_trait): light through it, a film of colours, a flickering glow
+    and.b32 tu, flags, 64;  setp.eq.u32 p, tu, 0;  @p bra PLAIN;
+    { .reg .u32 k_;  .reg .f32 f_;  setp.gt.u32 p, trimat, 4095;  sub.u32 k_, trimat, 4096;  selp.b32 k_, k_, mat, p;  setp.eq.u32 p, k_, 0;  @p bra PLAIN;
+      CP(a, P_PAL)  mad.wide.u32 a, k_, 16, a;  ld.global.f32 trt, [a+262144];  ld.global.f32 trd, [a+262148];  ld.global.f32 trf, [a+262152];  ld.global.u32 trc, [a+262156];
+      shr.u32 k_, trc, 24;  setp.eq.u32 p, k_, 0;  @p bra PLAIN;  cvt.rn.f32.u32 r1, k_;  mul.f32 r1, r1, 0.003921569;  FLAME(f_, ox, oy, oz)  add.f32 f_, f_, -1.0;  fma.rn.f32 f_, f_, r1, 1.0;  setp.gt.f32 p, aw, 0.0;  @p mul.f32 aw, aw, f_; }
+PLAIN:
 #ifdef TEXTURES                                               // a kernel of its own: untextured worlds are 0.6 ms faster without
     // ---------------- textures: one tile per unit on the plane the surface faces, seen through the
     // footprint of the pixel. Surface map: normal x y, roughness, reflectance (from 230/255: metal).
@@ -1155,10 +1242,25 @@ SOLID:
         fma.rn.f32 ds, ds, 2.0, -1.0;  fma.rn.f32 dt, dt, 2.0, -1.0;
         // wet, where nothing is above: darker and smoother, and in hollows (a pattern of the place) water stands, level and
         // with rings of the drops in it. What sways or walks holds none
-        CF(l, P_WET)  setp.le.f32 q, l, 0.0;  setp.lt.or.f32 q, ny, 0.3, q;  setp.gt.or.f32 q, f0, 0.9, q;  @q bra DRYLAND;
+        .reg .f32 sno_;  CF(l, P_WET)  CF(sno_, P_SNOW)  max.f32 w, l, sno_;  setp.le.f32 q, w, 0.0;  setp.lt.or.f32 q, ny, 0.3, q;  setp.gt.or.f32 q, f0, 0.9, q;  @q bra DRYLAND;
         {
             .reg .f32 up0_, up1_, x_, y_, z_, gx, gz, pool_;
             mov.f32 up0_, 0.0;  mov.f32 up1_, 1.0;  { CROWDED(cm_, 11)  .reg .u32 h_;  TRAVERSE(ox, oy, oz, up0_, up1_, up0_, 1e5, 13, cm_)  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 q, h_, 0; }  @q bra DRYLAND;   // water and glass cover, too
+            setp.le.f32 q, sno_, 0.0;  MOVING(setp.ne.or.u32 q, mover, 0, q;)  @q bra THAWED;
+            // snow: grows from patches to a closed blanket, evens out what it covers, and sparkles from near
+            mul.f32 x_, oz, 1.3;  sin.approx.f32 x_, x_;  mul.f32 x_, x_, 1.1;  fma.rn.f32 x_, ox, 1.7, x_;  sin.approx.f32 x_, x_;  mul.f32 y_, ox, 1.1;  sin.approx.f32 y_, y_;  fma.rn.f32 y_, oz, 1.9, y_;  sin.approx.f32 y_, y_;  mul.f32 z_, x_, y_;
+            mul.f32 x_, oz, 9.1;  fma.rn.f32 x_, ox, 6.7, x_;  sin.approx.f32 x_, x_;  mul.f32 y_, ox, -8.3;  fma.rn.f32 y_, oz, 7.9, y_;  sin.approx.f32 y_, y_;  mul.f32 x_, x_, y_;  fma.rn.f32 z_, x_, 0.3, z_;
+            mul.f32 z_, z_, 0.35;  fma.rn.f32 z_, sno_, 2.0, z_;  add.f32 z_, z_, -0.5;  max.f32 x_, ar, ag;  fma.rn.f32 z_, x_, -0.25, z_;  mul.f32 z_, z_, 3.0;  max.f32 z_, z_, 0.0;  min.f32 z_, z_, 1.0;
+            add.f32 x_, ny, -0.4;  mul.f32 x_, x_, 4.0;  max.f32 x_, x_, 0.0;  min.f32 x_, x_, 1.0;  mul.f32 pool_, z_, x_;
+            sub.f32 x_, 0.86, ar;  fma.rn.f32 ar, x_, pool_, ar;  sub.f32 x_, 0.89, ag;  fma.rn.f32 ag, x_, pool_, ag;  sub.f32 x_, 0.94, ab;  fma.rn.f32 ab, x_, pool_, ab;
+            fma.rn.f32 x_, pool_, -0.8, 1.0;  mul.f32 ds, ds, x_;  mul.f32 dt, dt, x_;  sub.f32 x_, 0.62, rough;  fma.rn.f32 rough, x_, pool_, rough;  sub.f32 x_, 0.03, f0;  fma.rn.f32 f0, x_, pool_, f0;  sub.f32 x_, 1.0, dent;  fma.rn.f32 dent, x_, pool_, dent;
+            mul.f32 l, l, 0.0;
+            CF(x_, P_EYE+12)  mul.f32 x_, x_, tsum;  fma.rn.f32 x_, x_, -60.0, 1.2;  setp.le.f32 q, x_, 0.0;  @q bra THAWED;  min.f32 x_, x_, 1.0;
+            { .reg .s32 i_, j_;  .reg .u32 h_;  .reg .f32 e_, f_;  mul.f32 e_, ox, 70.0;  cvt.rmi.s32.f32 i_, e_;  mul.f32 e_, oz, 70.0;  cvt.rmi.s32.f32 j_, e_;  mul.lo.s32 i_, i_, 73856093;  mul.lo.s32 j_, j_, 19349663;  xor.b32 i_, i_, j_;  mov.b32 h_, i_;  SCRAMBLE(h_)
+              shr.u32 h_, h_, 8;  cvt.rn.f32.u32 e_, h_;  mul.f32 e_, e_, 5.9604645e-8;  fma.rn.f32 e_, dx, 2.3, e_;  fma.rn.f32 e_, dy, 1.7, e_;  fma.rn.f32 e_, dz, 2.9, e_;  cvt.rmi.f32.f32 f_, e_;  sub.f32 e_, e_, f_;      // each grain mirrors the sun to its own side
+              add.f32 e_, e_, -0.5;  abs.f32 e_, e_;  fma.rn.f32 e_, e_, -90.0, 1.0;  max.f32 e_, e_, 0.0;  mul.f32 e_, e_, x_;  mul.f32 e_, e_, pool_;  mul.f32 spark, e_, 2.5; }
+        THAWED:
+            setp.le.f32 q, l, 0.0;  @q bra DRYLAND;
             mov.f32 pool_, 0.0;  setp.lt.f32 q, ny, 0.95;  MOVING(setp.ne.or.u32 q, limp, 0, q;)  @q bra FILM;
             mul.f32 x_, oz, 0.63;  sin.approx.f32 x_, x_;  mul.f32 x_, x_, 1.7;  fma.rn.f32 x_, ox, 0.9, x_;  sin.approx.f32 x_, x_;
             mul.f32 y_, ox, 0.47;  sin.approx.f32 y_, y_;  mul.f32 y_, y_, 1.3;  fma.rn.f32 y_, oz, 0.8, y_;  sin.approx.f32 y_, y_;  mul.f32 z_, x_, y_;
@@ -1197,6 +1299,7 @@ SOLID:
         sub.f32 l, 1.0, fr;  fma.rn.f32 l, l, k, fr;  mul.f32 l, l, w;  mul.f32 l, l, mr;  mul.f32 spr, l, scr;
         sub.f32 l, 1.0, fg;  fma.rn.f32 l, l, k, fg;  mul.f32 l, l, w;  mul.f32 l, l, mg;  mul.f32 spg, l, scg;
         sub.f32 l, 1.0, fb;  fma.rn.f32 l, l, k, fb;  mul.f32 l, l, w;  mul.f32 l, l, mb;  mul.f32 spb, l, scb;
+        mul.f32 l, spark, nl;  mul.f32 w, l, mr;  fma.rn.f32 spr, w, scr, spr;  mul.f32 w, l, mg;  fma.rn.f32 spg, w, scg, spg;  mul.f32 w, l, mb;  fma.rn.f32 spb, w, scb, spb;
         // surroundings: a mirror ray. Rough surfaces scatter it by their microfacets (GGX); that is
         // noisy, so it goes with the light on the surface through history and filter, as far as
         // it is blurred anyway. The roughest stone does without
@@ -1249,6 +1352,19 @@ SOLID:
       TEXEND:
     }
 #endif
+    // ---------------- a film on the surface: its colour turns with the angle (> 0), or bands of light run over it (< 0)
+    setp.eq.f32 p, trf, 0.0;  @p bra FILMLESS;
+    { .reg .f32 c, k, t, a_, b_, h0, h1, h2;  .reg .u32 u_;  DOT(c, dx, dy, dz, nx, ny, nz)  abs.f32 c, c;  min.f32 c, c, 1.0;  setp.lt.f32 p, trf, 0.0;  @p bra BANDS;
+      mul.f32 a_, ox, 0.7;  fma.rn.f32 a_, oy, 1.1, a_;  fma.rn.f32 a_, oz, 0.9, a_;  sin.approx.f32 a_, a_;  mul.f32 a_, a_, 0.6;  fma.rn.f32 a_, c, 9.0, a_;
+      cos.approx.f32 h0, a_;  add.f32 b_, a_, 2.0944;  cos.approx.f32 h1, b_;  add.f32 b_, a_, 4.18879;  cos.approx.f32 h2, b_;  fma.rn.f32 h0, h0, 0.5, 0.5;  fma.rn.f32 h1, h1, 0.5, 0.5;  fma.rn.f32 h2, h2, 0.5, 0.5;
+      sub.f32 k, 1.0, c;  fma.rn.f32 k, k, 0.7, 0.3;  mul.f32 k, k, trf;  sub.f32 t, 1.0, k;  add.f32 a_, k, k;
+      fma.rn.f32 b_, h0, a_, t;  mul.f32 ar, ar, b_;  fma.rn.f32 b_, h1, a_, t;  mul.f32 ag, ag, b_;  fma.rn.f32 b_, h2, a_, t;  mul.f32 ab, ab, b_;  min.f32 ar, ar, 1.0;  min.f32 ag, ag, 1.0;  min.f32 ab, ab, 1.0;
+      bra FILMLESS;
+    BANDS:
+      CF(t, P_TIME)  mul.f32 a_, ox, 5.1;  fma.rn.f32 a_, oy, 7.3, a_;  fma.rn.f32 a_, oz, 4.3, a_;  fma.rn.f32 a_, t, 1.9, a_;  sin.approx.f32 a_, a_;  mul.f32 b_, ox, -6.1;  fma.rn.f32 b_, oy, 3.7, b_;  fma.rn.f32 b_, oz, 6.7, b_;  fma.rn.f32 b_, t, -1.3, b_;  sin.approx.f32 b_, b_;
+      add.f32 a_, a_, b_;  mul.f32 a_, a_, 0.5;  max.f32 a_, a_, 0.0;  mul.f32 a_, a_, a_;  fma.rn.f32 a_, a_, 1.4, 0.12;  mul.f32 k, a_, trf;  mul.f32 k, k, -0.015625;
+      bfe.u32 u_, trc, 0, 8;  cvt.rn.f32.u32 h0, u_;  mul.f32 h0, h0, k;  fma.rn.f32 er, h0, mr, er;  bfe.u32 u_, trc, 8, 8;  cvt.rn.f32.u32 h1, u_;  mul.f32 h1, h1, k;  fma.rn.f32 eg, h1, mg, eg;  bfe.u32 u_, trc, 16, 8;  cvt.rn.f32.u32 h2, u_;  mul.f32 h2, h2, k;  fma.rn.f32 eb, h2, mb, eb; }
+FILMLESS:
     // ---------------- guides, emission, fog
 #ifdef GLASS
     setp.eq.f32 p, gz, 0.0;  @p bra UNBENT;  DOT(r0, dx, dy, dz, d0x, d0y, d0z)  setp.gt.f32 p, r0, 0.9999;  @!p mov.f32 mz, gz;
@@ -1262,7 +1378,9 @@ UNBENT:
     mul.f32 r1, r0, mr;  fma.rn.f32 er, r1, ar, er;  mul.f32 r1, r0, mg;  fma.rn.f32 eg, r1, ag, eg;  mul.f32 r1, r0, mb;  fma.rn.f32 eb, r1, ab, eb;
     mul.f32 ar, ar, mr;  mul.f32 ag, ag, mg;  mul.f32 ab, ab, mb;
     // ---------------- sun on the primary surface; the last filter pass adds it
+    CLOUDED(shd, ox, oy, oz)  mul.f32 scr, scr, shd;  mul.f32 scg, scg, shd;  mul.f32 scb, scb, shd;
     DOT(r3, nx, ny, nz, sx, sy, sz)
+    setp.gt.f32 p, trt, 0.0;  @p bra TRANSLUCENT;
     setp.le.f32 p, r3, 0.0;
     @p bra NOSUN;
     mov.f32 sns, r3;
@@ -1276,10 +1394,66 @@ UNBENT:
 #endif
     selp.f32 sv0, 1.0, 0.0, vis;
 #ifdef TEXTURES
-    fma.rn.f32 er, spr, sv0, er;  fma.rn.f32 eg, spg, sv0, eg;  fma.rn.f32 eb, spb, sv0, eb;
+    mul.f32 r0, sv0, shd;  fma.rn.f32 er, spr, r0, er;  fma.rn.f32 eg, spg, r0, eg;  fma.rn.f32 eb, spb, r0, eb;
 #endif
     @vis bra NOSUN;
     call (sdist), _optix_hitobject_get_ray_tmax, ();
+    bra NOSUN;
+    // ---------------- light that goes through. `sns` holds all that could arrive, on it and through it, `sv0` which part of that
+    // does: so it takes the way of every other shadow through history and filter
+TRANSLUCENT:
+    { .reg .f32 k, f, x_, y_, z_;  .reg .u32 h_;
+      max.f32 sns, r3, 0.0;
+#ifdef TEXTURES
+      setp.ge.f32 p, pnl, 0.0;  setp.gt.and.f32 p, r3, 0.0, p;  @p mov.f32 sns, pnl;
+#endif
+#ifdef GLASS
+      mov.u32 tu, 0;
+#endif
+      setp.gt.f32 p, trd, 0.0;  @p bra MASSIVE;
+      // loose foliage: what is behind this leaf counts from `-trd` on. Brightest against the sun
+      DOT(f, dx, dy, dz, sx, sy, sz)  max.f32 f, f, 0.0;  mul.f32 k, f, f;  mul.f32 f, f, k;  fma.rn.f32 f, f, 1.5, 1.0;  abs.f32 k, r3;  fma.rn.f32 k, k, 0.65, 0.35;  mul.f32 k, k, f;  mul.f32 k, k, trt;
+      // where the sun falls on it from the front there is little left to shine through
+      mul.f32 f, r3, -2.5;  add.f32 f, f, 1.0;  max.f32 f, f, 0.0;  min.f32 f, f, 1.0;  mul.f32 k, k, f;  add.f32 sns, sns, k;  mul.f32 f, sns, 0.35;  max.f32 r4, k, f;  min.f32 f, trt, 1.0;  mul.f32 r4, r4, f;  max.f32 r4, r4, k;
+      setp.le.f32 p, r3, 0.0;  @p bra BACKLIT;
+#ifdef GLASS
+      SUNSHADOW(tu)
+#else
+      SHADOW(ox, oy, oz, sx, sy, sz, 1e5)
+#endif
+      @!vis bra BACKLIT;  mov.f32 sv0, 1.0;  bra SHONE;
+    BACKLIT:
+      neg.f32 f, trd;  fma.rn.f32 x_, sx, f, ox;  fma.rn.f32 y_, sy, f, oy;  fma.rn.f32 z_, sz, f, oz;
+      SHADOW(x_, y_, z_, sx, sy, sz, 1e5)  @!vis bra NOSUN;
+      max.f32 f, sns, 1e-4;  div.approx.f32 sv0, r4, f;  bra SHONE;
+    MASSIVE:
+      // a dense body: on the bright side light spreads under the surface, on the dark side what the way through it leaves
+      setp.le.f32 p, r3, 0.0;  @p bra DARKSIDE;
+      sub.f32 k, 1.0, r3;  mul.f32 k, k, trt;  add.f32 sns, sns, k;
+#ifdef GLASS
+      SUNSHADOW(tu)
+#else
+      SHADOW(ox, oy, oz, sx, sy, sz, 1e5)
+#endif
+      selp.f32 sv0, 1.0, 0.0, vis;  @vis bra SHONE;  call (sdist), _optix_hitobject_get_ray_tmax, ();  bra NOSUN;
+    DARKSIDE:
+      mov.f32 k, trt;  mov.f32 sns, k;
+      fma.rn.f32 x_, nx, -0.004, ox;  fma.rn.f32 y_, ny, -0.004, oy;  fma.rn.f32 z_, nz, -0.004, oz;  mov.f32 f, 0.0;
+      { CROWDED(cm_, 1)  TRAVERSE(x_, y_, z_, sx, sy, sz, 1e5, 1, cm_) }  call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 p, h_, 0;  @p bra THIN;  call (f), _optix_hitobject_get_ray_tmax, ();
+    THIN:
+      div.approx.f32 r4, f, trd;  neg.f32 r4, r4;  ex2.approx.f32 r4, r4;  setp.lt.f32 p, r4, 0.01;  @p bra NOSUN;
+      add.f32 f, f, 0.003;  fma.rn.f32 x_, sx, f, x_;  fma.rn.f32 y_, sy, f, y_;  fma.rn.f32 z_, sz, f, z_;  SHADOW(x_, y_, z_, sx, sy, sz, 1e5)  @!vis bra NOSUN;
+      mov.f32 sv0, r4;
+    SHONE:
+      // coloured on the way
+#define STAIN(E, A, S, SH) { .reg .u32 u_;  .reg .f32 t_, e_;  bfe.u32 u_, trc, SH, 8;  cvt.rn.f32.u32 t_, u_;  fma.rn.f32 t_, t_, 0.015625, -1.0;  mul.f32 e_, S, A;  mul.f32 e_, e_, f;  fma.rn.f32 E, e_, t_, E; }
+      setp.gt.f32 p, trd, 0.0;  selp.f32 f, sv0, 1.0, p;  mul.f32 f, f, k;
+      STAIN(er, ar, scr, 0)  STAIN(eg, ag, scg, 8)  STAIN(eb, ab, scb, 16)
+#ifdef TEXTURES
+      setp.le.f32 p, r3, 0.0;  @p bra NOSUN;  setp.lt.f32 p, sv0, 0.999;  @p bra NOSUN;
+      fma.rn.f32 er, spr, shd, er;  fma.rn.f32 eg, spg, shd, eg;  fma.rn.f32 eb, spb, shd, eb;
+#endif
+    }
 NOSUN:
 #ifdef GLASS
     // the sun through glass is coloured by it; its visibility stays white in the filter, the difference goes here
@@ -1355,6 +1529,12 @@ UNVEILED:
       fma.rn.f32 r0, ny, 0.25, 0.75;  fma.rn.f32 r1, nx, nx, 0.0;  fma.rn.f32 r0, r1, -0.12, r0;   // faces stay apart
       mul.f32 r1, r0, a_;  fma.rn.f32 er, r1, ar, er;  mul.f32 r1, r0, b_;  fma.rn.f32 eg, r1, ag, eg;  mul.f32 r1, r0, c_;  fma.rn.f32 eb, r1, ab, eb; }
 UNLIT:
+    // a flash of lightning: too short for any history, so it adds itself
+    { .reg .f32 x_, y_, z_, w_, k_, l_;  CV4(x_, y_, z_, w_, P_FLASH)  setp.eq.f32 p, w_, 0.0;  @p bra FLASHLESS;
+      sub.f32 x_, x_, ox;  sub.f32 y_, y_, oy;  sub.f32 z_, z_, oz;  DOT(l_, x_, y_, z_, x_, y_, z_)  rsqrt.approx.f32 l_, l_;  DOT(k_, x_, y_, z_, nx, ny, nz)  mul.f32 k_, k_, l_;  setp.gt.f32 p, trt, 0.0;  abs.f32 w_, k_;  @p mul.f32 k_, w_, 0.8;
+      setp.le.f32 p, k_, 0.0;  @p bra FLASHLESS;  SHADOW(ox, oy, oz, x_, y_, z_, 0.98)  @!vis bra FLASHLESS;
+      CV3(x_, y_, z_, P_FLASHC)  mul.f32 x_, x_, k_;  fma.rn.f32 er, x_, ar, er;  mul.f32 y_, y_, k_;  fma.rn.f32 eg, y_, ag, eg;  mul.f32 z_, z_, k_;  fma.rn.f32 eb, z_, ab, eb; }
+FLASHLESS:
     DUSTY(GLOWING(er, eg, eb, ar, ag, ab))
     { .reg .f32 fr_, fg_, fb_;  FOG(fr_, fg_, fb_, tsum, d0y)
     max.f32 r4, d0y, 0.03;  SKYLOW(r0, r1, r2, d0x, r4, d0z)
@@ -1439,7 +1619,7 @@ GUIDES:
         CP(a, P_MOVERS)  setp.ne.u64 p, a, 0;  @p min.f32 n, n, 10.0;  min.f32 e, e, n;
         add.f32 n, hn, 1.0;  min.f32 n, n, e;  rcp.approx.f32 k, n;
         sub.f32 e, sv0, hv;  fma.rn.f32 hv, e, k, hv;
-        HALF2(w0, hv, sns)  HALF2(w1, d, n)
+        mul.f32 e, sns, shd;  HALF2(w0, hv, e)  HALF2(w1, d, n)
         CP(a, P_SH)  mad.wide.u32 a, pix, 8, a;  st.global.v2.u32 [a], {w0, w1};
     }
     HALF2(w0, er, eg)
@@ -1785,6 +1965,7 @@ NAMELESS:
     CP(a, P_DUSTL)  mad.wide.u32 a, i, 48, a;  mov.f32 r4, 0.0;
     st.global.v4.f32 [a], {lr, lg, lb, r4};
     mul.f32 r0, cr, fr;  mul.f32 r1, cg, fg;  mul.f32 r2, cb, fb;
+    CV3(scr, scg, scb, P_SUNC)  CLOUDED(r3, x0, y0, z0)  mul.f32 lv, lv, r3;
     mul.f32 sr, r0, scr;  mul.f32 sr, sr, lv;  mul.f32 sg, r1, scg;  mul.f32 sg, sg, lv;  mul.f32 sb, r2, scb;  mul.f32 sb, sb, lv;
     st.global.v4.f32 [a+16], {sr, sg, sb, r4};
     mul.f32 r0, r0, glow;  mul.f32 r1, r1, glow;  mul.f32 r2, r2, glow;
@@ -1887,6 +2068,7 @@ ENTRY(bounce)
     ld.global.u32 rng, [rec+16];
     CP(as, P_AS)  CP(am, P_MOVERS)  MOVING(mov.u32 crowd, 32;)
     CV3(sx, sy, sz, P_SUN)  CV3(scr, scg, scb, P_SUNC)
+    CLOUDED(r0, ox, oy, oz)  mul.f32 scr, scr, r0;  mul.f32 scg, scg, r0;  mul.f32 scb, scb, r0;
     mov.f32 snx, nx;  mov.f32 sny, ny;  mov.f32 snz, nz;  mov.u32 trimat, 0;  mov.u32 num, 0;  mov.u32 leaves, 0;  mov.f32 th, 0.0;
     BOUNCELIGHT
     // on top of what the first pass blended, with the same weight
@@ -2243,6 +2425,22 @@ FDONE:
     CP(a, P_SHQ)  mad.wide.u32 a, pix, 8, a;  st.global.v2.u32 [a], {w0, w1};
     ret;
 COMPOSE:
+    // fire: what the lamps give goes up and down with it, on top of light that history keeps steady
+    CU(tu, P_FLICKER)  setp.eq.u32 p, tu, 0;  setp.ne.or.u32 p, nid, 0, p;  setp.gt.or.f32 p, z, 90.0, p;  @p bra STEADY;
+    { .reg .f32 e, f, ux, uy, uz, vx, vy, vz, wx, wy, wz, ox, oy, oz, x_, y_, z_, i_, d2, n_, sum, change;  .reg .u32 cx, cy, cz, n, k_, m_;  .reg .u64 c_, l_;
+      CV3(ux, uy, uz, P_U)  CV3(vx, vy, vz, P_V)  CV3(wx, wy, wz, P_WD)  cvt.rn.f32.s32 u, spx;  add.f32 u, u, 0.5;  cvt.rn.f32.s32 v, spy;  add.f32 v, v, 0.5;  RAY(u, v, z, ox, oy, oz)
+      CV3(x_, y_, z_, P_EYE)  add.f32 ox, ox, x_;  add.f32 oy, oy, y_;  add.f32 oz, oz, z_;  fma.rn.f32 ox, ar, 0.02, ox;  fma.rn.f32 oy, ag, 0.02, oy;  fma.rn.f32 oz, ab, 0.02, oz;
+      cvt.rmi.s32.f32 cx, ox;  cvt.rmi.s32.f32 cy, oy;  cvt.rmi.s32.f32 cz, oz;  shr.u32 cx, cx, 4;  shr.u32 cy, cy, 4;  shr.u32 cz, cz, 4;
+      CU(k_, P_GX)  sub.u32 m_, k_, 1;  and.b32 cx, cx, m_;  CU(n, P_GZ)  sub.u32 m_, n, 1;  and.b32 cz, cz, m_;  CU(m_, P_GY)  sub.u32 m_, m_, 1;  and.b32 cy, cy, m_;  mad.lo.u32 cz, cy, n, cz;  mad.lo.u32 cx, cz, k_, cx;
+      CP(c_, P_GRID)  mad.wide.u32 c_, cx, 128, c_;  ld.global.u32 n, [c_];  min.u32 n, n, 31;  mov.f32 sum, 0.0;  mov.f32 change, 0.0;  CU(cx, P_NL)
+    BURN: setp.eq.u32 p, n, 0;  @p bra BURNT;  sub.u32 n, n, 1;  add.u64 c_, c_, 4;  ld.global.u32 k_, [c_];  setp.ge.u32 p, k_, cx;  @p bra BURN;
+      CP(l_, P_LIGHTS)  mad.wide.u32 l_, k_, 32, l_;  ld.global.v4.f32 {x_, y_, z_, i_}, [l_];  sub.f32 e, x_, ox;  sub.f32 f, y_, oy;  sub.f32 n_, z_, oz;  DOT(d2, e, f, n_, e, f, n_)
+      fma.rn.f32 x, d2, -0.00510204, 1.0;  setp.le.f32 p, x, 0.0;  @p bra BURN;  mul.f32 x, x, x;  mul.f32 i_, i_, x;  DOT(x, e, f, n_, ar, ag, ab)  setp.le.f32 p, x, 0.0;  @p bra BURN;
+      add.f32 d2, d2, 0.05;  rsqrt.approx.f32 d2, d2;  mul.f32 x, x, d2;  mul.f32 d2, d2, d2;  mul.f32 x, x, d2;  mul.f32 i_, i_, x;
+      FLAME(f, x_, y_, z_)  add.f32 f, f, -1.0;  ld.global.v4.f32 {x_, y_, z_, e}, [l_+16];  mul.f32 f, f, e;  mul.f32 x_, x_, 0.3;  fma.rn.f32 x_, y_, 0.6, x_;  fma.rn.f32 x_, z_, 0.1, x_;  mul.f32 i_, i_, x_;  add.f32 sum, sum, i_;  fma.rn.f32 change, i_, f, change;  bra BURN;
+    BURNT:
+      mul.f32 x, sr, 0.3;  fma.rn.f32 x, sg, 0.6, x;  fma.rn.f32 x, sb, 0.1, x;  max.f32 x, x, sum;  max.f32 x, x, 1e-5;  div.approx.f32 x, change, x;  add.f32 x, x, 1.0;  mul.f32 sr, sr, x;  mul.f32 sg, sg, x;  mul.f32 sb, sb, x; }
+STEADY:
     UNHALF2(er, eg, g2)
     UNHALF2(eb, x, g3)
 #define ALBCH(d, pos) bfe.u32 tu, g1, pos, 8;  cvt.rn.f32.u32 d, tu;  mul.f32 d, d, 0.00392157;  mul.f32 d, d, d;
@@ -2844,7 +3042,7 @@ COPY:
 // Wind. Copies the instances that sway from FROM to TO, bent: at height y in the cell by W * (low + (high - low) y), W the
 // wind at the place of the cell. It depends on nothing but place and time, so its shift since the last picture is
 // known without remembering any. What is less than a pixel away stands still, like what is only there as field.
-//   0 from, 8 to, 16 count, 20 size of a pixel, 24 eye, 36 how strongly now and before, 44 direction, 52 near box, 68 three phases now, 80 before
+//   0 from, 8 to, 16 count, 20 size of a pixel, 24 eye, 36 how strongly now and before, 44 direction, 52 near box, 68 three phases now, 80 before, 92 that of the current now, 96 before
 #define WIND(X, Z, S, PH) { .reg .f32 g_, s_, c_, p_, u_, v_; \
     mul.f32 g_, across, 0.06;  sin.approx.f32 g_, g_;  mul.f32 g_, g_, 0.9;  fma.rn.f32 g_, along, 0.13, g_;  ld.param.f32 p_, [w+PH];  sub.f32 g_, g_, p_;  sin.approx.f32 g_, g_;  fma.rn.f32 g_, g_, 0.5, 0.5; \
     fma.rn.f32 u_, along, 0.9, high_y;  fma.rn.f32 u_, chance, 2.0, u_;  ld.param.f32 p_, [w+PH+4];  sub.f32 u_, u_, p_;  sin.approx.f32 u_, u_; \
@@ -2853,14 +3051,22 @@ COPY:
     ld.param.f32 s_, [w+S];  mul.f32 s_, s_, fade;  mul.f32 u_, u_, s_;  mul.f32 v_, v_, s_; \
     mul.f32 X, u_, wx;  fma.rn.f32 X, v_, wz, X;  mul.f32 Z, u_, wz;  neg.f32 v_, v_;  fma.rn.f32 Z, v_, wx, Z; }
 #define BEND(d, W, by) mul.f32 d, W, by;  max.f32 d, d, -0.45;  min.f32 d, d, 0.45;
-.visible .entry sway(.param .align 8 .b8 w[96])
+// A current in water instead (high + 4): slow waves that run up through the cell, whatever the wind does. Evaluated at the height of
+// both ends, so that cells on top of each other stay together
+#define TIDE(X, Z, Y, PH) { .reg .f32 u_, v_, p_;  ld.param.f32 p_, [w+PH]; \
+    fma.rn.f32 u_, x, 0.35, lean;  fma.rn.f32 u_, z, 0.27, u_;  fma.rn.f32 u_, Y, 0.55, u_;  sub.f32 u_, u_, p_;  sin.approx.f32 u_, u_; \
+    fma.rn.f32 v_, p_, -2.0, lean;  fma.rn.f32 v_, Y, 0.9, v_;  fma.rn.f32 v_, z, 0.4, v_;  sin.approx.f32 v_, v_;  fma.rn.f32 u_, v_, 0.35, u_;  mul.f32 u_, u_, fade; \
+    fma.rn.f32 v_, p_, 2.0, lean;  fma.rn.f32 v_, Y, -0.7, v_;  fma.rn.f32 v_, x, 0.5, v_;  sin.approx.f32 v_, v_;  mul.f32 v_, v_, 0.5;  mul.f32 v_, v_, fade; \
+    mul.f32 X, u_, wx;  fma.rn.f32 X, v_, wz, X;  mul.f32 Z, u_, wz;  neg.f32 v_, v_;  fma.rn.f32 Z, v_, wx, Z; }
+.visible .entry sway(.param .align 8 .b8 w[104])
 {
     .reg .u32 i, n, h, a0, a1;  .reg .u64 from, to, a;  .reg .pred p;
-    .reg .f32 low, high, x, y, z, e0, e1, e2, d, t, fade, wx, wz, along, across, high_y, chance, nx, nz, ox, oz, lx, lz, hx, hz, bx, bz, cx, cz;
+    .reg .pred tide;  .reg .f32 lean, top, mx, mz, qx, qz, low, high, x, y, z, e0, e1, e2, d, t, fade, wx, wz, along, across, high_y, chance, nx, nz, ox, oz, lx, lz, hx, hz, bx, bz, cx, cz;
     mov.u32 i, %ctaid.x;  mov.u32 n, %ntid.x;  mul.lo.u32 i, i, n;  mov.u32 n, %tid.x;  add.u32 i, i, n;
     ld.param.u32 n, [w+16];  setp.ge.u32 p, i, n;  @p ret;
     ld.param.u64 from, [w];  ld.param.u64 to, [w+8];  mul.wide.u32 a, i, 80;  add.u64 from, from, a;  add.u64 to, to, a;
     ld.global.v2.f32 {low, high}, [from+72];  setp.eq.f32 p, low, 0.0;  setp.eq.and.f32 p, high, 0.0, p;  @p ret;
+    setp.gt.f32 tide, high, 2.0;  @tide sub.f32 high, high, 4.0;
     ld.global.f32 x, [from+12];  ld.global.f32 y, [from+28];  ld.global.f32 z, [from+44];
     // fades out where it is smaller than a pixel, and towards the end of what is there as triangles
     ld.param.f32 e0, [w+24];  sub.f32 e0, x, e0;  ld.param.f32 e1, [w+28];  sub.f32 e1, y, e1;  ld.param.f32 e2, [w+32];  sub.f32 e2, z, e2;
@@ -2876,13 +3082,205 @@ NOBOX:
     mul.f32 high_y, y, 0.9;  setp.eq.f32 p, low, high;  @!p mov.f32 high_y, 0.0;
     { .reg .s32 s_;  cvt.rni.s32.f32 s_, x;  mul.lo.s32 s_, s_, 73856093;  mov.b32 h, s_;  cvt.rni.s32.f32 s_, z;  mul.lo.s32 s_, s_, 19349663;  mov.b32 a0, s_; }
     xor.b32 h, h, a0;  shr.u32 a0, h, 15;  xor.b32 h, h, a0;  mul.lo.u32 h, h, 0x2c1b3c6d;  shr.u32 h, h, 8;  cvt.rn.f32.u32 chance, h;  mul.f32 chance, chance, 5.9604645e-8;
+    @tide bra INWATER;
     WIND(nx, nz, 36, 68)  WIND(ox, oz, 40, 80)
-    BEND(lx, nx, low)  BEND(lz, nz, low)  BEND(hx, nx, high)  BEND(hz, nz, high)
+    mov.f32 mx, nx;  mov.f32 mz, nz;  mov.f32 qx, ox;  mov.f32 qz, oz;  bra SWUNG;
+INWATER:
+    add.f32 top, y, 1.0;  mul.f32 lean, chance, 1.7;
+    TIDE(nx, nz, y, 92)  TIDE(mx, mz, top, 92)  TIDE(ox, oz, y, 96)  TIDE(qx, qz, top, 96)
+SWUNG:
+    BEND(lx, nx, low)  BEND(lz, nz, low)  BEND(hx, mx, high)  BEND(hz, mz, high)
     add.f32 t, x, lx;  st.global.f32 [to+12], t;  add.f32 t, z, lz;  st.global.f32 [to+44], t;
     sub.f32 t, hx, lx;  st.global.f32 [to+4], t;  sub.f32 t, hz, lz;  st.global.f32 [to+36], t;
     // before minus now
-    BEND(bx, ox, low)  sub.f32 bx, bx, lx;  BEND(bz, oz, low)  sub.f32 bz, bz, lz;  BEND(cx, ox, high)  sub.f32 cx, cx, hx;  BEND(cz, oz, high)  sub.f32 cz, cz, hz;
+    BEND(bx, ox, low)  sub.f32 bx, bx, lx;  BEND(bz, oz, low)  sub.f32 bz, bz, lz;  BEND(cx, qx, high)  sub.f32 cx, cx, hx;  BEND(cz, qz, high)  sub.f32 cz, cz, hz;
     HALF2(a0, bx, bz)  HALF2(a1, cx, cz)  st.global.v2.u32 [to+72], {a0, a1};
+    ret;
+}
+// ================ clouds. A slab of them drifts over the world: one shape in space, seen in the sky and by the sun.
+// `cloud` marches some rows of the sky map through it, `heaven` lays the last two maps over the clear sky, each shifted by
+// how far clouds and eye have moved since, so that nothing jumps; `lower` averages that for scattered light; `shade` is
+// how much sun comes through, as a map on the ground along its rays.
+//   0 noise, 8 painted now, 16 the one before, 24 the last, 32 clear sky, 40 sky, 48 coarse sky, 56 shade, 64 size, 68 first row, 72 share of the last, 76 time,
+//   80 shift since the one before, 88 since the last, 96 bottom, 100 top, 104 1 / size of a cloud, 108 cover, 112 light from, 128 its colour, 144 colour above,
+//   160 eye among the clouds, 168 change of shape, 172 1 / distance where they fade, 176 rainbow, 180 aurora, 184 flash, 188 texel of the shade,
+//   192 where the flash is, 208 its colour, 224 colour of the bow, 240 middle of the shade, 248 launch
+#define SKYENTRY(name) .visible .entry name(.param .align 16 .b8 c[256])
+#define SKYINDEX(px, py) { .reg .u32 a_, b_;  .reg .pred q_; \
+    mov.u32 a_, %ctaid.x;  shl.b32 a_, a_, 3;  mov.u32 b_, %tid.x;  add.u32 px, a_, b_;  mov.u32 a_, %ctaid.y;  shl.b32 a_, a_, 3;  mov.u32 b_, %tid.y;  add.u32 py, a_, b_; \
+    ld.param.u32 a_, [c+248];  ld.param.u32 b_, [c+252];  setp.ge.u32 q_, px, a_;  setp.ge.or.u32 q_, py, b_, q_;  @q_ ret; }
+// smooth noise 0 to 1, repeats after 32
+#define NOISE(R, X, Y, Z) { .reg .f32 f_, x_, y_, z_, w_, d1_, d2_, d3_; \
+    cvt.rmi.f32.f32 f_, X;  sub.f32 x_, X, f_;  mul.f32 w_, x_, x_;  fma.rn.f32 x_, x_, -2.0, 3.0;  fma.rn.f32 x_, x_, w_, f_;  fma.rn.f32 x_, x_, 0.03125, 0.015625; \
+    cvt.rmi.f32.f32 f_, Y;  sub.f32 y_, Y, f_;  mul.f32 w_, y_, y_;  fma.rn.f32 y_, y_, -2.0, 3.0;  fma.rn.f32 y_, y_, w_, f_;  fma.rn.f32 y_, y_, 0.03125, 0.015625; \
+    cvt.rmi.f32.f32 f_, Z;  sub.f32 z_, Z, f_;  mul.f32 w_, z_, z_;  fma.rn.f32 z_, z_, -2.0, 3.0;  fma.rn.f32 z_, z_, w_, f_;  fma.rn.f32 z_, z_, 0.03125, 0.015625; \
+    tex.3d.v4.f32.f32 {R, d1_, d2_, d3_}, [noise, {x_, y_, z_, z_}]; }
+#define OCTAVE(TO, K, W) { .reg .f32 a_, b_, c_, r_;  mul.f32 a_, qx_, K;  mul.f32 b_, qy_, K;  mul.f32 c_, qz_, K;  NOISE(r_, a_, b_, c_)  fma.rn.f32 TO, r_, W, TO; }
+// density 0 to 1 at (X, Y, Z): flat below, round above. FINE: with its fringes. All frequencies are eighths, so the place may repeat after 256 clouds
+#define DENSITY(D, X, Y, Z, FINE) { .reg .f32 h_, s_, qx_, qy_, qz_, v_, e_, u_;  .reg .pred o_; \
+    mov.f32 D, 0.0;  sub.f32 h_, Y, low;  mul.f32 h_, h_, thick;  setp.le.f32 o_, h_, 0.0;  setp.ge.or.f32 o_, h_, 1.0, o_;  @o_ bra DOUT; \
+    mul.f32 s_, h_, 9.0;  min.f32 s_, s_, 1.0;  mul.f32 v_, h_, h_;  fma.rn.f32 v_, v_, -0.9, 1.0;  mul.f32 s_, s_, v_; \
+    fma.rn.f32 qx_, X, unit, 3.7;  fma.rn.f32 qy_, Y, unit, change;  fma.rn.f32 qz_, Z, unit, 9.1; \
+    { .reg .f32 a_, b_, c_;  fma.rn.f32 a_, qx_, 0.375, 5.0;  mov.f32 b_, 7.0;  fma.rn.f32 c_, qz_, 0.375, 2.0;  NOISE(e_, a_, b_, c_) } \
+    mov.f32 v_, 0.0;  OCTAVE(v_, 1.0, 0.55)  OCTAVE(v_, 2.125, 0.27)  OCTAVE(v_, 4.625, 0.13) \
+    mul.f32 v_, v_, 1.05;  fma.rn.f32 v_, e_, 0.47, v_;  fma.rn.f32 v_, s_, 0.20, v_;  fma.rn.f32 v_, cover, 0.34, v_;  add.f32 v_, v_, -0.92;  setp.le.f32 o_, v_, 0.0;  @o_ bra DOUT; \
+    mov.u32 fine_, FINE;  setp.eq.u32 o_, fine_, 0;  @o_ bra DPLAIN; \
+    mov.f32 u_, 0.0;  OCTAVE(u_, 9.75, 0.10)  OCTAVE(u_, 21.25, 0.055)  OCTAVE(u_, 43.0, 0.025) \
+    mul.f32 e_, v_, 3.0;  min.f32 e_, e_, 1.0;  sub.f32 e_, 1.0, e_;  mul.f32 u_, u_, e_;  sub.f32 v_, v_, u_; \
+  DPLAIN: mul.f32 v_, v_, 7.0;  max.f32 v_, v_, 0.0;  min.f32 v_, v_, 1.0;  mul.f32 D, v_, s_; \
+  DOUT: }
+#define SLAB .reg .f32 low, thick, unit, change, cover;  .reg .u64 noise;  .reg .u32 fine_; \
+    ld.param.f32 low, [c+96];  ld.param.f32 thick, [c+100];  sub.f32 thick, thick, low;  rcp.approx.f32 thick, thick;  ld.param.f32 unit, [c+104];  ld.param.f32 cover, [c+108];  ld.param.f32 change, [c+168];  ld.param.u64 noise, [c];
+// direction of texel (px, py)
+#define SKYWARD(X, Y, Z, px, py) { .reg .f32 n_, a_, b_;  .reg .u32 i_;  .reg .pred q_;  ld.param.u32 i_, [c+64];  cvt.rn.f32.u32 n_, i_;  rcp.approx.f32 n_, n_;  add.f32 n_, n_, n_; \
+    cvt.rn.f32.u32 X, px;  add.f32 X, X, 0.5;  fma.rn.f32 X, X, n_, -1.0;  cvt.rn.f32.u32 Z, py;  add.f32 Z, Z, 0.5;  fma.rn.f32 Z, Z, n_, -1.0; \
+    abs.f32 a_, X;  abs.f32 b_, Z;  sub.f32 Y, 1.0, a_;  sub.f32 Y, Y, b_; }
+
+SKYENTRY(cloud)
+{
+    .reg .u32 px, py, i, j, n, w0, w1;  .reg .u64 a;  .reg .pred p;
+    .reg .f32 x, y, z, near, far, step, co, phase, t, lr, lg, lb, at, qx, qy, qz, q, s, reach, u, v, w, sx, sy, sz, sr, sg, sb, zr, zg, zb, ex, ez, high, first, haze;
+    SKYINDEX(px, py)  SLAB
+    ld.param.u32 i, [c+68];  add.u32 py, py, i;
+    SKYWARD(x, y, z, px, py)
+    mov.f32 lr, 0.0;  mov.f32 lg, 0.0;  mov.f32 lb, 0.0;  mov.f32 t, 1.0;  mov.f32 haze, 0.0;
+    NORMALIZE(x, y, z)
+    setp.lt.f32 p, y, 0.01;  @p bra CLEAR;
+    ld.param.f32 high, [c+100];  div.approx.f32 near, low, y;  div.approx.f32 far, high, y;  fma.rn.f32 u, low, 7.0, near;  min.f32 far, far, u;  sub.f32 step, far, near;  mul.f32 step, step, 0.017857143;
+    ld.param.v4.f32 {sx, sy, sz, u}, [c+112];  ld.param.v4.f32 {sr, sg, sb, u}, [c+128];  ld.param.v4.f32 {zr, zg, zb, u}, [c+144];  ld.param.v2.f32 {ex, ez}, [c+160];
+    DOT(co, x, y, z, sx, sy, sz)
+    // scattered mostly forwards, a little back
+    fma.rn.f32 u, co, -1.4, 1.49;  max.f32 u, u, 1e-4;  rsqrt.approx.f32 v, u;  mul.f32 u, v, v;  mul.f32 u, u, v;  mul.f32 phase, u, 0.306;
+    fma.rn.f32 u, co, 0.4, 1.04;  rsqrt.approx.f32 v, u;  mul.f32 u, v, v;  mul.f32 u, u, v;  fma.rn.f32 phase, u, 0.384, phase;  mul.f32 phase, phase, 0.62;
+    // starts a little apart from texel to texel, against stripes
+    mul.lo.u32 i, px, 7919;  mad.lo.u32 i, py, 104729, i;  mul.lo.u32 j, px, py;  xor.b32 i, i, j;  and.b32 i, i, 63;  cvt.rn.f32.u32 first, i;  mul.f32 first, first, 0.015625;
+    mov.u32 i, 0;
+MARCH:
+    cvt.rn.f32.u32 at, i;  add.f32 at, at, first;  fma.rn.f32 at, at, step, near;
+    fma.rn.f32 qx, x, at, ex;  mul.f32 qy, y, at;  fma.rn.f32 qz, z, at, ez;
+    DENSITY(q, qx, qy, qz, 1)
+    setp.le.f32 p, q, 0.0;  @p bra ONWARD;
+    sub.f32 w, qy, low;  mul.f32 w, w, thick;  fma.rn.f32 w, w, 0.9, 0.75;
+    mov.f32 s, 0.0;  mul.f32 reach, low, 0.046;  mov.u32 j, 0;
+TOLIGHT:
+    { .reg .f32 d;  fma.rn.f32 qx, sx, reach, qx;  fma.rn.f32 qy, sy, reach, qy;  fma.rn.f32 qz, sz, reach, qz;  DENSITY(d, qx, qy, qz, 0)  fma.rn.f32 s, d, reach, s; }
+    mul.f32 reach, reach, 1.7;  add.u32 j, j, 1;  setp.lt.u32 p, j, 5;  @p bra TOLIGHT;
+    // a cloud 14 / size thick is dark; what is bounced around inside reaches further
+    mul.f32 s, s, unit;  mul.f32 u, s, -18.25;  ex2.approx.f32 u, u;  mul.f32 v, s, -4.0;  ex2.approx.f32 v, v;  mul.f32 u, u, 0.75;  fma.rn.f32 u, v, 0.35, u;
+    mul.f32 v, q, -7.2;  ex2.approx.f32 v, v;  fma.rn.f32 v, v, -0.55, 1.0;  mul.f32 u, u, v;  mul.f32 u, u, phase;
+    mul.f32 v, q, step;  mul.f32 v, v, unit;  mul.f32 v, v, -18.25;  ex2.approx.f32 v, v;  sub.f32 v, 1.0, v;  mul.f32 v, v, t;
+    { .reg .f32 k;  mul.f32 k, sr, u;  fma.rn.f32 k, zr, w, k;  fma.rn.f32 lr, k, v, lr;  mul.f32 k, sg, u;  fma.rn.f32 k, zg, w, k;  fma.rn.f32 lg, k, v, lg;  mul.f32 k, sb, u;  fma.rn.f32 k, zb, w, k;  fma.rn.f32 lb, k, v, lb; }
+    sub.f32 t, t, v;  setp.lt.f32 p, t, 0.01;  @p bra MARCHED;
+ONWARD:
+    add.u32 i, i, 1;  setp.lt.u32 p, i, 56;  @p bra MARCH;
+MARCHED:
+    ld.param.f32 haze, [c+172];  mul.f32 haze, haze, near;  mul.f32 haze, haze, -1.442695;  ex2.approx.f32 haze, haze;
+CLEAR:
+    mul.f32 lr, lr, haze;  mul.f32 lg, lg, haze;  mul.f32 lb, lb, haze;  sub.f32 t, 1.0, t;  mul.f32 t, t, haze;  sub.f32 t, 1.0, t;
+    HALF2(w0, lr, lg)  HALF2(w1, lb, t)
+    ld.param.u32 n, [c+64];  mad.lo.u32 i, py, n, px;  ld.param.u64 a, [c+8];  mul.wide.u32 noise, i, 8;  add.u64 a, a, noise;  st.global.v2.u32 [a], {w0, w1};
+    ret;
+}
+
+// one of the maps, seen from where it was painted: direction of its place on the height where most of a cloud is
+#define PAINTED(R, G, B, A, MAP, SHIFT) { .reg .f32 u_, v_, s_, k_, m_, w0_, w1_, c0, c1, c2, c3, d1, d2;  .reg .u64 m0_, e_;  .reg .s32 i_, j_, x_, y_, l_;  .reg .u32 q0, q1, n_, o_;  .reg .pred q_; \
+    ld.param.v2.f32 {d1, d2}, [c+SHIFT];  add.f32 u_, gx, d1;  add.f32 v_, gz, d2;  abs.f32 s_, u_;  add.f32 s_, s_, base;  abs.f32 k_, v_;  add.f32 s_, s_, k_;  rcp.approx.f32 s_, s_;  mul.f32 u_, u_, s_;  mul.f32 v_, v_, s_; \
+    ld.param.u32 o_, [c+64];  mov.b32 l_, o_;  cvt.rn.f32.s32 m_, l_;  mul.f32 m_, m_, 0.5;  fma.rn.f32 u_, u_, m_, m_;  add.f32 u_, u_, -0.5;  fma.rn.f32 v_, v_, m_, m_;  add.f32 v_, v_, -0.5; \
+    cvt.rmi.s32.f32 i_, u_;  cvt.rn.f32.s32 k_, i_;  sub.f32 u_, u_, k_;  cvt.rmi.s32.f32 j_, v_;  cvt.rn.f32.s32 k_, j_;  sub.f32 v_, v_, k_; \
+    ld.param.u64 m0_, [c+MAP];  mov.f32 R, 0.0;  mov.f32 G, 0.0;  mov.f32 B, 0.0;  mov.f32 A, 0.0;  mov.u32 n_, 0; \
+  PTAP: and.b32 q0, n_, 1;  shr.u32 q1, n_, 1;  setp.eq.u32 q_, q0, 0;  sub.f32 w0_, 1.0, u_;  selp.f32 w0_, w0_, u_, q_;  setp.eq.u32 q_, q1, 0;  sub.f32 w1_, 1.0, v_;  selp.f32 w1_, w1_, v_, q_;  mul.f32 w0_, w0_, w1_; \
+    mov.b32 x_, q0;  add.s32 x_, x_, i_;  mov.b32 y_, q1;  add.s32 y_, y_, j_;  max.s32 x_, x_, 0;  max.s32 y_, y_, 0;  .reg .s32 t_;  sub.s32 t_, l_, 1;  min.s32 x_, x_, t_;  min.s32 y_, y_, t_; \
+    mad.lo.s32 x_, y_, l_, x_;  mov.b32 q0, x_;  mad.wide.u32 e_, q0, 8, m0_;  ld.global.v2.u32 {q0, q1}, [e_];  UNHALF2(c0, c1, q0)  UNHALF2(c2, c3, q1) \
+    fma.rn.f32 R, c0, w0_, R;  fma.rn.f32 G, c1, w0_, G;  fma.rn.f32 B, c2, w0_, B;  fma.rn.f32 A, c3, w0_, A;  add.u32 n_, n_, 1;  setp.lt.u32 q_, n_, 4;  @q_ bra PTAP; }
+
+SKYENTRY(heaven)
+{
+    .reg .u32 px, py, i, n, w0, w1;  .reg .u64 a, o, noise;  .reg .pred p;
+    .reg .f32 x, y, z, r, g, b, w, sun, r0, g0, b0, a0, r1, g1, b1, a1, k, gx, gz, base, u, v, s, m0, m1, m2, m3;
+    SKYINDEX(px, py)  ld.param.u32 i, [c+68];  add.u32 py, py, i;
+    ld.param.u32 n, [c+64];  mad.lo.u32 i, py, n, px;  mul.wide.u32 o, i, 8;  ld.param.u64 a, [c+32];  add.u64 a, a, o;  ld.global.v2.u32 {w0, w1}, [a];
+    SKYWARD(x, y, z, px, py)
+    setp.lt.f32 p, y, 0.008;  @p bra BELOW;
+    UNHALF2(r, g, w0)  UNHALF2(b, w, w1)
+    NORMALIZE(x, y, z)
+    ld.param.f32 base, [c+100];  ld.param.f32 u, [c+96];  sub.f32 base, base, u;  fma.rn.f32 base, base, 0.35, u;  div.approx.f32 k, base, y;  mul.f32 gx, x, k;  mul.f32 gz, z, k;
+    // northern lights: curtains hanging where a slow noise passes its middle, green below and violet above. Behind the clouds
+    ld.param.f32 s, [c+180];  setp.le.f32 p, s, 0.0;  @p bra NOAURORA;
+    { .reg .f32 t, h, qx, qz, e, f, cr, cg, cb, q;
+      ld.param.f32 t, [c+76];  ld.param.u64 noise, [c];  mov.u32 i, 0;  mov.f32 cr, 0.0;  mov.f32 cg, 0.0;  mov.f32 cb, 0.0;  rcp.approx.f32 k, y;
+    CURTAIN:
+      cvt.rn.f32.u32 q, i;  fma.rn.f32 h, q, 0.05, 5.0;  mul.f32 h, h, k;  mul.f32 qx, x, h;  mul.f32 qz, z, h;
+      { .reg .f32 a_, b_, c_;  mul.f32 a_, qx, 0.16;  fma.rn.f32 a_, t, 0.011, a_;  mul.f32 b_, t, 0.023;  mul.f32 c_, qz, 0.16;  NOISE(e, a_, b_, c_)
+        mul.f32 a_, qx, 0.61;  mul.f32 c_, qz, 0.61;  fma.rn.f32 c_, t, 0.03, c_;  NOISE(f, a_, b_, c_)  add.f32 f, f, -0.5;  fma.rn.f32 e, f, 0.22, e;
+        mul.f32 a_, qx, 3.1;  fma.rn.f32 a_, t, 0.21, a_;  mul.f32 b_, t, 0.17;  mul.f32 c_, qz, 3.1;  NOISE(f, a_, b_, c_) }
+      add.f32 e, e, -0.5;  abs.f32 e, e;  fma.rn.f32 e, e, -13.0, 1.0;  max.f32 e, e, 0.0;  mul.f32 e, e, e;  mul.f32 f, f, f;  fma.rn.f32 f, f, 1.5, 0.12;  mul.f32 e, e, f;
+      mul.f32 q, q, 0.015625;  mul.f32 f, q, -4.2;  ex2.approx.f32 f, f;  mul.f32 e, e, f;                    // fades upwards
+      fma.rn.f32 cr, e, 0.06, cr;  mul.f32 f, e, q;  fma.rn.f32 cr, f, 1.25, cr;  fma.rn.f32 cg, e, 1.0, cg;  fma.rn.f32 cg, f, -0.95, cg;  fma.rn.f32 cb, e, 0.36, cb;  fma.rn.f32 cb, f, 1.1, cb;
+      add.u32 i, i, 1;  setp.lt.u32 p, i, 64;  @p bra CURTAIN;
+      add.f32 e, y, -0.06;  mul.f32 e, e, 4.0;  max.f32 e, e, 0.0;  min.f32 e, e, 1.0;  mul.f32 e, e, s;  mul.f32 e, e, 0.05;
+      fma.rn.f32 r, cr, e, r;  fma.rn.f32 g, cg, e, g;  fma.rn.f32 b, cb, e, b; }
+NOAURORA:
+    ld.param.f32 k, [c+72];  setp.lt.f32 p, k, 0.0;  @p bra NOCLOUDS;
+    PAINTED(r0, g0, b0, a0, 16, 80)  PAINTED(r1, g1, b1, a1, 24, 88)
+    sub.f32 u, r1, r0;  fma.rn.f32 r0, u, k, r0;  sub.f32 u, g1, g0;  fma.rn.f32 g0, u, k, g0;  sub.f32 u, b1, b0;  fma.rn.f32 b0, u, k, b0;  sub.f32 u, a1, a0;  fma.rn.f32 a0, u, k, a0;
+    fma.rn.f32 r, r, a0, r0;  fma.rn.f32 g, g, a0, g0;  fma.rn.f32 b, b, a0, b0;  mul.f32 w, w, a0;
+NOCLOUDS:
+    // lightning glows in the clouds around it
+    ld.param.f32 s, [c+184];  setp.le.f32 p, s, 0.0;  @p bra NOFLASH;
+    ld.param.v4.f32 {m0, m1, m2, m3}, [c+192];  DOT(k, x, y, z, m0, m1, m2)  add.f32 k, k, -1.0;  mul.f32 u, k, 9.0;  ex2.approx.f32 u, u;  mul.f32 v, k, 70.0;  ex2.approx.f32 v, v;  mul.f32 v, v, 2.0;  fma.rn.f32 u, u, 0.5, v;  add.f32 u, u, 0.10;
+    fma.rn.f32 v, w, -0.7, 1.0;  mul.f32 u, u, v;  mul.f32 u, u, s;  add.f32 v, y, -0.01;  mul.f32 v, v, 4.0;  min.f32 v, v, 1.0;  mul.f32 u, u, v;  mul.f32 u, u, 0.25;
+    ld.param.v4.f32 {m0, m1, m2, m3}, [c+208];  fma.rn.f32 r, u, m0, r;  fma.rn.f32 g, u, m1, g;  fma.rn.f32 b, u, m2, b;
+NOFLASH:
+    // the rainbow: 40.2 to 42.5 degrees around the point opposite the sun, a fainter one the other way round outside of it
+    ld.param.f32 s, [c+176];  setp.le.f32 p, s, 0.0;  @p bra NOBOW;
+    { .reg .f32 cr, cg, cb, t, e, bent;
+      ld.param.v4.f32 {m0, m1, m2, m3}, [c+112];  DOT(k, x, y, z, m0, m1, m2)  neg.f32 k, k;
+#define BOW(FROM, WIDE, MUCH) sub.f32 t, FROM, k;  mul.f32 t, t, WIDE; \
+      BAND(cr, 0.80, MUCH)  BAND(cg, 0.50, MUCH)  BAND(cb, 0.22, MUCH)
+#define BAND(C, AT, MUCH) add.f32 e, t, -AT;  mul.f32 e, e, e;  mul.f32 e, e, -22.0;  ex2.approx.f32 e, e;  fma.rn.f32 C, e, MUCH, C;
+      mov.f32 cr, 0.0;  mov.f32 cg, 0.0;  mov.f32 cb, 0.0;  BOW(0.7638, 37.7, 1.0)
+      sub.f32 t, k, 0.5948;  mul.f32 t, t, 23.5;  BAND(cr, 0.80, 0.3)  BAND(cg, 0.50, 0.3)  BAND(cb, 0.22, 0.3)
+      sub.f32 e, k, 0.7638;  mul.f32 e, e, 40.0;  max.f32 e, e, 0.0;  min.f32 e, e, 1.0;  mul.f32 e, e, 0.07;  add.f32 cr, cr, e;  add.f32 cg, cg, e;  add.f32 cb, cb, e;     // brighter inside
+      mul.f32 e, y, 12.0;  min.f32 e, e, 1.0;  mul.f32 s, s, e;
+      ld.param.v4.f32 {m0, m1, m2, m3}, [c+224];  mul.f32 cr, cr, m0;  mul.f32 cg, cg, m1;  mul.f32 cb, cb, m2;
+      fma.rn.f32 r, cr, s, r;  fma.rn.f32 g, cg, s, g;  fma.rn.f32 b, cb, s, b; }
+NOBOW:
+    HALF2(w0, r, g)  HALF2(w1, b, w)
+BELOW:
+    ld.param.u64 a, [c+40];  add.u64 a, a, o;  st.global.v2.u32 [a], {w0, w1};
+    ret;
+}
+
+SKYENTRY(lower)
+{
+    .reg .u32 px, py, i, j, n, k, x, y, w0, w1;  .reg .u64 a, from;  .reg .pred p;  .reg .f32 r, g, b, w, c0, c1, c2, c3, m;
+    SKYINDEX(px, py)
+    ld.param.u32 n, [c+64];  shr.u32 k, n, 6;  mul.lo.u32 x, px, k;  mul.lo.u32 y, py, k;  ld.param.u64 from, [c+40];
+    mov.f32 r, 0.0;  mov.f32 g, 0.0;  mov.f32 b, 0.0;  mov.f32 w, 0.0;  mov.u32 j, 0;
+LROW: mov.u32 i, 0;
+LONE: add.u32 w0, y, j;  mul.lo.u32 w0, w0, n;  add.u32 w0, w0, x;  add.u32 w0, w0, i;  mad.wide.u32 a, w0, 8, from;  ld.global.v2.u32 {w0, w1}, [a];  UNHALF2(c0, c1, w0)  UNHALF2(c2, c3, w1)
+    add.f32 r, r, c0;  add.f32 g, g, c1;  add.f32 b, b, c2;  add.f32 w, w, c3;
+    add.u32 i, i, 1;  setp.lt.u32 p, i, k;  @p bra LONE;  add.u32 j, j, 1;  setp.lt.u32 p, j, k;  @p bra LROW;
+    mul.lo.u32 i, k, k;  cvt.rn.f32.u32 m, i;  rcp.approx.f32 m, m;  mul.f32 r, r, m;  mul.f32 g, g, m;  mul.f32 b, b, m;  mul.f32 w, w, m;
+    HALF2(w0, r, g)  HALF2(w1, b, w)  mad.lo.u32 i, py, 64, px;  ld.param.u64 a, [c+48];  mul.wide.u32 from, i, 8;  add.u64 a, a, from;  st.global.v2.u32 [a], {w0, w1};
+    ret;
+}
+
+SKYENTRY(shade)
+{
+    .reg .u32 px, py, i;  .reg .u64 a, o;  .reg .pred p;  .reg .f32 x, z, y, qx, qz, d, sum, step, sx, sy, sz, u, high;
+    SKYINDEX(px, py)  SLAB
+    ld.param.f32 step, [c+188];  ld.param.v2.f32 {x, z}, [c+240];  { .reg .u32 r_;  ld.param.u32 r_, [c+68];  add.u32 py, py, r_; }
+    cvt.rn.f32.u32 u, px;  add.f32 u, u, -255.5;  fma.rn.f32 x, u, step, x;  cvt.rn.f32.u32 u, py;  add.f32 u, u, -255.5;  fma.rn.f32 z, u, step, z;
+    ld.param.v4.f32 {sx, sy, sz, u}, [c+112];  mul.f32 u, sx, sx;  fma.rn.f32 u, sz, sz, u;  add.f32 u, u, 1.0;  sqrt.approx.f32 u, u;      // slope of the rays, their way per unit of height
+    ld.param.f32 high, [c+100];  sub.f32 step, high, low;  mul.f32 step, step, 0.0625;  mov.f32 sum, 0.0;  mov.u32 i, 0;
+THICK:
+    cvt.rn.f32.u32 y, i;  add.f32 y, y, 0.5;  fma.rn.f32 y, y, step, low;  fma.rn.f32 qx, sx, y, x;  fma.rn.f32 qz, sz, y, z;
+    DENSITY(d, qx, y, qz, 1)  add.f32 sum, sum, d;
+    add.u32 i, i, 1;  setp.lt.u32 p, i, 16;  @p bra THICK;
+    // light bounced through the cloud comes down as well: never quite dark
+    min.f32 u, u, 3.0;  mul.f32 sum, sum, step;  mul.f32 sum, sum, u;  mul.f32 sum, sum, unit;  mul.f32 u, sum, -9.0;  ex2.approx.f32 u, u;  fma.rn.f32 u, u, 0.9, 0.1;
+    mad.lo.u32 i, py, 512, px;  ld.param.u64 a, [c+56];  mul.wide.u32 o, i, 4;  add.u64 a, a, o;  st.global.f32 [a], u;
     ret;
 }
 #endif

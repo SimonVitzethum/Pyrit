@@ -62,8 +62,8 @@ const Pace = struct {
 };
 const max_triangles = 1 << 28; // so viel fasst die instanceId
 
-pub const Light = extern struct { position: [3]f32, intensity: f32, color: [3]f32 };
-const GpuLight = extern struct { position: [3]f32, intensity: f32, color: [3]f32, pad: f32 = 0 };
+pub const Light = extern struct { position: [3]f32, intensity: f32, color: [3]f32, flicker: f32 = 0 };
+const GpuLight = Light;
 pub const light_reach = 14.0;
 const LightCell = extern struct { count: u32 = 0, index: [31]u32 = @splat(0) };
 
@@ -197,6 +197,9 @@ const Wind = struct {
         for (&out, [3]f64{ 1.5, 4.2, 3.1 }) |*x, speed| x.* = @floatCast(@mod(q.time * speed, 2 * std.math.pi));
         return out;
     }
+    fn tide(q: *const Wind) f32 {
+        return @floatCast(@mod(q.time * 0.8, 2 * std.math.pi));
+    }
 };
 
 pub const World = struct {
@@ -281,7 +284,9 @@ pub const World = struct {
     shown_next: gpu.Buffer = .{},
     wind: Wind = .{},
     wind_before: Wind = .{}, // im vorigen Bild
+    flickers: bool = false, // es gibt flackernde Lichter
     swaying: bool = false, // es gibt Zellen, die er bewegt
+    drifting: bool = false, // und solche, die eine Strömung bewegt
     shown_count: usize = 0,
     shown_turn: u32 = 1, // zählt, wie oft sie gewechselt haben
     shown_next_count: usize = 0,
@@ -1110,13 +1115,14 @@ pub const World = struct {
         const mesh = &w.mesh;
         mesh.clear();
         for (facets) |f| {
-            if (f.material > dagm.max_material) return invalid("Material {d} > {d}", .{ f.material, dagm.max_material });
-            if (f.material != 0 and w.clear[f.material]) return invalid("Durchsichtiges braucht ein eigenes Netz", .{});
+            const own = f.material == 0 or f.material & mesher.own_color != 0;
+            if (f.material & ~@as(u32, mesher.own_color) > dagm.max_material) return invalid("Material {d} > {d}", .{ f.material, dagm.max_material });
+            if (!own and w.clear[f.material]) return invalid("Durchsichtiges braucht ein eigenes Netz", .{});
             const n = mesh.len();
             try mesh.add(w.gpa, f.position, @intCast(f.material));
-            if (mesh.len() == n or f.material != 0) continue;
+            if (mesh.len() == n or !own) continue;
             const a = &mesh.attributes.items[n];
-            a.material = mesher.own_color;
+            a.material = mesher.own_color | @as(u16, @intCast(f.material));
             a.index = mesher.packColor(f.color);
         }
         if (mesh.len() == 0) return invalid("Netz ohne Fläche", .{});
@@ -1284,7 +1290,7 @@ pub const World = struct {
         m.accel_handle = 0;
         const count = if (m.present) m.count else 0;
         const base = if (w.scene.handle != 0) w.shown_count else 0;
-        const windy = w.swaying and w.wind.strength > 0 and base != 0;
+        const windy = (w.drifting or (w.swaying and w.wind.strength > 0)) and base != 0;
         if (count == 0 and !windy) return;
         const size = @sizeOf(optix.Instance);
         const set = &m.sets[m.set];
@@ -1306,7 +1312,7 @@ pub const World = struct {
             const wind = &w.wind;
             const old = if (w.wind_before.strength > 0) &w.wind_before else wind;
             const b = &w.near_box;
-            try w.g.sway(&.{ .from = w.shown.ptr, .to = set.instances.ptr, .count = @intCast(base), .pixel = pixel, .eye = eye, .strength = .{ wind.strength, old.strength }, .direction = wind.direction, .box = .{ b[0][0], b[0][1], b[1][0], b[1][1] }, .phase = wind.phases(), .phase_before = old.phases() });
+            try w.g.sway(&.{ .from = w.shown.ptr, .to = set.instances.ptr, .count = @intCast(base), .pixel = pixel, .eye = eye, .strength = .{ wind.strength, old.strength }, .direction = wind.direction, .box = .{ b[0][0], b[0][1], b[1][0], b[1][1] }, .phase = wind.phases(), .phase_before = old.phases(), .tide = .{ wind.tide(), if (@abs(w.wind_before.time - wind.time) < 1) w.wind_before.tide() else wind.tide() } });
             // beim nächsten Mal ohne Wind steht alles wieder an seinem Platz
             set.turn = 0;
         }
@@ -1323,17 +1329,19 @@ pub const World = struct {
     }
     /// Wie weit der Wind (Stärke 1) Fuß und Spitze einer Zelle trägt. Gleich weit: sie schwankt als
     /// Ganzes, sonst biegt sie sich. Nur bevor sie zum ersten Mal in der Nähe steht.
-    pub fn setSway(w: *World, cell_handle: u32, low: f32, high: f32) Error!void {
+    /// Mit `drift` bewegt sie eine Strömung im Wasser, ob Wind weht oder nicht.
+    pub fn setSway(w: *World, cell_handle: u32, low: f32, high_: f32, drift: bool) Error!void {
+        const high = if (drift) high_ + 4 else high_; // so erkennt sie der Kernel
         if (cell_handle == 0 or cell_handle >= w.handles.items.len) return invalid("Zelle {d} gibt es nicht", .{cell_handle});
-        if (!(@abs(low) <= 1 and @abs(high) <= 1)) return invalid("Zellen schwanken um höchstens 1", .{});
+        if (!(@abs(low) <= 1 and @abs(high_) <= 1)) return invalid("Zellen schwanken um höchstens 1", .{});
         const c = w.cells.getPtr(w.handles.items[cell_handle]) orelse return invalid("Zelle {d} gibt es nicht mehr", .{cell_handle});
         if (c.sway[0] == low and c.sway[1] == high) return;
         if (c.kind != .mixed) return invalid("ganz gefüllte Zellen schwanken nicht", .{});
         if (c.shape != 0 and w.shapes.items[c.shape - 1].mesh.points.items.len != 0) return invalid("runde Formen schwanken nicht", .{});
         if (c.sized or c.state != .bare) return invalid("die Zelle ist schon vernetzt", .{});
         c.sway = .{ low, high };
-        w.swaying = true;
-        if (w.wind.strength > 0) try w.g.enable(2);
+        if (drift) w.drifting = true else w.swaying = true;
+        if (drift or w.wind.strength > 0) try w.g.enable(2);
     }
     pub fn setWind(w: *World, direction: [2]f32, strength: f32, time: f64) Error!void {
         const l = @sqrt(direction[0] * direction[0] + direction[1] * direction[1]);
@@ -1710,8 +1718,11 @@ pub const World = struct {
 
     pub fn setLights(w: *World, list: []const Light) Error!void {
         for (list) |l| if (!std.math.isFinite(l.position[0] + l.position[1] + l.position[2] + l.intensity)) return invalid("ungültiges Licht", .{});
+        w.flickers = for (list) |l| {
+            if (l.flicker != 0) break true;
+        } else false;
         w.lights.clearRetainingCapacity();
-        for (list) |l| try w.lights.append(w.gpa, .{ .position = l.position, .intensity = l.intensity, .color = l.color });
+        for (list) |l| try w.lights.append(w.gpa, .{ .position = l.position, .intensity = l.intensity, .color = l.color, .flicker = l.flicker });
         w.lights_dirty = true;
     }
 
@@ -1746,6 +1757,8 @@ pub const World = struct {
                 }
             };
         }
+        // was flackert, lesen auch die späten Durchläufe des Bildes davor
+        if (w.flickers) try w.g.settle();
         try w.grid_gpu.reserve(w.g, grid.len * @sizeOf(LightCell));
         try w.g.write(w.grid_gpu.ptr, std.mem.sliceAsBytes(grid));
         try w.lights_gpu.reserve(w.g, @max(1, w.lights.items.len) * @sizeOf(GpuLight));

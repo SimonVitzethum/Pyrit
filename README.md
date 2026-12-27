@@ -38,6 +38,12 @@ No graphics API: Pyrit talks to CUDA and OptiX in the driver and hands back an i
   smoke, fire, sparks, rain, snow and debris. Each is lit with traced rays, edges are exact, and they are
   drawn over the finished picture, so they never smear. They cast shadows, also on each other, appear in
   mirrors, water and glass, and fire lights what is around it.
+- **Weather and heavens.** Drifting clouds that shade the land and the sky's light (`pyr_set_clouds`), lightning with hard
+  shadows (`pyr_set_flash`), rainbow and aurora (`pyr_set_heavens`), snow that settles on what is open to the sky
+  (`pyr_set_snow`), wet ground, wind and currents that carry plants (`pyr_set_sway`, `pyr_set_current`).
+- **Traits of materials** (`pyr_set_trait`): light through leaves and through wax, honey or skin, films that change colour
+  with the angle, bands of light, and flickering glow that never drags through the history.
+- **Foam** where water meets land and where it falls, and wakes behind bodies (`pyr_set_foam`).
 - **The CPU need not wait** (`pyr_begin_render`, `pyr_finish_render`): the next frame's edits, movers and
   particles are prepared while the GPU draws.
 - **Lighting:** sun with soft shadow edges, sky from an environment map, point lights

@@ -16,7 +16,8 @@ const ny = 128;
 const nz = nx;
 const share = nx * nz / (512 * 512); // Fläche gegenüber der üblichen Welt
 const sea = 42;
-pub const sun_direction = [3]f32{ -0.665, 0.44, 0.60 };
+pub var sun_direction: [3]f32 = [3]f32{ -0.665, 0.44, 0.60 };
+pub const wake = [3]f32{ 256, sea, 190 };
 
 /// Stoffe; jeder hat vier Farbtöne: Material 4 * Stoff + 0..3
 const Stuff = enum(u8) { air, grass, grass_dry, dirt, stone, stone_dark, sand, snow, water, bark, birch, leaf, leaf_light, blossom, needle, flower_red, flower_yellow, flower_blue, plaster, timber, tile, brick, plank, glow, marble, gold, copper, jade, lamp, moss, autumn };
@@ -1193,6 +1194,7 @@ fn materials(gpa: Allocator, ctx: *p.Context) !void {
         const f = 1 + m[2] * (float(s) - 1.5) / 1.5;
         try check(p.pyr_set_material(ctx, flat(m[0], @intCast(s)), &.{ .color = .{ m[1][0] * f, m[1][1] * f, m[1][2] * f } }));
     };
+    for ([_]Stuff{ .leaf, .leaf_light, .blossom, .needle, .autumn }) |m| for (0..4) |v| try check(p.pyr_set_trait(ctx, flat(m, @intCast(v)), &.{ .through = 0.55, .depth = 0.9, .loose = 1, .stain = if (m == .blossom or m == .autumn) .{ 1.2, 1.1, 1 } else .{ 1.25, 1.3, 0.5 } }));
     try check(p.pyr_set_material(ctx, flat(.water, 0), &.{ .color = .{ 0.012, 0.070, 0.085 }, .kind = 1 }));
     try check(p.pyr_set_material(ctx, flat(.gold, 0), &.{ .color = .{ 0.95, 0.66, 0.27 }, .kind = 2 }));
     try check(p.pyr_set_material(ctx, flat(.copper, 0), &.{ .color = .{ 0.92, 0.54, 0.38 }, .kind = 2 }));

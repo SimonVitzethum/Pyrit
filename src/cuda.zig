@@ -41,6 +41,28 @@ pub const Copy2D = extern struct {
     width_bytes: usize,
     height: usize,
 };
+pub const Copy3D = extern struct {
+    src: [4]usize = @splat(0),
+    src_type: c_int,
+    src_host: ?*const anyopaque = null,
+    src_device: CUdeviceptr = 0,
+    src_array: CUarray = null,
+    reserved0: usize = 0,
+    src_pitch: usize = 0,
+    src_height: usize = 0,
+    dst: [4]usize = @splat(0),
+    dst_type: c_int,
+    dst_host: ?*anyopaque = null,
+    dst_device: CUdeviceptr = 0,
+    dst_array: CUarray = null,
+    reserved1: usize = 0,
+    dst_pitch: usize = 0,
+    dst_height: usize = 0,
+    width_bytes: usize,
+    height: usize,
+    depth: usize,
+};
+pub const format_float: c_int = 0x20;
 pub const ResourceDescriptor = extern struct { kind: c_int = 1, array: CUmipmappedArray, reserved: [30]c_int = @splat(0), flags: c_uint = 0 };
 /// Kacheln, linear zwischen Pixeln und Stufen
 pub const TextureDescriptor = extern struct {
@@ -58,7 +80,7 @@ pub const TextureDescriptor = extern struct {
 pub const texture_normalized: c_uint = 2;
 pub const texture_srgb: c_uint = 0x10;
 comptime {
-    @import("std").debug.assert(@sizeOf(ResourceDescriptor) == 144 and @sizeOf(TextureDescriptor) == 104 and @sizeOf(Copy2D) == 128 and @sizeOf(ArrayDescriptor) == 40);
+    @import("std").debug.assert(@sizeOf(ResourceDescriptor) == 144 and @sizeOf(TextureDescriptor) == 104 and @sizeOf(Copy2D) == 128 and @sizeOf(Copy3D) == 200 and @sizeOf(ArrayDescriptor) == 40);
 }
 
 pub const Driver = struct {
@@ -104,6 +126,7 @@ pub const Driver = struct {
     cuMipmappedArrayGetLevel: *const fn (*CUarray, CUmipmappedArray, c_uint) callconv(.c) CUresult,
     cuMipmappedArrayDestroy: *const fn (CUmipmappedArray) callconv(.c) CUresult,
     cuMemcpy2D_v2: *const fn (*const Copy2D) callconv(.c) CUresult,
+    cuMemcpy3D_v2: *const fn (*const Copy3D) callconv(.c) CUresult,
     cuTexObjectCreate: *const fn (*u64, *const ResourceDescriptor, *const TextureDescriptor, ?*const anyopaque) callconv(.c) CUresult,
     cuTexObjectDestroy: *const fn (u64) callconv(.c) CUresult,
     cuModuleLoadDataEx: *const fn (*CUmodule, [*]const u8, c_uint, [*]const c_int, [*]const ?*anyopaque) callconv(.c) CUresult,

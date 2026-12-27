@@ -21,6 +21,9 @@ test "Strukturen" {
     try same(c.PyrVoxel, p.Voxel);
     try same(c.PyrLight, p.Light);
     try same(c.PyrHit, p.Hit);
+    try same(c.PyrTrait, p.Trait);
+    try same(c.PyrClouds, p.Clouds);
+    try same(c.PyrRipple, p.Ripple);
     try same(c.PyrLook, p.Look);
     try same(c.PyrFacet, p.Facet);
     try same(c.PyrMover, p.Mover);

@@ -6,6 +6,7 @@ const optix = @import("optix.zig");
 pub const Crew = @import("crew.zig").Crew;
 pub const Building = enum { once, keep, adapt };
 const mesher = @import("mesher.zig");
+const clouds = @import("clouds.zig");
 const Ranges = @import("ranges.zig").Ranges;
 
 pub const Ptr = cuda.CUdeviceptr;
@@ -125,11 +126,23 @@ pub const Params = extern struct {
     bounce: Ptr = 0, // je Pixel, was auf sein Streulicht wartet, dann Marken, Liste und ihre Länge
     wet: f32 = 0, // was offen unter dem Himmel liegt: 0 trocken, 1 voller Pfützen
     drops: f32 = 0, // wie dicht Regentropfen darauf fallen
+    snow: f32 = 0, // so viel davon liegt unter Schnee
+    cloud_scale: f32 = 0, // 1 / Bildpunkt der Schattenkarte der Wolken
+    cloud_shade: Ptr = 0, // siehe clouds.zig
+    cloud_at: [4]f32 = @splat(0), // Mitte der Karte auf Höhe 0, Neigung der Sonnenstrahlen
+    flash_at: [4]f32 = @splat(0), // Blitz: Ort, 1; sonst 0
+    flash_color: [4]f32 = @splat(0),
+    ring_count: u32 = 0,
+    foam: f32 = 0,
+    flicker: u32 = 0, // es gibt flackernde Lichter
+    cloud_shadow: f32 = 0,
+    rings: [most_rings][4]f32 = @splat(@splat(0)), // Ort; ganzer Teil: Stärke * 255, Rest: Anteil ihres Lebens
 };
+pub const most_rings = 32;
 /// Was der Kernel `sway` bekommt
-pub const Sway = extern struct { from: Ptr, to: Ptr, count: u32, pixel: f32, eye: [3]f32, strength: [2]f32, direction: [2]f32, box: [4]f32, phase: [3]f32, phase_before: [3]f32, pad: u32 = 0 };
+pub const Sway = extern struct { from: Ptr, to: Ptr, count: u32, pixel: f32, eye: [3]f32, strength: [2]f32, direction: [2]f32, box: [4]f32, phase: [3]f32, phase_before: [3]f32, tide: [2]f32, pad: u32 = 0 };
 comptime {
-    std.debug.assert(@sizeOf(Sway) == 96 and @offsetOf(Sway, "eye") == 24 and @offsetOf(Sway, "box") == 52 and @offsetOf(Sway, "phase_before") == 80);
+    std.debug.assert(@sizeOf(Sway) == 104 and @offsetOf(Sway, "eye") == 24 and @offsetOf(Sway, "box") == 52 and @offsetOf(Sway, "phase_before") == 80);
 }
 /// Licht aus leuchtenden Teilchen, für ein Bild zusammengefasst
 pub const Glow = extern struct { position: [3]f32 = @splat(0), radius2: f32 = 0, color: [3]f32 = @splat(0), pad: f32 = 0 };
@@ -139,7 +152,7 @@ comptime {
             return @offsetOf(Params, name);
         }
     }.f;
-    std.debug.assert(@sizeOf(Params) == 912 and at("bounce") == 896 and at("ambient") == 880 and at("dust_front") == 664 and at("sun_a") == 704 and at("glows") == 736 and at("dust") == 592 and at("dust_room") == 660);
+    std.debug.assert(@sizeOf(Params) == 1504 and at("cloud_shade") == 920 and at("flash_at") == 944 and at("rings") == 992 and at("bounce") == 896 and at("ambient") == 880 and at("dust_front") == 664 and at("sun_a") == 704 and at("glows") == 736 and at("dust") == 592 and at("dust_room") == 660);
     std.debug.assert(at("width") == 120 and at("eye") == 160 and at("sun") == 288 and at("jitter") == 320);
     std.debug.assert(at("accumulation") == 328 and at("light_count") == 356 and at("sky") == 360 and at("noise") == 384);
     std.debug.assert(at("smooth") == 408 and at("time") == 416 and at("fog") == 432 and at("hdr") == 448 and at("glow_height") == 468 and at("meter") == 472 and at("shade") == 496 and at("field_records") == 512);
@@ -149,6 +162,7 @@ pub const flag_accumulate = 2;
 pub const flag_no_seed = 4; // Historie nicht aus dem Lichtcache vorbelegen
 pub const flag_reset = 8;
 pub const flag_no_aa = 16;
+pub const flag_traits = 64; // Materialien mit Eigenheiten, siehe renderer.Trait
 pub const flag_hurry = 32; // mehr Pixel leben ein paar Bilder lang von ihrer Historie
 
 pub const Program = enum(u32) { render, cast, bounce, gather, veil, splat, settle, reach, project, collect, blend, filter, resolve, shrink, blur, meter, finish };
@@ -194,6 +208,7 @@ pub const Gpu = struct {
     image_module: cuda.CUmodule = null,
     kernels: [program_count]cuda.CUfunction = @splat(null), // Bildfilter; [0] und [1] bleiben leer
     sway_kernel: cuda.CUfunction = null,
+    sky_kernels: [4]cuda.CUfunction = @splat(null), // clouds.Kernel
     params: Ptr = 0,
     /// Was das nächste Bild nicht braucht, rechnet hier neben dessen Strahlen (`submit` mit `overlap`)
     late: cuda.CUstream = null,
@@ -752,12 +767,19 @@ pub const Gpu = struct {
         }
         inline for (@typeInfo(Program).@"enum".field_names[3..], g.kernels[3..]) |name, *k| try g.check(g.cu.cuModuleGetFunction(k, g.image_module, name));
         try g.check(g.cu.cuModuleGetFunction(&g.sway_kernel, g.image_module, "sway"));
+        inline for (@typeInfo(clouds.Kernel).@"enum".field_names, &g.sky_kernels) |name, *k| try g.check(g.cu.cuModuleGetFunction(k, g.image_module, name));
     }
 
     /// Biegt die Instanzen, die im Wind stehen, und schreibt sie von `from` nach `to`
     pub fn sway(g: *Gpu, w: *const Sway) Error!void {
         const args = [_]*const anyopaque{w};
         try g.check(g.cu.cuLaunchKernel(g.sway_kernel, (w.count + 127) / 128, 1, 1, 128, 1, 1, 0, g.stream, &args, null));
+    }
+
+    pub fn heaven(g: *Gpu, kernel: clouds.Kernel, a: *const clouds.Arguments) Error!void {
+        const args = [_]*const anyopaque{a};
+        g.busy = true;
+        try g.check(g.cu.cuLaunchKernel(g.sky_kernels[@backingInt(kernel)], (a.launch[0] + 7) / 8, (a.launch[1] + 7) / 8, 1, 8, 8, 1, 0, g.stream, &args, null));
     }
 
     /// Trägt alle Durchläufe auf, ohne zu warten. Mit `overlap` läuft alles nach dem ersten Filter in

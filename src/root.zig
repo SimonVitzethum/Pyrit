@@ -22,11 +22,15 @@ pub const layer = @import("mesher.zig").layer;
 const renderer = @import("renderer.zig");
 const dag = @import("dag.zig");
 const texture = @import("texture.zig");
+const clouds = @import("clouds.zig");
 
 pub const Info = extern struct { cells: [3]u32, width: u32, height: u32 };
 pub const Material = extern struct { color: [3]f32, emission: f32 = 0, kind: u32 = 0, ior: f32 = 0 };
 pub const Voxel = worldm.Voxel;
 pub const Light = worldm.Light;
+pub const Clouds = clouds.Clouds;
+pub const Trait = extern struct { through: f32 = 0, depth: f32 = 0, loose: u32 = 0, film: f32 = 0, shimmer: f32 = 0, flicker: f32 = 0, stain: [3]f32 = .{ 1, 1, 1 } };
+pub const Ripple = extern struct { position: [3]f32, age: f32, strength: f32 };
 pub const Hit = worldm.Hit;
 pub const Distant = worldm.Block;
 pub const Camera = renderer.Camera;
@@ -467,11 +471,83 @@ pub export fn pyr_set_wet(c: *Context, wet: f32, drops: f32) c_int {
     c.r.params.drops = drops;
     return 0;
 }
+/// Schnee, der auf allem mit Textur liegen bleibt, was offen unter dem Himmel liegt: 0 keiner, 1 geschlossene Decke
+pub export fn pyr_set_snow(c: *Context, amount: f32) c_int {
+    if (!(amount >= 0 and amount <= 1)) return bad("Schnee geht von 0 bis 1");
+    c.r.params.snow = amount;
+    return 0;
+}
+pub export fn pyr_set_clouds(c: *Context, x: ?*const Clouds) c_int {
+    if (x) |q| {
+        const sum: f64 = q.low + q.high + q.size + q.cover + q.drift[0] + q.drift[1] + q.change + q.shadow;
+        if (!(q.low > 0 and q.high > q.low and q.size > 0 and q.shadow >= 0 and q.shadow <= 1) or !std.math.isFinite(sum)) return bad("ungültige Wolken");
+    }
+    c.r.heavens.set(if (x) |q| q.* else null);
+    return 0;
+}
+pub export fn pyr_set_heavens(c: *Context, rainbow: f32, aurora: f32) c_int {
+    if (!(rainbow >= 0 and aurora >= 0) or !std.math.isFinite(rainbow + aurora)) return bad("Regenbogen und Polarlicht sind mindestens 0");
+    c.r.heavens.rainbow = rainbow;
+    c.r.heavens.aurora = aurora;
+    return 0;
+}
+pub export fn pyr_set_flash(c: *Context, position: *const [3]f32, color: *const [3]f32) c_int {
+    for (color) |v| if (!(v >= 0) or !std.math.isFinite(v)) return bad("ungültiger Blitz");
+    const on = color[0] + color[1] + color[2] > 0;
+    c.r.params.flash_at = .{ position[0], position[1], position[2], if (on) 1 else 0 };
+    c.r.params.flash_color = .{ color[0], color[1], color[2], 0 };
+    return 0;
+}
+/// Schaum am Wasser und Ringe, die Körper darin hinterlassen
+pub export fn pyr_set_foam(c: *Context, foam: f32, ripples: ?[*]const Ripple, count: u32) c_int {
+    if (!(foam >= 0 and foam <= 1)) return bad("Schaum geht von 0 bis 1");
+    if (ripples == null and count != 0) return bad("ripples ist NULL");
+    const p = &c.r.params;
+    p.foam = foam;
+    p.ring_count = 0;
+    // sind es zu viele, zählen die nächsten
+    var far: [gpu.most_rings]f32 = undefined;
+    if (ripples) |list| for (list[0..count]) |x| {
+        if (!(x.age >= 0 and x.age < 1 and x.strength > 0)) continue;
+        var d: f32 = 0;
+        for (x.position, p.eye[0..3]) |a, b| d += (a - b) * (a - b);
+        var at = p.ring_count;
+        if (at == gpu.most_rings) {
+            at = 0;
+            for (far, 0..) |f, i| if (f > far[at]) {
+                at = @intCast(i);
+            };
+            if (far[at] <= d) continue;
+        } else p.ring_count += 1;
+        far[at] = d;
+        p.rings[at] = .{ x.position[0], x.position[1], x.position[2], @round(@min(x.strength, 1) * 255) + @min(x.age, 0.999) };
+    };
+    return 0;
+}
+/// Eigenheiten eines Materials, siehe pyrit.h
+pub export fn pyr_set_trait(c: *Context, index: u32, t: *const Trait) c_int {
+    if (index < 1 or index > dag.max_material) return bad("Material liegt nicht in 1..4095");
+    for ([_]f32{ t.through, t.film, t.shimmer, t.flicker }) |v| if (!(v >= 0 and v <= 1)) return bad("Eigenheiten gehen von 0 bis 1");
+    if (t.through > 0 and !(t.depth > 0) or t.film > 0 and t.shimmer > 0) return bad("Durchscheinendes braucht eine Tiefe, und Film und Schimmer schließen sich aus");
+    var x = renderer.Trait{ .through = t.through, .depth = if (t.loose != 0) -t.depth else t.depth, .film = if (t.shimmer > 0) -t.shimmer else t.film };
+    for (x.stain[0..3], t.stain) |*a, b| a.* = @intFromFloat(std.math.clamp(b, 0, 3.98) * 64);
+    x.stain[3] = @intFromFloat(t.flicker * 255);
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    c.r.traits = true;
+    return result(c.g.write(c.r.palette + (dag.max_material + 1) * (16 + @sizeOf(texture.Set)) + index * 16, std.mem.asBytes(&x)));
+}
 /// Zelle, die im Wind schwankt: um so viel ihr Fuß und ihre Spitze bei Stärke 1
 pub export fn pyr_set_sway(c: *Context, cell: u32, low: f32, high: f32) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
-    return result(c.world.setSway(cell, low, high));
+    return result(c.world.setSway(cell, low, high, false));
+}
+/// Dasselbe in einer Strömung unter Wasser: langsam und auch ohne Wind
+pub export fn pyr_set_current(c: *Context, cell: u32, low: f32, high: f32) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    return result(c.world.setSway(cell, low, high, true));
 }
 pub export fn pyr_set_wind(c: *Context, direction: *const [2]f32, strength: f32, time: f64) c_int {
     c.g.push() catch |e| return code(e);
