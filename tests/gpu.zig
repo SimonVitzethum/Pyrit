@@ -1381,7 +1381,11 @@ fn effects() !void {
         defer gpa.destroy(after);
         report("Blitz", Shot.bright(lit) > Shot.bright(special) * 1.15 and Shot.differ(special, after) < 1500, "Helligkeit {d:.1} statt {d:.1}, danach {d} Pixel anders", .{ Shot.bright(lit), Shot.bright(special), Shot.differ(special, after) });
     }
-    { // Schnee liegt oben auf, nicht an den Seiten
+    for (&color) |*q| q.* = .{ 60, 110, 30, 255 };
+    ok(p.pyr_set_texture(ctx, 5, 7, 64, @ptrCast(&color), @ptrCast(&surface)));
+    const green = try Shot.take(&cam, "laub", 10, 0);
+    defer gpa.destroy(green);
+    { // Schnee liegt oben auf
         ok(p.pyr_set_snow(ctx, 1));
         const white = try Shot.take(&cam, "schnee", 10, 0);
         defer gpa.destroy(white);
@@ -1389,6 +1393,11 @@ fn effects() !void {
         const a = Shot.mean(&cam, special, .{ 26, 1, 34 }, 14);
         const b = Shot.mean(&cam, white, .{ 26, 1, 34 }, 14);
         report("Schnee", b[2] > a[2] + 25, "Boden {d:.0} statt {d:.0}", .{ b[2], a[2] });
+        // loses Laub trägt ihn auch an der Seite
+        const leaf = V3{ @floatFromInt(spots[3][0]), 1, 30 } + V3{ 0.5, 0.6, 1 };
+        const bare = Shot.mean(&cam, green, leaf, 12);
+        const snowy = Shot.mean(&cam, white, leaf, 12);
+        report("Schnee an Laub", snowy[2] > bare[2] + 8, "Blau {d:.0} statt {d:.0}", .{ snowy[2], bare[2] });
     }
     { // Wolken verdecken Himmel und Sonne
         ok(p.pyr_set_clouds(ctx, &.{ .low = 120, .high = 200, .size = 150, .cover = 1.5, .drift = .{ 0, 0 }, .change = 0, .shadow = 1 }));
@@ -1397,9 +1406,9 @@ fn effects() !void {
         ok(p.pyr_set_clouds(ctx, null));
         const after = try Shot.take(&cam, "wolken2", 10, 0);
         defer gpa.destroy(after);
-        const a = Shot.mean(&cam, special, .{ 26, 1, 34 }, 14);
+        const a = Shot.mean(&cam, green, .{ 26, 1, 34 }, 14);
         const b = Shot.mean(&cam, dull, .{ 26, 1, 34 }, 14);
-        report("Wolken", b[0] < a[0] - 20 and Shot.differ(special, after) < 1500, "Boden {d:.0} statt {d:.0}, danach {d} Pixel anders", .{ b[0], a[0], Shot.differ(special, after) });
+        report("Wolken", b[0] < a[0] - 20 and Shot.differ(green, after) < 1500, "Boden {d:.0} statt {d:.0}, danach {d} Pixel anders", .{ b[0], a[0], Shot.differ(green, after) });
     }
     { // Schaum: am Fuß der Würfel, nicht auf offenem Wasser
         for (0..24) |z| ok(p.pyr_set_cells(ctx, &.{ 20, 1, @intCast(20 + z) }, &.{ 24, 1, 1 }, &@as([24]u32, @splat(if (z == 10) cells[1] else cells[8]))));

@@ -739,6 +739,14 @@ MIRSHADE: \
   MIRDONE: DUSTY(fma.rn.f32 gr, gr, st_, dustr_;  fma.rn.f32 gg, gg, st_, dustg_;  fma.rn.f32 gb, gb, st_, dustb_;) }
 
 // the colour map of material `mat` at o, seen along d through the footprint of the pixel; k: its alpha
+// Smooth noise of a place in the plane, -1 .. 1, `F` cells per unit: a random value in each corner of a grid
+#define DRIFTCORNER(R, I, J) { .reg .u32 h_;  mul.lo.u32 h_, I, 73856093;  { .reg .u32 k_;  mul.lo.u32 k_, J, 19349663;  xor.b32 h_, h_, k_; }  SCRAMBLE(h_)  shr.u32 h_, h_, 8;  cvt.rn.f32.u32 R, h_;  fma.rn.f32 R, R, 1.1920929e-7, -1.0; }
+#define DRIFT(R, U, V, F) { .reg .f32 a_, b_, c_, d_, s_, t_, e_;  .reg .s32 i_, j_, m_, n_; \
+    mul.f32 s_, U, F;  cvt.rmi.f32.f32 e_, s_;  sub.f32 s_, s_, e_;  cvt.rzi.s32.f32 i_, e_;  mul.f32 t_, V, F;  cvt.rmi.f32.f32 e_, t_;  sub.f32 t_, t_, e_;  cvt.rzi.s32.f32 j_, e_;  add.s32 m_, i_, 1;  add.s32 n_, j_, 1; \
+    DRIFTCORNER(a_, i_, j_)  DRIFTCORNER(b_, m_, j_)  DRIFTCORNER(c_, i_, n_)  DRIFTCORNER(d_, m_, n_) \
+    fma.rn.f32 e_, s_, -2.0, 3.0;  mul.f32 s_, s_, s_;  mul.f32 s_, s_, e_;  fma.rn.f32 e_, t_, -2.0, 3.0;  mul.f32 t_, t_, t_;  mul.f32 t_, t_, e_; \
+    sub.f32 b_, b_, a_;  fma.rn.f32 a_, b_, s_, a_;  sub.f32 d_, d_, c_;  fma.rn.f32 c_, d_, s_, c_;  sub.f32 c_, c_, a_;  fma.rn.f32 R, c_, t_, a_; }
+
 #define LOOKUP(CR, CG, CB, NONE) \
     CP(ta, P_PAL)  add.u64 ta, ta, 65536;  mad.wide.u32 ta, mat, 48, ta; \
     setp.gt.f32 q, ny, 0.5;  selp.u32 fc, 1, 0, q;  setp.lt.f32 q, ny, -0.5;  selp.u32 fc, 2, fc, q; \
@@ -1276,16 +1284,36 @@ PLAIN:
         fma.rn.f32 ds, ds, 2.0, -1.0;  fma.rn.f32 dt, dt, 2.0, -1.0;
         // wet, where nothing is above: darker and smoother, and in hollows (a pattern of the place) water stands, level and
         // with rings of the drops in it. What sways or walks holds none
-        .reg .f32 sno_;  CF(l, P_WET)  CF(sno_, P_SNOW)  max.f32 w, l, sno_;  setp.le.f32 q, w, 0.0;  setp.lt.or.f32 q, ny, 0.3, q;  setp.gt.or.f32 q, f0, 0.9, q;  @q bra DRYLAND;
+        .reg .f32 sno_;  CF(l, P_WET)  CF(sno_, P_SNOW)  max.f32 w, l, sno_;  setp.le.f32 q, w, 0.0;  setp.gt.or.f32 q, f0, 0.9, q;  @q bra DRYLAND;
+        // foliage carries snow on its upright faces, too: `side_`
+        .reg .u32 side_;  mov.u32 side_, 0;  setp.ge.f32 q, ny, 0.3;  @q bra CATCHES;
+        setp.le.f32 q, sno_, 0.0;  setp.ge.or.f32 q, trd, 0.0, q;  setp.lt.or.f32 q, ny, -0.5, q;  MOVING(setp.ne.or.u32 q, mover, 0, q;)  @q bra DRYLAND;  mov.u32 side_, 1;
+      CATCHES:
         {
             .reg .f32 up0_, up1_, x_, y_, z_, gx, gz, pool_;
-            mov.f32 up0_, 0.0;  mov.f32 up1_, 1.0;  { CROWDED(cm_, 11)  .reg .u32 h_;  TRAVERSE(ox, oy, oz, up0_, up1_, up0_, 1e5, 13, cm_)  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 q, h_, 0; }  @q bra DRYLAND;   // water and glass cover, too
+            mov.f32 up0_, 0.0;  mov.f32 up1_, 1.0;
+            // a leaning blade must not count as its own roof, or the wind would switch its snow on and off
+            mov.f32 x_, ox;  mov.f32 y_, oy;  mov.f32 z_, oz;  setp.lt.f32 q, trd, 0.0;  @q fma.rn.f32 x_, nx, 0.06, x_;  @q fma.rn.f32 z_, nz, 0.06, z_;  setp.ne.u32 q, side_, 0;  @q add.f32 y_, y_, 0.6;
+            { CROWDED(cm_, 11)  .reg .u32 h_;  TRAVERSE(x_, y_, z_, up0_, up1_, up0_, 1e5, 13, cm_)  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 q, h_, 0; }  @q bra DRYLAND;   // water and glass cover, too
             setp.le.f32 q, sno_, 0.0;  MOVING(setp.ne.or.u32 q, mover, 0, q;)  @q bra THAWED;
             // snow: grows from patches to a closed blanket, evens out what it covers, and sparkles from near
-            mul.f32 x_, oz, 1.3;  sin.approx.f32 x_, x_;  mul.f32 x_, x_, 1.1;  fma.rn.f32 x_, ox, 1.7, x_;  sin.approx.f32 x_, x_;  mul.f32 y_, ox, 1.1;  sin.approx.f32 y_, y_;  fma.rn.f32 y_, oz, 1.9, y_;  sin.approx.f32 y_, y_;  mul.f32 z_, x_, y_;
-            mul.f32 x_, oz, 9.1;  fma.rn.f32 x_, ox, 6.7, x_;  sin.approx.f32 x_, x_;  mul.f32 y_, ox, -8.3;  fma.rn.f32 y_, oz, 7.9, y_;  sin.approx.f32 y_, y_;  mul.f32 x_, x_, y_;  fma.rn.f32 z_, x_, 0.3, z_;
+            { .reg .f32 u_, v_;  fma.rn.f32 u_, oy, 0.7, ox;  fma.rn.f32 v_, oy, 0.6, oz;  DRIFT(z_, u_, v_, 0.55)  DRIFT(x_, u_, v_, 1.7)  fma.rn.f32 z_, x_, 0.5, z_;  DRIFT(x_, u_, v_, 6.3)  fma.rn.f32 z_, x_, 0.2, z_; }
             mul.f32 z_, z_, 0.35;  fma.rn.f32 z_, sno_, 2.0, z_;  add.f32 z_, z_, -0.5;  max.f32 x_, ar, ag;  fma.rn.f32 z_, x_, -0.25, z_;  mul.f32 z_, z_, 3.0;  max.f32 z_, z_, 0.0;  min.f32 z_, z_, 1.0;
-            add.f32 x_, ny, -0.4;  mul.f32 x_, x_, 4.0;  max.f32 x_, x_, 0.0;  min.f32 x_, x_, 1.0;  mul.f32 pool_, z_, x_;
+            setp.eq.u32 q, side_, 0;  @q bra LEVELSNOW;
+            // on upright foliage it lies along the upper edges: does the leaf go on a little higher up? Between them clumps stick to it
+            { .reg .f32 h_, ax_, ay_, az_, bx_, by_, bz_, l_, o_;  .reg .u32 c_;  fma.rn.f32 h_, z_, 0.09, 0.03;  mul.f32 h_, h_, sno_;  add.f32 h_, h_, 0.004;
+              fma.rn.f32 ax_, nx, 0.02, ox;  fma.rn.f32 ay_, ny, 0.02, oy;  fma.rn.f32 az_, nz, 0.02, oz;
+              mul.f32 bx_, nx, -0.04;  fma.rn.f32 by_, ny, -0.04, h_;  mul.f32 bz_, nz, -0.04;  mov.f32 o_, 1.0;
+              { CROWDED(cm_, 1)  TRAVERSE(ax_, ay_, az_, bx_, by_, bz_, o_, 13, cm_) }  call (c_), _optix_hitobject_is_hit, ();  setp.eq.u32 q, c_, 0;
+              // clumps stick to what is lighter than the rest of its texture, so they follow what is drawn there
+              { .reg .f32 u_, v_, n_, e_;  fma.rn.f32 u_, oz, 1.7, ox;  mul.f32 v_, oy, 1.4;  DRIFT(l_, u_, v_, 3.7)  mov.f32 n_, 1.0;  mov.f32 e_, 0.0;
+                tex.grad.2d.v4.f32.f32 {u_, v_, e_, n_}, [tc, {s, t}], {n_, e_}, {e_, n_};  add.f32 u_, u_, v_;  add.f32 n_, ar, ag;  max.f32 u_, u_, 0.02;  div.approx.f32 n_, n_, u_;  add.f32 n_, n_, -1.0;  max.f32 n_, n_, -1.0;  min.f32 n_, n_, 1.0;  fma.rn.f32 l_, n_, 1.5, l_; }  fma.rn.f32 l_, sno_, 0.9, l_;  add.f32 l_, l_, -1.15;  mul.f32 l_, l_, 5.0;  max.f32 l_, l_, 0.0;  min.f32 l_, l_, 0.85;
+              mul.f32 l_, l_, z_;  selp.f32 z_, 1.0, l_, q; }
+            mov.f32 x_, 1.0;  bra SNOWED;
+        LEVELSNOW:
+            add.f32 x_, ny, -0.4;  mul.f32 x_, x_, 4.0;  max.f32 x_, x_, 0.0;  min.f32 x_, x_, 1.0;
+        SNOWED:
+            mul.f32 pool_, z_, x_;  fma.rn.f32 x_, pool_, -0.8, 1.0;  mul.f32 trt, trt, x_;
             sub.f32 x_, 0.86, ar;  fma.rn.f32 ar, x_, pool_, ar;  sub.f32 x_, 0.89, ag;  fma.rn.f32 ag, x_, pool_, ag;  sub.f32 x_, 0.94, ab;  fma.rn.f32 ab, x_, pool_, ab;
             fma.rn.f32 x_, pool_, -0.8, 1.0;  mul.f32 ds, ds, x_;  mul.f32 dt, dt, x_;  sub.f32 x_, 0.62, rough;  fma.rn.f32 rough, x_, pool_, rough;  sub.f32 x_, 0.03, f0;  fma.rn.f32 f0, x_, pool_, f0;  sub.f32 x_, 1.0, dent;  fma.rn.f32 dent, x_, pool_, dent;
             mul.f32 l, l, 0.0;

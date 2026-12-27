@@ -40,7 +40,7 @@ No graphics API: Pyrit talks to CUDA and OptiX in the driver and hands back an i
   mirrors, water and glass, and fire lights what is around it.
 - **Weather and heavens.** Drifting clouds that shade the land and the sky's light (`pyr_set_clouds`), lightning with hard
   shadows (`pyr_set_flash`), rainbow and aurora (`pyr_set_heavens`), snow that settles on what is open to the sky
-  (`pyr_set_snow`), wet ground, wind and currents that carry plants (`pyr_set_sway`, `pyr_set_current`).
+  (`pyr_set_snow`, on leaves and grass too), wet ground, wind and currents that carry plants (`pyr_set_sway`, `pyr_set_current`).
 - **Traits of materials** (`pyr_set_trait`): light through leaves and through wax, honey or skin, films that change colour
   with the angle, bands of light, and flickering glow that never drags through the history.
 - **Foam** where water meets land and where it falls, and wakes behind bodies (`pyr_set_foam`).

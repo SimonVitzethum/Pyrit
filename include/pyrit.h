@@ -315,7 +315,8 @@ int pyr_set_environment(PyrContext *ctx, uint32_t size, const float *rgba);
 /* Wet weather, both 0 to 1. wet: textured surfaces with nothing above them get darker and smoother, and puddles grow in the hollows.
  * drops: how densely drops make rings in puddles and water. */
 int pyr_set_wet(PyrContext *ctx, float wet, float drops);
-/* Snow, 0 to 1: grows from patches to a closed blanket on textured surfaces that face up and have nothing above them. */
+/* Snow, 0 to 1: grows from patches to a closed blanket on textured surfaces that face up and have nothing above them;
+ * loose foliage (`PyrTrait.loose`) carries it along its upper edges and in clumps on its sides, too. */
 int pyr_set_snow(PyrContext *ctx, float amount);
 /* Clouds that drift over the world and throw shadows; the environment then holds the clear sky. They have the
  * colour of the sun and of the environment at its zenith. Seen from below. Call it before each picture with new drift; NULL: none. */
