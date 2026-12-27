@@ -85,7 +85,7 @@ pub const Params = extern struct {
     glow_height: u32 = 0,
     meter: Ptr = 0,
     adapt: f32 = 0,
-    pad0: u32 = 0,
+    sea: u32 = 0, // das Auge ist im Wasser: dessen Material, ab Bit 12 wie viele Sechzehntel darüber es endet, ab Bit 24 wie offen es über ihm ist
     nodes: Ptr = 0,
     shade: Ptr = 0, // Sonne: Sichtbarkeit, n.s, Halbschattenbreite, Bilder
     shade_other: Ptr = 0, // Vorgänger beim Rendern, Ziel beim Filtern
@@ -155,7 +155,7 @@ comptime {
     std.debug.assert(@sizeOf(Params) == 1504 and at("cloud_shade") == 920 and at("flash_at") == 944 and at("rings") == 992 and at("bounce") == 896 and at("ambient") == 880 and at("dust_front") == 664 and at("sun_a") == 704 and at("glows") == 736 and at("dust") == 592 and at("dust_room") == 660);
     std.debug.assert(at("width") == 120 and at("eye") == 160 and at("sun") == 288 and at("jitter") == 320);
     std.debug.assert(at("accumulation") == 328 and at("light_count") == 356 and at("sky") == 360 and at("noise") == 384);
-    std.debug.assert(at("smooth") == 408 and at("time") == 416 and at("fog") == 432 and at("hdr") == 448 and at("glow_height") == 468 and at("meter") == 472 and at("shade") == 496 and at("field_records") == 512);
+    std.debug.assert(at("smooth") == 408 and at("time") == 416 and at("fog") == 432 and at("hdr") == 448 and at("glow_height") == 468 and at("meter") == 472 and at("shade") == 496 and at("sea") == 484 and at("field_records") == 512);
 }
 pub const flag_restir = 1;
 pub const flag_accumulate = 2;

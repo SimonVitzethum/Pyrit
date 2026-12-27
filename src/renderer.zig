@@ -78,6 +78,8 @@ pub const Renderer = struct {
     zenith: [3]f32 = @splat(0), // Farbe des klaren Himmels oben
     sky_fresh: bool = true,
     traits: bool = false, // es gibt Materialien mit Eigenheiten
+    open: f32 = -1, // wie viel Himmel über dem Wasser steht, in dem das Auge ist
+    flashed: u32 = 0, // so viele Bilder ist ein Blitz noch nicht her
     settle: u32 = 0, // so viele Bilder lang lernt der Lichtcache noch schnell um
     fresh: bool = true, // keine brauchbare Historie
     scene_changed: bool = false,
@@ -343,13 +345,20 @@ pub const Renderer = struct {
         // Nach Änderungen gilt altes Licht nur noch wenig, alte Lichtauswahl gar nicht
         if (r.scene_changed or r.lights_changed) r.settle = settle_frames;
         p.max_history = if (r.scene_changed or r.lights_changed) @min(s.history, 8) else s.history;
-        p.cache_history = if (r.settle != 0) 8 else 64;
+        // ein Blitz ändert das Bild, aber nicht, was der Cache weiß: unter 64 hält `resolve` nichts fest
+        if (p.flash_at[3] != 0) r.flashed = settle_frames else r.flashed -|= 1;
+        p.cache_history = if (r.settle != 0) 8 else if (r.flashed != 0) 63 else 64;
         p.flags = @as(u32, if (s.flags & no_restir == 0 and !r.lights_changed) gpu.flag_restir else 0) |
             @as(u32, if (r.fresh or s.flags & reset != 0) gpu.flag_reset else 0) |
             @as(u32, if (s.flags & no_aa != 0) gpu.flag_no_aa else 0) |
             @as(u32, if (r.hurry) gpu.flag_hurry else 0) |
             @as(u32, if (r.traits) gpu.flag_traits else 0);
         p.flicker = @intFromBool(world.flickers);
+        p.sea = 0;
+        if (world.sea(c.eye)) |x| {
+            r.open = if (r.open < 0) x.open else r.open + (x.open - r.open) * 0.1;
+            p.sea = x.material | @as(u32, @min(x.above, 4095)) << 12 | @as(u32, @intFromFloat(r.open * 255)) << 24;
+        } else r.open = -1;
         const k = p.frame & 1;
         var passes: [Gpu.max_launches]gpu.Pass = undefined;
         var n: usize = 0;

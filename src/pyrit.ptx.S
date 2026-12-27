@@ -116,6 +116,7 @@
 #define P_AMBIENT 880
 #define P_BOUNCE 896
 #define P_WET 904
+#define P_SEA 484
 #define P_DROPS 908
 #define P_SNOW 912
 #define P_SHADES 916
@@ -312,6 +313,12 @@
 // One hit path for every geometry. Per triangle: normal (24 bits), material (16), smooth normals (24).
 // Material 0 = ask the DAG; the upper bits then number the cell (or, with bit 23, section). Leaves the true normal in n and the smooth one in s_n; both
 // face the ray. MASK 1: everything but water, 3: all.
+// under water: solid ground, and glass
+#ifdef GLASS
+#define UNDER 9
+#else
+#define UNDER 1
+#endif
 #define SEEK(MASK) { CROWDED(cm_, MASK)  TRAVERSE(ox, oy, oz, dx, dy, dz, 1e5, 1, cm_) }
 #define CLOSEST(MASK) SEEK(MASK)  SURFACE
 // what the last ray has hit
@@ -640,9 +647,9 @@
 // water that falls: streaks that rush down
 #define FALLING { .reg .f32 k_, h_, y_, t_, a_, b_;  .reg .pred q;  CF(k_, P_FOAM)  setp.le.f32 q, k_, 0.0;  @q bra NOFALL;  CF(t_, P_TIME) \
     abs.f32 a_, nx;  abs.f32 b_, nz;  setp.gt.f32 q, a_, b_;  selp.f32 h_, oz, ox, q;  fma.rn.f32 y_, t_, 5.0, oy; \
-    mul.f32 a_, y_, 1.3;  sin.approx.f32 a_, a_;  mul.f32 a_, a_, 0.8;  fma.rn.f32 a_, h_, 19.0, a_;  sin.approx.f32 a_, a_;  fma.rn.f32 b_, h_, 7.3, 1.0;  sin.approx.f32 b_, b_;  mul.f32 a_, a_, b_; \
+    mul.f32 a_, y_, 1.3;  fma.rn.f32 a_, h_, 3.1, a_;  sin.approx.f32 a_, a_;  mul.f32 b_, h_, 5.3;  sin.approx.f32 b_, b_;  mul.f32 b_, b_, 2.6;  fma.rn.f32 a_, a_, 1.1, b_;  fma.rn.f32 a_, h_, 13.0, a_;  sin.approx.f32 a_, a_;  fma.rn.f32 b_, h_, 7.3, 1.0;  sin.approx.f32 b_, b_;  mul.f32 a_, a_, b_; \
     mul.f32 b_, h_, 11.0;  sin.approx.f32 b_, b_;  add.f32 b_, b_, b_;  fma.rn.f32 b_, y_, 2.1, b_;  sin.approx.f32 b_, b_;  fma.rn.f32 a_, b_, 0.6, a_; \
-    fma.rn.f32 b_, tsum, -0.02, 1.6;  max.f32 b_, b_, 0.0;  min.f32 b_, b_, 1.0;  mul.f32 a_, a_, b_;  fma.rn.f32 a_, a_, 0.42, 0.32;  max.f32 a_, a_, 0.0;  min.f32 a_, a_, 0.85;  mul.f32 foam, a_, k_; \
+    fma.rn.f32 b_, tsum, -0.02, 1.6;  max.f32 b_, b_, 0.0;  min.f32 b_, b_, 1.0;  mul.f32 a_, a_, b_;  fma.rn.f32 a_, a_, 0.30, 0.20;  max.f32 a_, a_, 0.0;  min.f32 a_, a_, 0.7;  mul.f32 foam, a_, k_; \
   NOFALL: }
 // rings that bodies leave behind them (P_RING), many of them make a wake. Adds to the slope and, where they are young, foam
 #define WAKES { .reg .u32 n_, i_;  .reg .u64 a_;  .reg .f32 x_, y_, z_, w_, k_, r_, d_, e_;  .reg .pred q_;  CU(n_, P_RINGN)  mov.u32 i_, 0; \
@@ -794,6 +801,7 @@ ENTRY(render)
     .reg .f32 ox, oy, oz, dx, dy, dz, nx, ny, nz, snx, sny, snz, th, u, v, tsum, mr, mg, mb, zv;
     .reg .f32 ar, ag, ab, aw, er, eg, eb, ir, ig, ib, tr, tg, tb, r0, r1, r2, r3, r4, F;
     .reg .f32 sx, sy, sz, scr, scg, scb, qx, qy, qz, wsum, selp_, W, sv0;
+    .reg .f32 clarity;  .reg .u32 below;  .reg .pred brink;   // how much the water around the eye absorbs; the ray is still in it, and leaves it here
 #ifdef GLASS
     .reg .u32 skin;                                        // a texture lies on the glass here
     .reg .u32 coarse, leaves, within, faces;               // hit the field; from inside; in glass; surfaces of glass so far
@@ -830,7 +838,7 @@ ENTRY(render)
     mov.f32 d0x, dx;  mov.f32 d0y, dy;  mov.f32 d0z, dz;
     CV3(ox, oy, oz, P_EYE)
     CV3(sx, sy, sz, P_SUN)  CV3(scr, scg, scb, P_SUNC)
-    SEEK(3)
+    { .reg .u32 k_;  .reg .pred q_;  CU(k_, P_SEA)  setp.eq.u32 q_, k_, 0;  selp.b32 k_, 3, UNDER, q_;  SEEK(k_) }
     setp.eq.u32 sent, 0, 0;
 
     // some ways through the kernel read these before a hit has set them; bench/uninit.py finds such registers
@@ -867,11 +875,17 @@ ENTRY(render)
     mov.f32 ir, 0.0;  mov.f32 ig, 0.0;  mov.f32 ib, 0.0;
     mov.f32 sns, 0.0;  mov.f32 sdist, 0.0;  mov.f32 sv0, 0.0;  mov.f32 hw, 0.0;  mov.f32 hv, 0.0;  mov.f32 hd, 0.0;  mov.f32 hn, 0.0;
 
-    #ifdef GLASS
-#define UNDER 9
-#else
-#define UNDER 1
-#endif
+    // an eye in the water: the way to the first surface leads through it. It is four times as clear as from above. Where it
+    // ends above the eye it ends everywhere: rays look for solid ground only, and the surface is a plane
+    mov.f32 clarity, 1.0;  mov.u32 below, 0;  setp.ne.u32 brink, 0, 0;  CU(tu, P_SEA)  setp.eq.u32 p, tu, 0;  @p bra ASHORE;
+    mov.f32 clarity, 0.25;  mov.u32 wet, 1;  mov.u32 below, 1;  mov.u32 mask0, UNDER;
+    { .reg .u32 k_;  .reg .f32 f_, o_;  and.b32 k_, tu, 4095;  CP(a, P_PAL)  mad.wide.u32 a, k_, 16, a;  ld.global.v4.f32 {c0r, c0g, c0b, f_}, [a];
+      shr.u32 k_, tu, 24;  cvt.rn.f32.u32 o_, k_;  mul.f32 o_, o_, 0.003921569;
+      SKYLOW(r0, r1, r2, 0.0, 1.0, 0.0)  CLOUDED(r3, ox, oy, oz)  mul.f32 r4, r3, 0.35;
+      fma.rn.f32 r0, scr, r4, r0;  fma.rn.f32 r1, scg, r4, r1;  fma.rn.f32 r2, scb, r4, r2;  mul.f32 r0, r0, o_;  mul.f32 r1, r1, o_;  mul.f32 r2, r2, o_;
+      mul.f32 c0r, c0r, r0;  mul.f32 c0g, c0g, r1;  mul.f32 c0b, c0b, r2;
+      shr.u32 k_, tu, 12;  and.b32 k_, k_, 4095;  cvt.rn.f32.u32 o_, k_;  mul.f32 f_, oy, 16.0;  cvt.rmi.f32.f32 f_, f_;  add.f32 f_, f_, o_;  mul.f32 level_, f_, 0.0625; }
+ASHORE:
     // ---------------- primary visibility, followed through water and metal
 PRIM:
     DUSTY(mov.f32 fromx, ox;  mov.f32 fromy, oy;  mov.f32 fromz, oz;)
@@ -879,6 +893,12 @@ PRIM:
     SEEK(mask0)
 SEEN:
     SURFACE  setp.ne.u32 sent, 0, 0;  MOVING(mov.u32 crowd, 32;)
+    setp.ne.u32 brink, below, 0;  setp.gt.and.f32 brink, dy, 1e-4, brink;  @!brink bra SUNKEN;
+    { .reg .f32 t_, b_;  selp.f32 b_, th, 0.0, hit;  neg.f32 b_, b_;  fma.rn.f32 t_, dy, b_, oy;  sub.f32 t_, level_, t_;  max.f32 t_, t_, 0.0;  div.approx.f32 t_, t_, dy;
+      add.f32 b_, b_, t_;  setp.lt.f32 brink, b_, 0.0;  not.pred p, hit;  or.pred brink, brink, p;  @!brink bra SUNKEN;
+      fma.rn.f32 ox, dx, b_, ox;  fma.rn.f32 oy, dy, b_, oy;  fma.rn.f32 oz, dz, b_, oz;  mov.f32 th, t_;  setp.eq.u32 hit, 0, 0;
+      mov.u32 mover, 0;  MOVING(mov.f32 swx, 0.0;  mov.f32 swz, 0.0;) }
+SUNKEN:
     mov.u32 pmov, mover;  mov.u32 mold, 0;  mov.f32 mvx, 0.0;  mov.f32 mvy, 0.0;  mov.f32 mvz, 0.0;
 #ifdef MOVERS
     setp.ne.u32 p, mover, 0;  @p bra MOVES;
@@ -918,7 +938,7 @@ NODUST:
     setp.eq.u32 p, wet, 0;
     @p bra DRY;
     // the way through water: absorption, and light scattered back in the body colour
-    selp.f32 r3, th, 60.0, hit;  mov.u32 wet, 0;
+    selp.f32 r3, th, 60.0, hit;  mov.u32 wet, 0;  mul.f32 r3, r3, clarity;
     mul.f32 r0, r3, -0.62;  mul.f32 r1, r3, -0.26;  mul.f32 r2, r3, -0.22;
     ex2.approx.f32 r0, r0;  ex2.approx.f32 r1, r1;  ex2.approx.f32 r2, r2;
     mul.f32 r3, r3, -0.30;  ex2.approx.f32 r3, r3;  sub.f32 r3, 1.0, r3;
@@ -932,6 +952,20 @@ DRY:
     mul.f32 mr, mr, r0;  mul.f32 mg, mg, r1;  mul.f32 mb, mb, r2;
 CLEARWAY:
 #endif
+    @!brink bra UNBROKEN;
+    // the surface from below: overhead the whole world above in a disc of light, further out a mirror
+    add.f32 tsum, tsum, th;  BENDING(setp.eq.f32 p, gz, 0.0;  @p mul.f32 gz, zv, tsum;)
+    mov.f32 foam, 0.0;  mov.f32 nx, 0.0;  mov.f32 ny, 1.0;  mov.f32 nz, 0.0;  WAVES
+    { .reg .f32 c, k;  DOT(c, dx, dy, dz, nx, ny, nz)  max.f32 c, c, 1e-3;
+      mul.f32 k, c, c;  sub.f32 k, 1.0, k;  fma.rn.f32 k, k, -1.7689, 1.0;  setp.gt.f32 p, k, 0.0;  @p bra ABOVE;
+      mul.f32 k, c, -2.0;  fma.rn.f32 dx, nx, k, dx;  fma.rn.f32 dy, ny, k, dy;  fma.rn.f32 dz, nz, k, dz;  min.f32 dy, dy, -5e-3;  NORMALIZE(dx, dy, dz)
+      mov.u32 wet, 1;  add.f32 oy, oy, -2e-3;  bra PRIM;
+    ABOVE:
+      sqrt.approx.f32 k, k;  mul.f32 c, c, -1.33;  add.f32 k, c, k;
+      mul.f32 dx, dx, 1.33;  fma.rn.f32 dx, nx, k, dx;  mul.f32 dy, dy, 1.33;  fma.rn.f32 dy, ny, k, dy;  mul.f32 dz, dz, 1.33;  fma.rn.f32 dz, nz, k, dz;  max.f32 dy, dy, 5e-3;  NORMALIZE(dx, dy, dz) }
+    mov.u32 below, 0;  mov.f32 clarity, 1.0;  mov.f32 level_, -1e9;  mov.u32 mask0, 3;  add.f32 oy, oy, 0.03;
+    bra PRIM;
+UNBROKEN:
     @hit bra PHIT;
 OPENSKY:
 #ifdef GLASS
@@ -1127,7 +1161,7 @@ WATER:
     CLOUDED(r3, ox, oy, oz)  mul.f32 r4, r3, 0.35;
     fma.rn.f32 r0, scr, r4, r0;  fma.rn.f32 r1, scg, r4, r1;  fma.rn.f32 r2, scb, r4, r2;
     mul.f32 c0r, ar, r0;  mul.f32 c0g, ag, r1;  mul.f32 c0b, ab, r2;
-    BENDING(mov.u32 within, 0;)
+    mov.f32 clarity, 1.0;  BENDING(mov.u32 within, 0;)
     mov.f32 foam, 0.0;
     setp.lt.f32 p, ny, 0.2;
     @p bra STEEP;
@@ -2585,6 +2619,8 @@ SAME:
     // samples there are dark. Without it when the world rests too, else gently.
     setp.lt.f32 p, mv, 0.04;  @p mov.f32 pull, 0.3;
     CU(tu, P_CCAP)  setp.ge.and.u32 p, tu, 64, p;  CP(a, P_MOVERS)  setp.eq.and.u64 p, a, 0, p;  @p mov.f32 limit, 1e6;
+    // the sky has no noise, but clouds, lightning and what flies before it: nothing may stay behind there. Nor of a flash (63) anywhere
+    CU(tu, P_CCAP)  setp.gt.f32 p, z, 1e5;  setp.eq.or.u32 p, tu, 63, p;  @p min.f32 limit, limit, 1.5;  @p mov.f32 pull, 1.0;
     // reflections in curved metal slide over the surface: short memory
     mul.wide.u32 a, pix, 16;  add.u64 a, a, G;  ld.global.u32 tu, [a+4];
     setp.eq.u32 p, tu, 0xff000001;  shr.u32 w0, tu, 24;  and.b32 w1, w0, 16;  setp.ne.u32 q, w1, 0;  setp.ne.and.u32 q, w0, 255, q;

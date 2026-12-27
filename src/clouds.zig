@@ -81,7 +81,7 @@ pub const Heavens = struct {
     shadows: [2]Shadow = @splat(.{}), // gültige, die entsteht
     shadow_part: u32 = 0,
     painting: [2]Clouds = undefined, // womit die entstehenden Karten begonnen wurden: Himmel, Schatten
-    painting_sun: [2]f32 = undefined,
+    lit: [3][4]f32 = @splat(@splat(0)), // Sonne, ihre Farbe und die des Himmels, als die Karte begann: innerhalb einer bleibt es dabei, sonst sähe man die Streifen
     shaded: bool = false,
     sky: gpu.Ptr = 0,
     sky_low: gpu.Ptr = 0,
@@ -207,15 +207,24 @@ pub const Heavens = struct {
     fn paint(h: *Heavens, g: *Gpu, base: Arguments, now: Clouds, at: [2]f64, up: f32) !void {
         const far = @as(f64, now.low) * 0.5;
         const last = &h.maps[1];
-        const whole = !last.valid or @abs(at[0] - last.at[0]) + @abs(at[1] - last.at[1]) > far;
+        const other = struct {
+            fn f(x: [4]f32, y: [4]f32) bool {
+                const l = x[0] + x[1] + x[2];
+                const m = y[0] + y[1] + y[2];
+                return @max(l, m) > 2 * @min(l, m) + 0.02;
+            }
+        }.f;
+        const whole = !last.valid or other(h.lit[1], base.sun_color) or other(h.lit[2], base.zenith) or @abs(at[0] - last.at[0]) + @abs(at[1] - last.at[1]) > far;
         if (whole) h.part = 0;
         if (h.part == 0) {
             h.painting[0] = now;
             h.maps[2].at = at;
+            h.lit = .{ base.sun, base.sun_color, base.zenith };
         }
         const c = &h.painting[0];
         var a = base;
         a.painted = h.maps[2].ptr;
+        a.sun, a.sun_color, a.zenith = h.lit;
         a.low = @max(c.low - up, (c.high - c.low) * 0.2);
         a.high = a.low + c.high - c.low;
         a.unit = 1 / c.size;

@@ -347,7 +347,8 @@ int pyr_set_foam(PyrContext *ctx, float foam, const PyrRipple *ripples, uint32_t
  * before the cell is first shown near the eye. */
 int pyr_set_sway(PyrContext *ctx, uint32_t cell, float low, float high);
 /* The same for what grows in water: a slow current carries it, whatever the strength of the wind. Runs with the time of
- * pyr_set_wind. Cells on top of each other hang together if `low` and `high` are alike. */
+ * pyr_set_wind. Cells on top of each other hang together if `low` and `high` are alike. The liquid in such a cell
+ * has no surface at the sides of the cell: it goes on around it. */
 int pyr_set_current(PyrContext *ctx, uint32_t cell, float low, float high);
 /* Direction (x, z), strength (0: none, 1: fresh, up to 4) and time in seconds. Call it before each picture; the wind depends on
  * nothing else, so it can stand still, run slowly or backwards. */

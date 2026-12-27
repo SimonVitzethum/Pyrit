@@ -44,6 +44,7 @@ No graphics API: Pyrit talks to CUDA and OptiX in the driver and hands back an i
 - **Traits of materials** (`pyr_set_trait`): light through leaves and through wax, honey or skin, films that change colour
   with the angle, bands of light, and flickering glow that never drags through the history.
 - **Foam** where water meets land and where it falls, and wakes behind bodies (`pyr_set_foam`).
+- **Under water** the surface seen from below: the world above gathered in a disc overhead, a mirror further out.
 - **The CPU need not wait** (`pyr_begin_render`, `pyr_finish_render`): the next frame's edits, movers and
   particles are prepared while the GPU draws.
 - **Lighting:** sun with soft shadow edges, sky from an environment map, point lights

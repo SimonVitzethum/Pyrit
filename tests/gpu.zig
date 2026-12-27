@@ -1415,6 +1415,20 @@ fn effects() !void {
         const open = Shot.mean(&cam, foam, .{ 26, 2, 34.6 }, 8)[0] - Shot.mean(&cam, calm, .{ 26, 2, 34.6 }, 8)[0];
         report("Schaum", shore > 10 and @abs(open) < 4, "am Ufer {d:.0} heller, draußen {d:.1}", .{ shore, open });
     }
+    { // aus dem Wasser gesehen: über dem Auge der Himmel, weiter außen spiegelt die Fläche den Grund
+        ok(p.pyr_set_cells(ctx, &.{ 0, 1, 36 }, &.{ 64, 6, 28 }, &@as([64 * 6 * 28]u32, @splat(cells[8]))));
+        ok(p.pyr_commit(ctx, null));
+        const from = V3{ 32, 5, 50 };
+        const up = look(from, .{ 32, 7, 49.4 });
+        const out = look(from, .{ 32, 7, 45 });
+        const above = try Shot.take(&up, "fenster", 10, 0);
+        defer gpa.destroy(above);
+        const mirror = try Shot.take(&out, "spiegel", 10, 0);
+        defer gpa.destroy(mirror);
+        const a = Shot.mean(&up, above, .{ 32, 7, 49.4 }, 12);
+        const b = Shot.mean(&out, mirror, .{ 32, 7, 45 }, 12);
+        report("Auge unter Wasser", a[2] > 1.5 * b[2] and a[2] > a[0], "oben {d:.0} {d:.0} {d:.0}, flach {d:.0} {d:.0} {d:.0}", .{ a[0], a[1], a[2], b[0], b[1], b[2] });
+    }
 }
 
 /// Dieselbe Fahrt einmal Bild für Bild und einmal mit überlappenden Bildern: Bewegtes, Teilchen, die kommen
