@@ -305,6 +305,7 @@ pub const World = struct {
     quiet: bool = false, // was gerade geändert wird, war und bleibt verborgen
     near_eye: [3]f32 = @splat(0), // darum liegt der Ausschnitt; das Nächste entsteht zuerst
     near_shown: f64 = 0, // wann zuletzt etwas davon sichtbar wurde
+    ring_waits: f64 = 0, // seit wann ein Ring zurückgehalten wird; 0: keiner
     near_box: [2][2]f32 = .{ .{ 1e9, -1e9 }, .{ 1e9, -1e9 } }, // x und z: darin ist alles als Dreiecke da
 
     mesh: mesher.Mesh = .{}, // Arbeitsspeicher
@@ -1554,6 +1555,7 @@ pub const World = struct {
         // erst mit dem Nächsten, das ganz zu sehen ist: eine Änderung mitten im Flug zeigt noch nicht, was
         // an die Stelle der Kachel tritt
         try w.later_instances.append(w.gpa, t.slots);
+        if (w.ring_waits == 0) w.ring_waits = now();
     }
     pub fn setField(w: *World, at: []const [3]u32, packs: []const ?[*]const u8, unseen: bool) Error!void {
         const f = if (w.field) |*f| f else return invalid("es gibt kein Feld", .{});
@@ -1796,6 +1798,7 @@ pub const World = struct {
             for (g.tiles, 0..) |*t, i| {
                 if (!t.dirty) continue;
                 if (partly and k != 0 or later and t.near and t.slots.len != 0) { // nicht zu sehen: das hat Zeit
+                    if (k != 0 and w.ring_waits == 0) w.ring_waits = now();
                     rest = true;
                     continue;
                 }
@@ -1956,8 +1959,13 @@ pub const World = struct {
         // Eine Änderung mitten im Flug: gezeigt wird nur sie. Was `follow` schon bereitgelegt hat,
         // brächte einen Neubau der ganzen Szene mit sich; das macht es selbst, nebenher
         const partly = direct and w.later_instances.items.len != 0 and w.scene.handle != 0 and w.withinScene() and
-            (w.stray >= stray_limit or w.slots.end > w.built) and w.instances.items.len * @sizeOf(optix.Instance) <= w.instances_gpu.capacity and !w.nodes_all and w.nodes.items.len * 4 <= w.nodes_gpu.capacity;
-        if (!partly) try w.takeLater();
+            (w.stray >= stray_limit or w.slots.end > w.built) and w.instances.items.len * @sizeOf(optix.Instance) <= w.instances_gpu.capacity and !w.nodes_all and w.nodes.items.len * 4 <= w.nodes_gpu.capacity and
+            // ändert sich ohne Pause etwas, kommt trotzdem auch der Rest an die Reihe
+            (w.ring_waits == 0 or now() - w.ring_waits < @max(150, show_share * w.g.scene_ms));
+        if (!partly) {
+            try w.takeLater();
+            w.ring_waits = 0;
+        }
         if (w.following) w.near_shown = now();
         try w.coverField(partly);
         try w.buildField(direct, partly);
