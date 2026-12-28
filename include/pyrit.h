@@ -82,6 +82,9 @@ typedef struct {
     float time;               /* seconds, moves the waves */
     float budget_ms;          /* 0: none. While drawing takes longer than this, fewer pixels per frame ask for
                                  new indirect light and more live on their history: about 12 % faster */
+    float reach;              /* the camera sees no further than this, measured level (across x and z): what lies
+                                 straight below is always there. 0: no end. Shadows, reflections and light still
+                                 come from everything */
 } PyrSettings;
 enum {
     PYR_NO_RESTIR = 1,        /* no temporal reuse of light samples */

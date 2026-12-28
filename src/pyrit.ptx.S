@@ -129,6 +129,7 @@
 #define P_FLICKER 984
 #define P_SHADOWED 988
 #define P_RING 992
+#define P_REACH 1504
 // ---------------- light gathered by bodies of glass (caustic.zig). Around each a map across the sun, 6 radii wide,
 // holds how much sunlight arrives there and how deep; `cast` sends a lattice of rays through the body, `splat`
 // lays each mesh of it on the map as densely as it was squeezed, `settle` averages over the disc of the sun
@@ -186,15 +187,15 @@
 // This file is built twice. The path tracer runs in OptiX; the image passes (IMAGE) trace no
 // rays and run as plain CUDA kernels, which start faster and get registers of their own.
 #ifdef IMAGE
-#define ENTRY(name) .visible .entry name(.param .align 16 .b8 params[1520])
+#define ENTRY(name) .visible .entry name(.param .align 16 .b8 params[1536])
 #define FROM ld.param
 #define INDEX(px, py) { .reg .u32 a_, b_;  .reg .pred q_; \
     mov.u32 a_, %ctaid.x;  mov.u32 b_, %ntid.x;  mul.lo.u32 px, a_, b_;  mov.u32 a_, %tid.x;  add.u32 px, px, a_; \
     mov.u32 a_, %ctaid.y;  mov.u32 b_, %ntid.y;  mul.lo.u32 py, a_, b_;  mov.u32 a_, %tid.y;  add.u32 py, py, a_; \
-    ld.param.u32 a_, [params+1504];  ld.param.u32 b_, [params+1508]; \
+    ld.param.u32 a_, [params+1520];  ld.param.u32 b_, [params+1524]; \
     setp.ge.u32 q_, px, a_;  setp.ge.or.u32 q_, py, b_, q_;  @q_ ret; }
 #else
-.const .align 16 .b8 params[1504];
+.const .align 16 .b8 params[1520];
 #define ENTRY(name) .visible .entry __raygen__##name()
 #define FROM ld.const
 #define INDEX(px, py) call (px), _optix_get_launch_index_x, ();  call (py), _optix_get_launch_index_y, ();
@@ -319,7 +320,8 @@
 #else
 #define UNDER 1
 #endif
-#define SEEK(MASK) { CROWDED(cm_, MASK)  TRAVERSE(ox, oy, oz, dx, dy, dz, 1e6, 1, cm_) }
+#define SEEK(MASK) SEEK_TO(MASK, 1e6)
+#define SEEK_TO(MASK, FAR) { CROWDED(cm_, MASK)  TRAVERSE(ox, oy, oz, dx, dy, dz, FAR, 1, cm_) }
 #define CLOSEST(MASK) SEEK(MASK)  SURFACE
 // what the last ray has hit
 #define SURFACE { .reg .u32 h_, pr, ii, on, sg_, sm, o0, o1, o2, b0_, b1_;  .reg .u64 a_;  .reg .f32 dc, sn;  .reg .pred q_; \
@@ -846,7 +848,9 @@ ENTRY(render)
     mov.f32 d0x, dx;  mov.f32 d0y, dy;  mov.f32 d0z, dz;
     CV3(ox, oy, oz, P_EYE)
     CV3(sx, sy, sz, P_SUN)  CV3(scr, scg, scb, P_SUNC)
-    { .reg .u32 k_;  .reg .pred q_;  CU(k_, P_SEA)  setp.eq.u32 q_, k_, 0;  selp.b32 k_, 3, UNDER, q_;  SEEK(k_) }
+    { .reg .u32 k_;  .reg .f32 tq;  .reg .pred q_;  CU(k_, P_SEA)  setp.eq.u32 q_, k_, 0;  selp.b32 k_, 3, UNDER, q_;  \
+      mul.f32 tq, dx, dx;  fma.rn.f32 tq, dz, dz, tq;  max.f32 tq, tq, 1e-12;  rsqrt.approx.f32 tq, tq;  CF(r0, P_REACH) \
+      mul.f32 tq, tq, r0;  min.f32 tq, tq, 1e6;  SEEK_TO(k_, tq) }
     setp.eq.u32 sent, 0, 0;
 
     // some ways through the kernel read these before a hit has set them; bench/uninit.py finds such registers

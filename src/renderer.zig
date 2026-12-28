@@ -19,7 +19,7 @@ const World = @import("world.zig").World;
 const Gpu = gpu.Gpu;
 
 pub const Camera = extern struct { eye: [3]f32, forward: [3]f32, up: [3]f32, fov_y: f32 };
-pub const Settings = extern struct { bounces: u32 = 2, light_samples: u32 = 4, history: u32 = 48, filter_passes: u32 = 2, flags: u32 = 0, exposure: f32 = 1, glow: f32 = 0, adapt: f32 = 0, time: f32 = 0, budget_ms: f32 = 0 };
+pub const Settings = extern struct { bounces: u32 = 2, light_samples: u32 = 4, history: u32 = 48, filter_passes: u32 = 2, flags: u32 = 0, exposure: f32 = 1, glow: f32 = 0, adapt: f32 = 0, time: f32 = 0, budget_ms: f32 = 0, reach: f32 = 0 };
 pub const RenderStats = extern struct { trace_ms: f32 = 0, filter_ms: f32 = 0 };
 pub const no_restir = 1;
 pub const reset = 2;
@@ -237,7 +237,7 @@ pub const Renderer = struct {
     }
 
     fn prepare(r: *Renderer, world: *const World, c: *const Camera, s: *const Settings) !gpu.Params {
-        if (s.bounces > 16 or s.light_samples < 1 or s.light_samples > 64 or s.history < 1 or s.history > 1024 or s.filter_passes < 2 or s.filter_passes > 6 or !std.math.isFinite(s.exposure + s.glow + s.adapt + s.time + s.budget_ms) or s.budget_ms < 0) {
+        if (s.bounces > 16 or s.light_samples < 1 or s.light_samples > 64 or s.history < 1 or s.history > 1024 or s.filter_passes < 2 or s.filter_passes > 6 or !std.math.isFinite(s.exposure + s.glow + s.adapt + s.time + s.budget_ms + s.reach) or s.budget_ms < 0 or s.reach < 0) {
             gpu.setMessage("Einstellungen außerhalb der erlaubten Bereiche", .{});
             return error.Invalid;
         }
@@ -290,6 +290,7 @@ pub const Renderer = struct {
         p.exposure = s.exposure;
         p.glow = s.glow;
         p.adapt = s.adapt;
+        p.reach = if (s.reach > 0) @min(s.reach, 1e6) else 1e6;
         p.meter = r.meter;
         p.time = s.time;
         // jedes Bild blickt durch eine andere Stelle des Pixels

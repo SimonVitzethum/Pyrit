@@ -137,6 +137,8 @@ pub const Params = extern struct {
     flicker: u32 = 0, // es gibt flackernde Lichter
     cloud_shadow: f32 = 0,
     rings: [most_rings][4]f32 = @splat(@splat(0)), // Ort; ganzer Teil: Stärke * 255, Rest: Anteil ihres Lebens
+    reach: f32 = 1e6, // so weit sieht die Kamera
+    reserved: [3]f32 = @splat(0),
 };
 pub const most_rings = 32;
 /// Was der Kernel `sway` bekommt
@@ -152,7 +154,7 @@ comptime {
             return @offsetOf(Params, name);
         }
     }.f;
-    std.debug.assert(@sizeOf(Params) == 1504 and at("cloud_shade") == 920 and at("flash_at") == 944 and at("rings") == 992 and at("bounce") == 896 and at("ambient") == 880 and at("dust_front") == 664 and at("sun_a") == 704 and at("glows") == 736 and at("dust") == 592 and at("dust_room") == 660);
+    std.debug.assert(@sizeOf(Params) == 1520 and at("reach") == 1504 and at("cloud_shade") == 920 and at("flash_at") == 944 and at("rings") == 992 and at("bounce") == 896 and at("ambient") == 880 and at("dust_front") == 664 and at("sun_a") == 704 and at("glows") == 736 and at("dust") == 592 and at("dust_room") == 660);
     std.debug.assert(at("width") == 120 and at("eye") == 160 and at("sun") == 288 and at("jitter") == 320);
     std.debug.assert(at("accumulation") == 328 and at("light_count") == 356 and at("sky") == 360 and at("noise") == 384);
     std.debug.assert(at("smooth") == 408 and at("time") == 416 and at("fog") == 432 and at("hdr") == 448 and at("glow_height") == 468 and at("meter") == 472 and at("shade") == 496 and at("sea") == 484 and at("field_records") == 512);

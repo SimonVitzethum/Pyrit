@@ -1929,6 +1929,16 @@ fn reference() !void {
     const b = try alloc.alloc(f32, n);
     defer alloc.free(b);
     ok(p.pyr_read_light(ctx, 1, a.ptr, n));
+    // eine kurze Sicht zeigt nur noch den Himmel, eine lange ändert nichts
+    var rough: [4]f64 = undefined; // das Rauschen nimmt von Mal zu Mal ab: die lange Sicht liegt zwischen zwei endlosen
+    for ([_]f32{ 0, 1000, 0, 1 }, &rough) |reach, *o| {
+        const s = p.Settings{ .flags = 2, .reach = reach };
+        for (0..8) |_| ok(p.pyr_render(ctx, &cam, &s, null));
+        ok(p.pyr_read_light(ctx, 0, b.ptr, n));
+        o.* = 0;
+        for (b[3..n], b[0 .. n - 3]) |x, y| o.* += @abs(x - y);
+    }
+    report("Sichtweite der Kamera", rough[1] < 1.02 * rough[0] and rough[1] > 0.98 * rough[2] and rough[3] < 0.2 * rough[2], "{d:.0} {d:.0} {d:.0} {d:.0}", .{ rough[0], rough[1], rough[2], rough[3] });
     for ([_]u32{ 0, 1 }) |flags| {
         const s = p.Settings{ .flags = flags };
         for (0..80) |_| ok(p.pyr_render(ctx, &cam, &s, null));
