@@ -130,6 +130,8 @@
 #define P_SHADOWED 988
 #define P_RING 992
 #define P_REACH 1504
+#define P_MOVED 1508
+#define P_WAVE 1512
 // ---------------- light gathered by bodies of glass (caustic.zig). Around each a map across the sun, 6 radii wide,
 // holds how much sunlight arrives there and how deep; `cast` sends a lattice of rays through the body, `splat`
 // lays each mesh of it on the map as densely as it was squeezed, `settle` averages over the disc of the sun
@@ -514,6 +516,7 @@
     mul.f32 k_, k_, 0.0069444;  max.f32 k_, k_, 1.0;  lg2.approx.f32 k_, k_;  mul.f32 k_, k_, 0.5;  cvt.rmi.u32.f32 e_, k_;  min.u32 e_, e_, 11; \
     cvt.rn.f32.u32 k_, e_;  sub.f32 k_, 3.0, k_;  ex2.approx.f32 k_, k_;  cvt.rni.f32.f32 x_, k_;  setp.ge.f32 q_, k_, 0.9;  selp.f32 k_, x_, k_, q_; \
     mul.f32 x_, ox, k_;  cvt.rmi.s32.f32 cx, x_;  mul.f32 x_, oy, k_;  cvt.rmi.s32.f32 cy, x_;  mul.f32 x_, oz, k_;  cvt.rmi.s32.f32 cz, x_; \
+    CU(w1_, P_MOVED)  sub.u32 w2_, 13, e_;  bfe.s32 w3_, w1_, 0, 16;  shl.b32 w3_, w3_, w2_;  add.u32 cx, cx, w3_;  bfe.s32 w3_, w1_, 16, 16;  shl.b32 w3_, w3_, w2_;  add.u32 cz, cz, w3_; \
     abs.f32 x_, nx;  abs.f32 y_, ny;  abs.f32 z_, nz;  shl.b32 e_, e_, 3; \
     max.f32 k_, x_, y_;  max.f32 k_, k_, z_; \
     setp.eq.f32 q_, k_, x_;  mov.f32 x_, nz;  mov.u32 h_, 4;  setp.eq.f32 f_, k_, y_;  selp.f32 x_, ny, x_, f_;  selp.b32 h_, 2, h_, f_; \
@@ -675,10 +678,10 @@
 #define SHALLOWS WAVE(9.1, 4.3, 4.0, 0.004)  WAVE(-6.7, 11.3, 4.4, 0.0032)  WAVE(3.9, -14.7, 5.0, 0.0024)
 // moves the ripples by the phase t_ and weighs them so that the jump at its end is never seen
 #define DOWNHILL cvt.rmi.f32.f32 f_, t_;  sub.f32 t_, t_, f_;  sub.f32 f_, 0.5, t_;  mul.f32 f_, f_, 5.0; \
-    fma.rn.f32 wx_, sx_, f_, ox;  fma.rn.f32 wz_, sz_, f_, oz;  fma.rn.f32 much_, t_, 2.0, -1.0;  abs.f32 much_, much_; \
+    CF(wx_, P_WAVE)  add.f32 wx_, wx_, ox;  fma.rn.f32 wx_, sx_, f_, wx_;  CF(wz_, P_WAVE+4)  add.f32 wz_, wz_, oz;  fma.rn.f32 wz_, sz_, f_, wz_;  fma.rn.f32 much_, t_, 2.0, -1.0;  abs.f32 much_, much_; \
     sub.f32 much_, 1.0, much_;  mul.f32 much_, much_, tilt_;  SHALLOWS
 #define WAVES { .reg .f32 w_, tm, gx, gz, f_, wx_, wz_, much_, sx_, sz_, t_, tilt_;  CF(tm, P_TIME)  mov.f32 gx, 0.0;  mov.f32 gz, 0.0; \
-    div.approx.f32 sx_, nx, ny;  div.approx.f32 sz_, nz, ny;  mov.f32 wx_, ox;  mov.f32 wz_, oz;  mov.f32 much_, 1.0;  SWELL \
+    div.approx.f32 sx_, nx, ny;  div.approx.f32 sz_, nz, ny;  CF(wx_, P_WAVE)  add.f32 wx_, wx_, ox;  CF(wz_, P_WAVE+4)  add.f32 wz_, wz_, oz;  mov.f32 much_, 1.0;  SWELL \
     abs.f32 f_, sx_;  abs.f32 t_, sz_;  add.f32 f_, f_, t_;  mul.f32 f_, f_, 8.0;  min.f32 tilt_, f_, 1.0; \
     mul.f32 t_, tm, 0.5;  DOWNHILL  add.f32 t_, t_, 0.5;  DOWNHILL \
     fma.rn.f32 f_, tsum, 0.012, 1.0;  rcp.approx.f32 f_, f_;  mul.f32 gx, gx, f_;  mul.f32 gz, gz, f_;  RAINED  WAKES \
@@ -693,6 +696,7 @@
     CF(tm, P_TIME)  sub.f32 D, YS, Y;  CV3(tx_, w_, tz_, P_SUN)  mul.f32 tx_, tx_, 0.7519;  mul.f32 tz_, tz_, 0.7519; \
     mul.f32 w_, tx_, tx_;  fma.rn.f32 w_, tz_, tz_, w_;  sub.f32 w_, 1.0, w_;  rsqrt.approx.f32 w_, w_;  mul.f32 v_, w_, D;  fma.rn.f32 tx_, tx_, v_, X;  fma.rn.f32 tz_, tz_, v_, Z; \
     fma.rn.f32 f_, D, 0.04, 1.0;  fma.rn.f32 w_, tsum, 0.012, 1.0;  mul.f32 f_, f_, w_;  div.approx.f32 f_, v_, f_;  mul.f32 f_, f_, 0.2481;        /* deep down light is scattered, far off a pixel sees many waves */ \
+    CF(w_, P_WAVE)  add.f32 tx_, tx_, w_;  CF(w_, P_WAVE+4)  add.f32 tz_, tz_, w_; \
     mov.f32 xs_, tx_;  mov.f32 zs_, tz_;  mov.u32 n_, 0; \
   RIPPLE: mov.f32 gx, 0.0;  mov.f32 gz, 0.0;  mov.f32 hxx, 0.0;  mov.f32 hxz, 0.0;  mov.f32 hzz, 0.0; \
     CWAVE(0.55, 0.31, 0.9, 0.024)  CWAVE(-0.42, 0.93, 1.25, 0.018)  CWAVE(1.63, -0.74, 1.7, 0.009)  CWAVE(0.81, 2.17, 2.1, 0.0065) \
@@ -1328,10 +1332,11 @@ PLAIN:
         THAWED:
             setp.le.f32 q, l, 0.0;  @q bra DRYLAND;
             mov.f32 pool_, 0.0;  setp.lt.f32 q, ny, 0.95;  MOVING(setp.ne.or.u32 q, limp, 0, q;)  @q bra FILM;
-            mul.f32 x_, oz, 0.63;  sin.approx.f32 x_, x_;  mul.f32 x_, x_, 1.7;  fma.rn.f32 x_, ox, 0.9, x_;  sin.approx.f32 x_, x_;
-            mul.f32 y_, ox, 0.47;  sin.approx.f32 y_, y_;  mul.f32 y_, y_, 1.3;  fma.rn.f32 y_, oz, 0.8, y_;  sin.approx.f32 y_, y_;  mul.f32 z_, x_, y_;
-            mul.f32 x_, oz, 1.9;  fma.rn.f32 x_, ox, 2.7, x_;  sin.approx.f32 x_, x_;  mul.f32 y_, ox, -2.1;  fma.rn.f32 y_, oz, 3.1, y_;  sin.approx.f32 y_, y_;  mul.f32 y_, y_, x_;  fma.rn.f32 z_, y_, 0.35, z_;
-            mul.f32 x_, oz, 7.3;  fma.rn.f32 x_, ox, 6.1, x_;  sin.approx.f32 x_, x_;  fma.rn.f32 z_, x_, 0.05, z_;
+            { .reg .f32 xw_, zw_;  CF(xw_, P_WAVE)  add.f32 xw_, xw_, ox;  CF(zw_, P_WAVE+4)  add.f32 zw_, zw_, oz;
+            mul.f32 x_, zw_, 0.63;  sin.approx.f32 x_, x_;  mul.f32 x_, x_, 1.7;  fma.rn.f32 x_, xw_, 0.9, x_;  sin.approx.f32 x_, x_;
+            mul.f32 y_, xw_, 0.47;  sin.approx.f32 y_, y_;  mul.f32 y_, y_, 1.3;  fma.rn.f32 y_, zw_, 0.8, y_;  sin.approx.f32 y_, y_;  mul.f32 z_, x_, y_;
+            mul.f32 x_, zw_, 1.9;  fma.rn.f32 x_, xw_, 2.7, x_;  sin.approx.f32 x_, x_;  mul.f32 y_, xw_, -2.1;  fma.rn.f32 y_, zw_, 3.1, y_;  sin.approx.f32 y_, y_;  mul.f32 y_, y_, x_;  fma.rn.f32 z_, y_, 0.35, z_;
+            mul.f32 x_, zw_, 7.3;  fma.rn.f32 x_, xw_, 6.1, x_;  sin.approx.f32 x_, x_;  fma.rn.f32 z_, x_, 0.05, z_; }
             fma.rn.f32 z_, l, 0.95, z_;  add.f32 z_, z_, -1.0;  mul.f32 z_, z_, 10.0;  max.f32 z_, z_, 0.0;  min.f32 z_, z_, 1.0;
             fma.rn.f32 x_, z_, -2.0, 3.0;  mul.f32 z_, z_, z_;  mul.f32 pool_, z_, x_;
             fma.rn.f32 x_, tsum, -0.02, 2.0;  max.f32 x_, x_, 0.0;  min.f32 x_, x_, 1.0;  mul.f32 pool_, pool_, x_;
@@ -1421,13 +1426,13 @@ PLAIN:
     // ---------------- a film on the surface: its colour turns with the angle (> 0), or bands of light run over it (< 0)
     setp.eq.f32 p, trf, 0.0;  @p bra FILMLESS;
     { .reg .f32 c, k, t, a_, b_, h0, h1, h2;  .reg .u32 u_;  DOT(c, dx, dy, dz, nx, ny, nz)  abs.f32 c, c;  min.f32 c, c, 1.0;  setp.lt.f32 p, trf, 0.0;  @p bra BANDS;
-      mul.f32 a_, ox, 0.7;  fma.rn.f32 a_, oy, 1.1, a_;  fma.rn.f32 a_, oz, 0.9, a_;  sin.approx.f32 a_, a_;  mul.f32 a_, a_, 0.6;  fma.rn.f32 a_, c, 9.0, a_;
+      CF(t, P_WAVE)  add.f32 t, t, ox;  mul.f32 a_, t, 0.7;  fma.rn.f32 a_, oy, 1.1, a_;  CF(t, P_WAVE+4)  add.f32 t, t, oz;  fma.rn.f32 a_, t, 0.9, a_;  sin.approx.f32 a_, a_;  mul.f32 a_, a_, 0.6;  fma.rn.f32 a_, c, 9.0, a_;
       cos.approx.f32 h0, a_;  add.f32 b_, a_, 2.0944;  cos.approx.f32 h1, b_;  add.f32 b_, a_, 4.18879;  cos.approx.f32 h2, b_;  fma.rn.f32 h0, h0, 0.5, 0.5;  fma.rn.f32 h1, h1, 0.5, 0.5;  fma.rn.f32 h2, h2, 0.5, 0.5;
       sub.f32 k, 1.0, c;  fma.rn.f32 k, k, 0.7, 0.3;  mul.f32 k, k, trf;  sub.f32 t, 1.0, k;  add.f32 a_, k, k;
       fma.rn.f32 b_, h0, a_, t;  mul.f32 ar, ar, b_;  fma.rn.f32 b_, h1, a_, t;  mul.f32 ag, ag, b_;  fma.rn.f32 b_, h2, a_, t;  mul.f32 ab, ab, b_;  min.f32 ar, ar, 1.0;  min.f32 ag, ag, 1.0;  min.f32 ab, ab, 1.0;
       bra FILMLESS;
     BANDS:
-      CF(t, P_TIME)  mul.f32 a_, ox, 5.1;  fma.rn.f32 a_, oy, 7.3, a_;  fma.rn.f32 a_, oz, 4.3, a_;  fma.rn.f32 a_, t, 1.9, a_;  sin.approx.f32 a_, a_;  mul.f32 b_, ox, -6.1;  fma.rn.f32 b_, oy, 3.7, b_;  fma.rn.f32 b_, oz, 6.7, b_;  fma.rn.f32 b_, t, -1.3, b_;  sin.approx.f32 b_, b_;
+      CF(t, P_TIME)  CF(h0, P_WAVE)  add.f32 h0, h0, ox;  CF(h1, P_WAVE+4)  add.f32 h1, h1, oz;  mul.f32 a_, h0, 5.1;  fma.rn.f32 a_, oy, 7.3, a_;  fma.rn.f32 a_, h1, 4.3, a_;  fma.rn.f32 a_, t, 1.9, a_;  sin.approx.f32 a_, a_;  mul.f32 b_, h0, -6.1;  fma.rn.f32 b_, oy, 3.7, b_;  fma.rn.f32 b_, h1, 6.7, b_;  fma.rn.f32 b_, t, -1.3, b_;  sin.approx.f32 b_, b_;
       add.f32 a_, a_, b_;  mul.f32 a_, a_, 0.5;  max.f32 a_, a_, 0.0;  mul.f32 a_, a_, a_;  fma.rn.f32 a_, a_, 1.4, 0.12;  mul.f32 k, a_, trf;  mul.f32 k, k, -0.015625;
       bfe.u32 u_, trc, 0, 8;  cvt.rn.f32.u32 h0, u_;  mul.f32 h0, h0, k;  fma.rn.f32 er, h0, mr, er;  bfe.u32 u_, trc, 8, 8;  cvt.rn.f32.u32 h1, u_;  mul.f32 h1, h1, k;  fma.rn.f32 eg, h1, mg, eg;  bfe.u32 u_, trc, 16, 8;  cvt.rn.f32.u32 h2, u_;  mul.f32 h2, h2, k;  fma.rn.f32 eb, h2, mb, eb; }
 FILMLESS:

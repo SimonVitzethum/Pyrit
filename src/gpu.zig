@@ -138,7 +138,8 @@ pub const Params = extern struct {
     cloud_shadow: f32 = 0,
     rings: [most_rings][4]f32 = @splat(@splat(0)), // Ort; ganzer Teil: Stärke * 255, Rest: Anteil ihres Lebens
     reach: f32 = 1e6, // so weit sieht die Kamera
-    reserved: [3]f32 = @splat(0),
+    moved: u32 = 0, // so oft rückte der Nullpunkt um 1024 weiter: x, ab Bit 16 z
+    wave: [2]f32 = @splat(0), // das den Wellen dazu, deren Muster sich alle 200 pi wiederholt
 };
 pub const most_rings = 32;
 /// Was der Kernel `sway` bekommt
@@ -154,7 +155,7 @@ comptime {
             return @offsetOf(Params, name);
         }
     }.f;
-    std.debug.assert(@sizeOf(Params) == 1520 and at("reach") == 1504 and at("cloud_shade") == 920 and at("flash_at") == 944 and at("rings") == 992 and at("bounce") == 896 and at("ambient") == 880 and at("dust_front") == 664 and at("sun_a") == 704 and at("glows") == 736 and at("dust") == 592 and at("dust_room") == 660);
+    std.debug.assert(@sizeOf(Params) == 1520 and at("reach") == 1504 and at("moved") == 1508 and at("wave") == 1512 and at("cloud_shade") == 920 and at("flash_at") == 944 and at("rings") == 992 and at("bounce") == 896 and at("ambient") == 880 and at("dust_front") == 664 and at("sun_a") == 704 and at("glows") == 736 and at("dust") == 592 and at("dust_room") == 660);
     std.debug.assert(at("width") == 120 and at("eye") == 160 and at("sun") == 288 and at("jitter") == 320);
     std.debug.assert(at("accumulation") == 328 and at("light_count") == 356 and at("sky") == 360 and at("noise") == 384);
     std.debug.assert(at("smooth") == 408 and at("time") == 416 and at("fog") == 432 and at("hdr") == 448 and at("glow_height") == 468 and at("meter") == 472 and at("shade") == 496 and at("sea") == 484 and at("field_records") == 512);
@@ -182,7 +183,7 @@ const Slab = struct {
     const unit = 128; // Ausrichtung der Strukturen
     const size = 16 << 20;
 };
-const gpa = std.heap.c_allocator;
+const gpa = @import("vault.zig").allocator;
 
 /// Nummer des Trefferprogramms; Dreiecke haben 0
 pub const hit_sphere = 1;
@@ -222,6 +223,7 @@ pub const Gpu = struct {
     /// laufendes Bild liest, wird nur in `stream` geschrieben, also erst nach ihm; freigegeben wird
     /// es erst, wenn das Bild fertig ist. So darf zwischen `submit` und `finish` alles geschehen.
     side: cuda.CUstream = null,
+    bench: @import("texture.zig").Bench = .{},
     haul: cuda.CUstream = null, // bringt Daten fürs nächste Bild, während die Karte noch zeichnet
     hauled: cuda.CUevent = null,
     queued: cuda.CUevent = null, // was in `stream` vor Nebenarbeit steht
@@ -230,6 +232,9 @@ pub const Gpu = struct {
     order: [2]cuda.CUevent = @splat(null), // Instanzen liegen bereit; neue Szene fertig
     chore: Chore = .{},
     scene_ms: f64 = 0, // so lange dauerte die letzte Szene, die nebenher entstand
+    tiles_events: [2]cuda.CUevent = @splat(null),
+    tiles_state: enum { free, open, running } = .free,
+    tiles_count: usize = 0,
     chore_events: [2]cuda.CUevent = @splat(null),
     chore_state: enum { free, open, running } = .free,
     drawing: bool = false, // zwischen `submit` und `finish`
@@ -298,6 +303,7 @@ pub const Gpu = struct {
         try g.check(g.cu.cuEventCreate(&g.hauled, 0));
         try g.check(g.cu.cuEventCreate(&g.queued, 0));
         for (&g.chore_events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
+        for (&g.tiles_events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         var ring: ?*anyopaque = null;
         try g.check(g.cu.cuMemHostAlloc(&ring, ring_size, 0));
         g.ring = @ptrCast(ring);
@@ -343,9 +349,10 @@ pub const Gpu = struct {
         g.spare.deinit(gpa);
         g.sizes.deinit(gpa);
         g.crew.stop();
+        g.bench.close(g);
         if (g.ring) |r| _ = g.cu.cuMemFreeHost(r);
         if (g.image_module != null) _ = g.cu.cuModuleUnload(g.image_module);
-        for (g.events ++ g.order ++ g.chore_events ++ g.late_events ++ [2]cuda.CUevent{ g.hauled, g.queued }) |e| if (e != null) {
+        for (g.events ++ g.order ++ g.chore_events ++ g.tiles_events ++ g.late_events ++ [2]cuda.CUevent{ g.hauled, g.queued }) |e| if (e != null) {
             _ = g.cu.cuEventDestroy_v2(e);
         };
         for ([_]cuda.CUstream{ g.stream, g.side, g.out, g.haul, g.late }) |x| if (x != null) {
@@ -970,6 +977,26 @@ pub const Gpu = struct {
     /// Wie lange die GPU an einem Stapel Netze sitzt, der neben einem Bild entsteht: es wird
     /// immer nur einer zugleich gemessen, und gewartet wird darauf nie.
     pub const Chore = struct { meshes: usize = 0, triangles: usize = 0, ms: f64 = 0 };
+    /// Dasselbe für die Kacheln des Felds
+    pub const Tiles = struct { count: usize = 0, ms: f64 = 0 };
+    pub fn startTiles(g: *Gpu, count: usize) void {
+        if (g.tiles_state != .free or count == 0) return;
+        if (g.cu.cuEventRecord(g.tiles_events[0], g.stream) != 0) return;
+        g.tiles_count = count;
+        g.tiles_state = .open;
+    }
+    pub fn endTiles(g: *Gpu) Error!void {
+        if (g.tiles_state != .open) return;
+        try g.check(g.cu.cuEventRecord(g.tiles_events[1], g.stream));
+        g.tiles_state = .running;
+    }
+    pub fn tilesTime(g: *Gpu) ?Tiles {
+        if (g.tiles_state != .running or g.cu.cuEventQuery(g.tiles_events[1]) != 0) return null;
+        g.tiles_state = .free;
+        var ms: f32 = 0;
+        if (g.cu.cuEventElapsedTime(&ms, g.tiles_events[0], g.tiles_events[1]) != 0) return null;
+        return .{ .count = g.tiles_count, .ms = ms };
+    }
     pub fn startChore(g: *Gpu, meshes: usize, triangles: usize) void {
         if (g.chore_state != .free or meshes == 0) return;
         if (g.cu.cuEventRecord(g.chore_events[0], g.stream) != 0) return;

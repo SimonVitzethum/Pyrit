@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const cuda = @import("cuda.zig");
 const gpu = @import("gpu.zig");
+const system = @import("system.zig");
 const Gpu = gpu.Gpu;
 
 pub const Image = struct { array: cuda.CUmipmappedArray = null, object: u64 = 0, bytes: usize = 0 };
@@ -79,13 +80,67 @@ fn light(x: V4) V4 {
 }
 
 /// Farbe und, wenn vorhanden, Oberfläche einer komprimierten Textur
-pub fn load(g: *Gpu, data: []const u8) !struct { images: [2]Image, mean: [3]f32 } {
+/// Was `load` nebenher braucht
+pub const Bench = struct {
+    lock: system.Mutex = .{},
+    stream: cuda.CUstream = null,
+    event: cuda.CUevent = null,
+    room: ?[*]u8 = null,
+    bytes: usize = 0,
+
+    fn open(q: *Bench, g: *Gpu, bytes: usize) !void {
+        if (q.stream == null) try g.check(g.cu.cuStreamCreate(&q.stream, 1));
+        if (q.event == null) try g.check(g.cu.cuEventCreate(&q.event, 0));
+        if (bytes <= q.bytes) return;
+        if (q.room) |x| _ = g.cu.cuMemFreeHost(x);
+        q.room = null;
+        q.bytes = 0;
+        var x: ?*anyopaque = null;
+        try g.check(g.cu.cuMemHostAlloc(&x, bytes, 0));
+        q.room = @ptrCast(x);
+        q.bytes = bytes;
+    }
+    /// Fragt nach, statt im Treiber zu warten: dort stünde sonst auch der Faden, der die Bilder aufgibt
+    fn wait(q: *Bench, g: *Gpu) !void {
+        try g.check(g.cu.cuEventRecord(q.event, q.stream));
+        while (true) {
+            const r = g.cu.cuEventQuery(q.event);
+            if (r != cuda.error_not_ready) return g.check(r);
+            system.sleep(0.2);
+        }
+    }
+    pub fn close(q: *Bench, g: *Gpu) void {
+        if (q.room) |x| _ = g.cu.cuMemFreeHost(x);
+        if (q.event != null) _ = g.cu.cuEventDestroy_v2(q.event);
+        if (q.stream != null) _ = g.cu.cuStreamDestroy_v2(q.stream);
+        q.* = .{};
+    }
+};
+pub const Loaded = struct { images: [2]Image, mean: [3]f32 };
+/// `aside`: neben den Bildern her, aus einem anderen Faden. Der einfache Weg wartet auf das laufende Bild und
+/// hält so lange den Treiber fest.
+pub fn load(g: *Gpu, data: []const u8, aside: bool) !Loaded {
     var h: Head = undefined;
     @memcpy(std.mem.asBytes(&h), data[0..@sizeOf(Head)]);
     const n = chain(h.size);
     var out: [2]Image = .{ .{}, .{} };
     errdefer for (&out) |*i| destroy(g, i);
-    for (out[0 .. 1 + h.surface], 0..) |*i, k| try create(g, i, h.size, data[@sizeOf(Head) + k * n ..][0..n], k == 0);
+    const b = if (aside) &g.bench else null;
+    if (b) |q| q.lock.lock();
+    defer if (b) |q| q.lock.unlock();
+    var from = data;
+    if (b) |q| {
+        try q.open(g, data.len);
+        @memcpy(q.room.?[0..data.len], data);
+        from = q.room.?[0..data.len];
+    }
+    {
+        errdefer if (b) |q| {
+            _ = g.cu.cuStreamSynchronize(q.stream);
+        };
+        for (out[0 .. 1 + h.surface], 0..) |*i, k| try create(g, i, h.size, from[@sizeOf(Head) + k * n ..][0..n], k == 0, if (b) |q| q.stream else null);
+        if (b) |q| try q.wait(g);
+    }
     return .{ .images = out, .mean = h.mean };
 }
 pub fn check(data: []const u8) bool {
@@ -95,7 +150,7 @@ pub fn check(data: []const u8) bool {
     return h.magic == (Head{ .size = 0, .surface = 0, .mean = undefined }).magic and validSize(h.size) and h.surface <= 1 and data.len == length(h.size, h.surface == 1);
 }
 
-fn create(g: *Gpu, out: *Image, size: u32, blocks: []const u8, color: bool) !void {
+fn create(g: *Gpu, out: *Image, size: u32, blocks: []const u8, color: bool, stream: cuda.CUstream) !void {
     const levels: c_uint = @ctz(size) - 1;
     try g.room(blocks.len);
     out.bytes = blocks.len;
@@ -111,7 +166,8 @@ fn create(g: *Gpu, out: *Image, size: u32, blocks: []const u8, color: bool) !voi
         const n = @as(usize, size) >> @intCast(k + 2);
         var to: cuda.CUarray = null;
         try g.check(g.cu.cuMipmappedArrayGetLevel(&to, out.array, @intCast(k)));
-        try g.check(g.cu.cuMemcpy2D_v2(&.{ .src_type = 1, .src_host = blocks[at..].ptr, .src_pitch = n * 16, .dst_type = 3, .dst_array = to, .width_bytes = n * 16, .height = n }));
+        const copy = cuda.Copy2D{ .src_type = 1, .src_host = blocks[at..].ptr, .src_pitch = n * 16, .dst_type = 3, .dst_array = to, .width_bytes = n * 16, .height = n };
+        try g.check(if (stream != null) g.cu.cuMemcpy2DAsync_v2(&copy, stream) else g.cu.cuMemcpy2D_v2(&copy));
         at += n * n * 16;
     }
     const from = cuda.ResourceDescriptor{ .array = out.array };

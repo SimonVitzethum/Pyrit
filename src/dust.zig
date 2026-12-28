@@ -4,7 +4,7 @@ const std = @import("std");
 const gpu = @import("gpu.zig");
 const texture = @import("texture.zig");
 const Gpu = gpu.Gpu;
-const gpa = std.heap.c_allocator;
+const gpa = @import("vault.zig").allocator;
 
 pub const Particle = extern struct {
     position: [3]f32,

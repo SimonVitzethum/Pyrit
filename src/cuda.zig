@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const system = @import("system.zig");
 
 pub const CUresult = c_int;
+pub const error_not_ready: CUresult = 600;
 pub const error_out_of_memory: CUresult = 2;
 pub const CUdeviceptr = u64;
 pub const CUcontext = ?*opaque {};
@@ -126,6 +127,7 @@ pub const Driver = struct {
     cuMipmappedArrayGetLevel: *const fn (*CUarray, CUmipmappedArray, c_uint) callconv(.c) CUresult,
     cuMipmappedArrayDestroy: *const fn (CUmipmappedArray) callconv(.c) CUresult,
     cuMemcpy2D_v2: *const fn (*const Copy2D) callconv(.c) CUresult,
+    cuMemcpy2DAsync_v2: *const fn (*const Copy2D, CUstream) callconv(.c) CUresult,
     cuMemcpy3D_v2: *const fn (*const Copy3D) callconv(.c) CUresult,
     cuTexObjectCreate: *const fn (*u64, *const ResourceDescriptor, *const TextureDescriptor, ?*const anyopaque) callconv(.c) CUresult,
     cuTexObjectDestroy: *const fn (u64) callconv(.c) CUresult,

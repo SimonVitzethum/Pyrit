@@ -39,7 +39,10 @@ pub const overlap = renderer.overlap;
 pub const RenderStats = renderer.RenderStats;
 pub const CommitStats = worldm.CommitStats;
 
-const gpa = std.heap.c_allocator;
+const gpa = vault;
+/// Für Zig: derselbe Speicher, den auch der Renderer benutzt
+pub const vault = @import("vault.zig").allocator;
+pub const system = @import("system.zig");
 
 pub const Context = struct {
     g: gpu.Gpu,
@@ -209,13 +212,58 @@ pub export fn pyr_set_compressed_texture(c: *Context, index: u32, faces: u32, da
 fn setTexture(c: *Context, index: u32, faces: u32, data: []const u8) !void {
     try c.g.push();
     defer c.g.pop();
+    var x = try texture.load(&c.g, data, false);
+    errdefer for (&x.images) |*i| texture.destroy(&c.g, i);
+    try hang(c, index, faces, x);
+}
+fn hang(c: *Context, index: u32, faces: u32, x: Prepared) !void {
     try c.g.enable(1);
     try c.textures.ensureUnusedCapacity(gpa, 1);
-    const x = try texture.load(&c.g, data);
-    var new = x.images;
-    errdefer for (&new) |*i| texture.destroy(&c.g, i);
-    try place(c, index, faces, .{ new[0].object, new[1].object }, x.mean);
-    c.textures.appendAssumeCapacity(new); // ersetzte Bilder bleiben bis zum Ende: ein Bild könnte noch laufen
+    try place(c, index, faces, .{ x.images[0].object, x.images[1].object }, x.mean);
+    c.textures.appendAssumeCapacity(x.images); // ersetzte Bilder bleiben bis zum Ende: ein Bild könnte noch laufen
+}
+/// Liegt schon auf der Karte, gehört aber noch zu keinem Material
+pub const Prepared = texture.Loaded;
+/// In jedem Faden, auch während ein Bild entsteht: Anlegen und Hochladen wartet auf den Treiber
+pub export fn pyr_prepare_texture(c: *Context, data: [*]const u8, bytes: usize, out: *?*Prepared) c_int {
+    out.* = null;
+    if (!texture.check(data[0..bytes])) return bad("keine komprimierte Textur");
+    const x = gpa.create(Prepared) catch |e| return code(e);
+    c.g.push() catch |e| {
+        gpa.destroy(x);
+        return code(e);
+    };
+    defer c.g.pop();
+    x.* = texture.load(&c.g, data[0..bytes], true) catch |e| {
+        gpa.destroy(x);
+        return code(e);
+    };
+    out.* = x;
+    return 0;
+}
+pub export fn pyr_free_prepared_texture(c: *Context, x: ?*Prepared) void {
+    const q = x orelse return;
+    defer gpa.destroy(q);
+    c.g.push() catch return;
+    defer c.g.pop();
+    for (&q.images) |*i| texture.destroy(&c.g, i);
+}
+/// Übernimmt `x`, wenn es gelingt
+pub export fn pyr_set_prepared_texture(c: *Context, index: u32, faces: u32, x: *Prepared) c_int {
+    if (index < 1 or index > dag.max_material) return bad("Material liegt nicht in 1..4095");
+    if (faces == 0 or faces > 7) return bad("unbekannte Seiten");
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    hang(c, index, faces, x.*) catch |e| return code(e);
+    gpa.destroy(x);
+    return 0;
+}
+pub export fn pyr_add_prepared_texture(c: *Context, x: *Prepared, out: *u32) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    add(c, x.*, out) catch |e| return code(e);
+    gpa.destroy(x);
+    return 0;
 }
 pub export fn pyr_add_texture(c: *Context, data: [*]const u8, bytes: usize, out: *u32) c_int {
     if (!texture.check(data[0..bytes])) return bad("keine komprimierte Textur");
@@ -224,10 +272,14 @@ pub export fn pyr_add_texture(c: *Context, data: [*]const u8, bytes: usize, out:
 fn addTexture(c: *Context, data: []const u8, out: *u32) !void {
     try c.g.push();
     defer c.g.pop();
+    var x = try texture.load(&c.g, data, false);
+    errdefer for (&x.images) |*i| texture.destroy(&c.g, i);
+    try add(c, x, out);
+}
+fn add(c: *Context, x: Prepared, out: *u32) !void {
     try c.g.enable(1);
     try c.textures.ensureUnusedCapacity(gpa, 1);
     try c.loose.ensureUnusedCapacity(gpa, 1);
-    const x = try texture.load(&c.g, data);
     c.textures.appendAssumeCapacity(x.images);
     c.loose.appendAssumeCapacity(.{ .{ x.images[0].object, x.images[1].object }, x.mean });
     out.* = @intCast(c.loose.items.len);
@@ -356,6 +408,32 @@ pub export fn pyr_show_ring_tile(c: *Context, ring: u32, tile: *const [2]i32, on
 pub export fn pyr_place_rings(c: *Context, to: *const [3]i64) c_int {
     return result(c.world.placeRings(to.*));
 }
+/// So viele Millisekunden der GPU je Bild gehen an Bauarbeit, die nicht eilt
+pub export fn pyr_set_side_work(c: *Context, ms: f32) c_int {
+    if (!(ms >= 0 and ms <= 1000)) return bad("Nebenarbeit liegt nicht in 0..1000 ms");
+    c.world.beside_ms = ms;
+    return 0;
+}
+/// Aus jedem Faden: solange gesetzt, hört `pyr_follow` in einem anderen Faden beim nächsten Schritt auf
+pub export fn pyr_hurry(c: *Context, on: c_int) void {
+    c.world.hurry.store(on != 0, .monotonic);
+}
+/// Abschnitte des Felds werden der Reihe nach sichtbar, nicht immer gleich mit dem nächsten `pyr_commit`:
+/// Was vor `given` kam, ist zu sehen, sobald `shown` es erreicht
+pub export fn pyr_field_progress(c: *const Context, given: *u64, shown: *u64) void {
+    given.* = if (c.world.field) |*f| f.turn else 0;
+    shown.* = if (c.world.field) |*f| f.done else 0;
+}
+pub export fn pyr_slide_field(c: *Context, origin: *const [3]i32) c_int {
+    return result(c.world.slideField(origin.*));
+}
+pub export fn pyr_move_origin(c: *Context, by: *const [3]i32) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    _ = c.world.moveOrigin(by.*) catch |e| return code(e);
+    c.r.moveOrigin(by.*); // im Bild ändert sich nichts: es behält alles, was es gelernt hat
+    return 0;
+}
 pub export fn pyr_follow(c: *Context, eye: *const [3]f32, ms: f32, done: ?*c_int) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
@@ -420,7 +498,7 @@ fn setSprite(c: *Context, index: u32, size: u32, color: [*]const [4]u8) !void {
     try texture.compress(gpa, size, color[0 .. @as(usize, size) * size], null, data);
     try c.g.push();
     defer c.g.pop();
-    var x = try texture.load(&c.g, data);
+    var x = try texture.load(&c.g, data, false);
     errdefer texture.destroy(&c.g, &x.images[0]);
     try c.r.dust.setSprite(&c.g, index, size, x.images[0]);
 }
@@ -475,10 +553,30 @@ pub export fn pyr_set_sun(c: *Context, direction: *const [3]f32, color: *const [
 
 /// Umgebung mit size x size Bildpunkten zu je 4 Werten
 pub export fn pyr_set_environment(c: *Context, size: u32, rgba: [*]const [4]f32) c_int {
-    if (size < renderer.low_size or size > 8192 or size % renderer.low_size != 0) return bad("Umgebung: Größe muss ein Vielfaches von 64 bis 8192 sein");
+    const n = pyr_environment_bytes(size);
+    if (n == 0) return bad(sky_wrong);
+    const ready = gpa.alloc([4]f16, n / 8) catch |e| return code(e);
+    defer gpa.free(ready);
+    renderer.Renderer.packSky(size, rgba[0 .. @as(usize, size) * size], ready);
+    return pyr_set_packed_environment(c, size, @ptrCast(ready.ptr));
+}
+const sky_wrong = "Umgebung: Größe muss ein Vielfaches von 64 bis 8192 sein";
+pub export fn pyr_environment_bytes(size: u32) usize {
+    return if (size < renderer.low_size or size > 8192 or size % renderer.low_size != 0) 0 else renderer.Renderer.skyBytes(size);
+}
+/// Ohne Kontext und in jedem Faden: `out` fasst `pyr_environment_bytes(size)`
+pub export fn pyr_pack_environment(size: u32, rgba: [*]const [4]f32, out: [*]u8) c_int {
+    const n = pyr_environment_bytes(size);
+    if (n == 0) return bad(sky_wrong);
+    renderer.Renderer.packSky(size, rgba[0 .. @as(usize, size) * size], @as([*]align(1) [4]f16, @ptrCast(out))[0 .. n / 8]);
+    return 0;
+}
+pub export fn pyr_set_packed_environment(c: *Context, size: u32, ready: [*]const u8) c_int {
+    const n = pyr_environment_bytes(size);
+    if (n == 0) return bad(sky_wrong);
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
-    return result(c.r.setSky(size, rgba[0 .. @as(usize, size) * size]));
+    return result(c.r.setSky(size, @as([*]align(1) const [4]f16, @ptrCast(ready))[0 .. n / 8]));
 }
 
 /// Nässe auf allem mit Textur, was offen unter dem Himmel liegt, und wie dicht Tropfen in Wasser und Pfützen fallen, je 0..1
@@ -621,6 +719,7 @@ fn render(c: *Context, camera: *const Camera, settings: *const Settings, stats: 
     try checkCommitted(c);
     try c.g.push();
     defer c.g.pop();
+    c.world.renew();
     try c.world.gatherLenses();
     try joinWorld(c, camera);
     try c.r.begin(&c.world, camera, settings);
@@ -634,6 +733,7 @@ fn begin(c: *Context, camera: *const Camera, settings: *const Settings) !void {
     try checkCommitted(c);
     try c.g.push();
     defer c.g.pop();
+    c.world.renew();
     try c.world.gatherLenses();
     try joinWorld(c, camera);
     try c.r.begin(&c.world, camera, settings);
@@ -688,6 +788,7 @@ test {
     _ = dag;
     _ = @import("mesher.zig");
     _ = @import("texture.zig");
+    _ = @import("vault.zig");
     _ = worldm;
     _ = field;
     _ = @import("ranges.zig");

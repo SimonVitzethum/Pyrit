@@ -149,6 +149,13 @@ int pyr_set_compressed_texture(PyrContext *ctx, uint32_t material, uint32_t face
 /* A texture of its own, id from 1, for pictures that take turns: pyr_use_texture shows it at once and
  * costs next to nothing. Lives as long as the context. */
 int pyr_add_texture(PyrContext *ctx, const void *data, size_t bytes, uint32_t *id);
+/* Creating textures waits for the driver. To keep that out of the frame, prepare them on another thread, even while
+ * a frame renders; the context must outlive the call. Setting or adding takes the texture over if it succeeds. */
+typedef struct PyrPreparedTexture PyrPreparedTexture;
+int pyr_prepare_texture(PyrContext *ctx, const void *data, size_t bytes, PyrPreparedTexture **out);
+void pyr_free_prepared_texture(PyrContext *ctx, PyrPreparedTexture *texture);
+int pyr_set_prepared_texture(PyrContext *ctx, uint32_t material, uint32_t faces, PyrPreparedTexture *texture);
+int pyr_add_prepared_texture(PyrContext *ctx, PyrPreparedTexture *texture, uint32_t *id);
 int pyr_use_texture(PyrContext *ctx, uint32_t material, uint32_t faces, uint32_t id);
 /* Uses the texture that from_face (1, 2 or 4) of another material has, without storing it again. */
 int pyr_share_texture(PyrContext *ctx, uint32_t material, uint32_t faces, uint32_t from_material, uint32_t from_face);
@@ -214,6 +221,25 @@ void pyr_unpack_section(const void *section, uint16_t cells[4096]);
  * stays yours and must stay readable until it is replaced. hidden: only what nobody can see changes,
  * so nothing is in a hurry. Visible after a commit. */
 int pyr_set_sections(PyrContext *ctx, const uint32_t (*at)[3], const void *const *packs, uint32_t count, int hidden);
+/* How many milliseconds of the GPU each frame may go to building what is in no hurry (default 2.5): give what
+ * your frame time leaves over. */
+int pyr_set_side_work(PyrContext *ctx, float ms);
+/* The only call that may come from another thread while the context is in use: while on, a running
+   pyr_follow stops at its next step. What is left waits for the next call. */
+void pyr_hurry(PyrContext *ctx, int on);
+/* While frames render, a commit builds only as much of the field as fits into a frame, oldest first; what changes
+ * something already on show always comes at once. Read `given` after setting sections: they are on show as soon
+ * as a commit has brought `shown` up to it. Until then keep what stands in for them. */
+void pyr_field_progress(const PyrContext *ctx, uint64_t *given, uint64_t *shown);
+/* The field now begins at origin, a multiple of 128 units away from where it began. What stays inside is
+ * left alone and shown on; sections that leave have to be emptied first. Places of sections count
+ * from the new origin. */
+int pyr_slide_field(PyrContext *ctx, const int32_t origin[3]);
+/* The zero point of the scene moves by a multiple of 1024 units in x and z (y: 0), so that coordinates stay
+ * small and exact however far the camera travels. Nothing moves in the picture and nothing is
+ * forgotten; every coordinate given from now on counts from the new point. Set lights, movers, particles and
+ * the like again before the next picture. Includes a commit. Only with a field. */
+int pyr_move_origin(PyrContext *ctx, const int32_t by[3]);
 /* Rings: more grids around the field for what is further away than it reaches, with cells `cell` units
  * wide that name the same numbers. A ring has tiles x tiles tiles of tile x 32 x tile sections of 16^3 cells.
  * Places of sections and tiles count from a fixed point of the world, in sections or tiles of that ring, and may be
@@ -326,6 +352,11 @@ int pyr_set_sun(PyrContext *ctx, const float direction[3], const float color[3])
  * centre: x/s and z/s with s = |x|+|y|+|z|, lower half folded outwards. 4 floats per
  * pixel: radiance without the sun disc, and how much of the sun disc shines through. */
 int pyr_set_environment(PyrContext *ctx, uint32_t size, const float *rgba);
+/* The same in two steps, so that only the upload happens between frames: pack on any
+ * thread, without a context, into pyr_environment_bytes(size) bytes (0: bad size). */
+size_t pyr_environment_bytes(uint32_t size);
+int pyr_pack_environment(uint32_t size, const float *rgba, void *out);
+int pyr_set_packed_environment(PyrContext *ctx, uint32_t size, const void *packed);
 /* Wet weather, both 0 to 1. wet: textured surfaces with nothing above them get darker and smoother, and puddles grow in the hollows.
  * drops: how densely drops make rings in puddles and water. */
 int pyr_set_wet(PyrContext *ctx, float wet, float drops);

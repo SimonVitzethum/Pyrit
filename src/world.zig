@@ -35,6 +35,7 @@ pub const Error = error{ OutOfMemory, OutOfVideoMemory, Full, Gpu, NoDevice, Inv
 const spare_section = 16;
 const spare_scene = 256;
 /// Fertige Dreiecke zeigen kostet einen Neubau der Szene: höchstens jede so vielte Millisekunde geht dafür drauf
+pub const origin_step = 1024; // so weit reichen die Stellen, die der DAG kennt, bis sie sich wiederholen
 const show_share = 60;
 /// So viele Abschnitte liegen gefüllt bereit, bevor ihre Netze entstehen: genug, dass die Nachbarn meist schon da sind
 const ahead = 1024;
@@ -270,6 +271,7 @@ pub const World = struct {
     left: std.ArrayList(u32) = .empty, // Knoten verlassener Abschnitte, noch nicht abgezählt
     lights: std.ArrayList(GpuLight) = .empty,
     lights_dirty: bool = true,
+    hurry: std.atomic.Value(bool) = .init(false), // aus einem anderen Faden: `follow` soll bald enden
     lights_gpu: gpu.Buffer = .{},
     grid_size: [3]u32,
     grid_gpu: gpu.Buffer = .{},
@@ -305,6 +307,10 @@ pub const World = struct {
     quiet: bool = false, // was gerade geändert wird, war und bleibt verborgen
     near_eye: [3]f32 = @splat(0), // darum liegt der Ausschnitt; das Nächste entsteht zuerst
     near_shown: f64 = 0, // wann zuletzt etwas davon sichtbar wurde
+    tile_ms: f64 = 0.4, // so lange baut die GPU an einer Kachel des Felds, gelernt
+    beside_ms: f64 = 2.5, // Millisekunden der GPU je Bild für alles, was nebenher entsteht und nicht eilt: Kacheln des Felds und Netze
+    spare_ms: f64 = 2.5, // was von `beside_ms` in diesem Bild noch übrig ist
+    tiles_fresh: bool = true, // in diesem Bild noch keine gebaut
     ring_waits: f64 = 0, // seit wann ein Ring zurückgehalten wird; 0: keiner
     near_box: [2][2]f32 = .{ .{ 1e9, -1e9 }, .{ 1e9, -1e9 } }, // x und z: darin ist alles als Dreiecke da
 
@@ -1414,6 +1420,7 @@ pub const World = struct {
         if (w.field != null) return invalid("es gibt schon ein Feld", .{});
         if (cells.len > fieldm.most_kinds) return invalid("mehr als {d} Arten von Zellen im Feld", .{fieldm.most_kinds});
         var f = fieldm.Field{ .gpa = w.gpa, .g = w.g, .origin = origin, .size = undefined };
+        for (&f.frame, origin) |*a, o| a.* = -o;
         errdefer f.deinit();
         var n: usize = 1;
         for (origin, size, &f.size) |o, s, *a| {
@@ -1544,6 +1551,46 @@ pub const World = struct {
             try w.instances_dirty.append(w.gpa, t.slots);
         };
     }
+    /// Das Feld beginnt jetzt bei `to`; was darin bleibt, rührt sich nicht
+    pub fn slideField(w: *World, to: [3]i32) Error!void {
+        const f = if (w.field) |*f| f else return invalid("es gibt kein Feld", .{});
+        try f.slide(to);
+    }
+    /// Der Nullpunkt der Szene rückt um `by`. Alles behält seinen Platz in der Welt und hat danach
+    /// andere Koordinaten. Sofort sichtbar.
+    pub fn moveOrigin(w: *World, by: [3]i32) Error!Changed {
+        const f = if (w.field) |*f| f else return invalid("ohne Feld bleibt der Nullpunkt, wo er ist", .{});
+        for (by, 0..) |d, a| if (@mod(d, origin_step) != 0 or @abs(d) > 1 << 20 or a == 1 and d != 0) return invalid("der Nullpunkt rückt nur waagerecht um Vielfache von {d}", .{origin_step});
+        for (w.sections_size) |n| std.debug.assert(origin_step / 16 % n == 0);
+        var d: [3]f32 = undefined;
+        for (&d, by) |*a, b| a.* = @floatFromInt(b);
+        for (w.instances.items) |*x| for (0..3) |a| {
+            x.transform[4 * a + 3] -= d[a];
+        };
+        for (w.movers.last.items) |*x| for (0..3) |a| {
+            x.transform[4 * a + 3] -= d[a];
+        };
+        for (w.lights.items) |*l| for (&l.position, d) |*a, b| {
+            a.* -= b;
+        };
+        w.lights_dirty = true;
+        for ([_][][3]i32{ w.near_queue.items, w.restless.items }) |list| for (list) |*s| for (s, by) |*a, b| {
+            a.* -= @divExact(b, 16);
+        };
+        for (0..3) |a| {
+            w.near_eye[a] -= d[a];
+            w.origin[a] -= by[a];
+            f.origin[a] -= by[a];
+            f.frame[a] += by[a];
+            f.shift[a] -= by[a];
+        }
+        for (&w.near_box, 0..) |*b, k| for (b) |*a| {
+            if (@abs(a.*) < 1e9) a.* -= d[2 * k];
+        };
+        w.instances_dirty.clearRetainingCapacity();
+        try w.instances_dirty.append(w.gpa, .{ .start = 0, .len = @intCast(w.instances.items.len) });
+        return w.commit(null, true);
+    }
     /// Zeigt oder verbirgt eine Kachel; ihr Inhalt bleibt
     pub fn showRing(w: *World, ring: u32, tile: [2]i32, on: bool) Error!void {
         const g = try w.ringOf(ring);
@@ -1562,8 +1609,14 @@ pub const World = struct {
         const signed = try w.gpa.alloc([3]i32, at.len);
         defer w.gpa.free(signed);
         for (signed, at) |*o, q| {
-            for (o, q) |*a, b| a.* = std.math.cast(i32, b) orelse return invalid("Abschnitt {any} liegt außerhalb des Felds", .{q});
+            for (o, q, f.size) |*a, b, n| {
+                if (b >= n) return invalid("Abschnitt {any} liegt außerhalb des Felds", .{q});
+                a.* = @intCast(b);
+            }
+            o.* = f.seatOf(o.*);
         }
+        f.hasty = !unseen;
+        defer f.hasty = false;
         try f.set(&f.base, signed, packs);
         // was davon im Ausschnitt liegt, auch dort
         w.quiet = unseen;
@@ -1649,6 +1702,10 @@ pub const World = struct {
     /// Hält den Ausschnitt um `eye`: dort liegt das Feld zusätzlich als Dreiecke vor, die RT-Kerne
     /// ohne Programm schneiden. Das ändert nur die Zeit je Bild, nie das Bild. Arbeitet etwa `ms`
     /// Millisekunden; true: es ist nichts mehr zu tun.
+    /// Zeit um, oder jemand will die Welt haben
+    fn over(w: *const World, end: f64) bool {
+        return w.hurry.load(.monotonic) or now() > end;
+    }
     pub fn follow(w: *World, eye: [3]f32, ms: f64, out: *Changed) Error!bool {
         const f = if (w.field) |*f| f else return invalid("es gibt kein Feld", .{});
         const end = now() + ms;
@@ -1712,7 +1769,7 @@ pub const World = struct {
                 w.near_pending = true;
             }
         }
-        while (w.near_queue.items.len != 0 and w.dirty.items.len < ahead and now() < end) {
+        while (w.near_queue.items.len != 0 and w.dirty.items.len < ahead and !w.over(end)) {
             const s = w.near_queue.items[w.near_queue.items.len - 1];
             try w.fillSection(s);
             w.near_queue.items.len -= 1;
@@ -1723,6 +1780,7 @@ pub const World = struct {
         }
         if (w.near_queue.items.len == 0 and w.dirty.items.len == 0 and w.restless.items.len != 0) return false;
         if (w.near_queue.items.len == 0 and !w.near_pending) return true;
+        if (w.hurry.load(.monotonic)) return false;
         out.* = try w.commit(@max(end - now(), 0.2), false);
         if (out.stats.waiting == 0 and w.near_queue.items.len == 0 and w.restless.items.len == 0) {
             w.near_pending = false;
@@ -1754,17 +1812,33 @@ pub const World = struct {
         const f = if (w.field) |*f| f else return;
         if (!w.following and !w.covered) return;
         w.covered = w.following;
-        const s = f.base.count;
         for (f.base.tiles, 0..) |*t, i| {
-            const near = w.following and w.isNear(f, .{ i % s[0], i / s[0] % s[1], i / s[0] / s[1] });
+            if (!t.near and !w.reaches(f, i)) continue; // weitaus die meisten
+            const near = w.following and w.isNear(f, f.tileIn(i));
             if (near == t.near or partly and near) continue;
             t.near = near;
+            if (!near) t.hasty = true; // jetzt ist sie selbst zu sehen
             if (t.slots.len == 0) continue; // `buildField` legt sie erst an
             for (w.instances.items[t.slots.start..][0..2], t.accel, 0..) |*x, a, side| x.visibilityMask = if (near or a.handle == 0) 0 else mask_of[side];
             try w.instances_dirty.append(w.gpa, t.slots);
         }
     }
-    fn isNear(w: *const World, f: *const fieldm.Field, tile: [3]usize) bool {
+    /// Ob die Kachel in dem Ausschnitt liegen kann, der Netze hat: sie steht irgendwo im Raster, das im Kreis weiterläuft
+    fn reaches(w: *const World, f: *const fieldm.Field, i: usize) bool {
+        if (!w.following) return false;
+        const n = f.base.count;
+        const seat = [3]usize{ i % n[0], 0, i / n[0] / n[1] };
+        for ([2]usize{ 0, 2 }) |a| {
+            const wide: i32 = @intCast(fieldm.wide[a] * 16);
+            const from = @divFloor(w.origin[a] + f.frame[a], wide);
+            const across = @divFloor(@as(i32, @intCast(w.size[a])), wide) + 1;
+            if (@mod(@as(i32, @intCast(seat[a])) - from, @as(i32, @intCast(n[a]))) > across) return false;
+        }
+        return true;
+    }
+    fn isNear(w: *const World, f: *const fieldm.Field, tile_: [3]i32) bool {
+        var tile: [3]usize = undefined;
+        for (&tile, tile_) |*a, b| a.* = @intCast(b);
         var lo: [3]i32 = undefined;
         var hi: [3]i32 = undefined;
         for (&lo, &hi, tile, fieldm.wide, f.size, f.origin, w.origin, w.size) |*a, *b, k, n, whole, from, o, len| {
@@ -1785,23 +1859,64 @@ pub const World = struct {
         return true;
     }
     /// `partly`: Ringe warten, bis wieder alles zu sehen ist
+    /// Neben einem Bild kommen nur so viele veraltete Kacheln dran, wie die GPU in `beside_ms` schafft, die
+    /// ältesten zuerst: alle vor diesem `since` und so viele mit ihm. Was sich sichtbar ändert, geht immer
+    fn lastTurn(w: *World, partly: bool) Error!struct { u64, usize } {
+        const f = &w.field.?;
+        const all = .{ std.math.maxInt(u64), 0 };
+        if (w.g.tilesTime()) |x| w.tile_ms += 0.2 * (std.math.clamp(x.ms / @as(f64, @floatFromInt(x.count)), 0.02, 10) - w.tile_ms);
+        if (!w.g.drawing or !w.ready) return all;
+        var turns: std.ArrayList(u64) = .empty;
+        defer turns.deinit(w.gpa);
+        var room = w.spare_ms / w.tile_ms;
+        for (0..if (partly) 1 else f.rings.items.len + 1) |k| {
+            const g = if (k == 0) &f.base else &f.rings.items[k - 1];
+            for (g.waits.items) |i| {
+                const t = &g.tiles[i];
+                if (t.hasty) room -= 1 else if (!t.near or t.slots.len == 0) try turns.append(w.gpa, t.since);
+            }
+        }
+        const n: usize = @intFromFloat(@max(@as(f64, if (w.tiles_fresh) 1 else 0), room)); // eine je Bild immer
+        w.tiles_fresh = false;
+        if (n >= turns.items.len) return all;
+        if (n == 0) return .{ 0, 0 };
+        std.mem.sort(u64, turns.items, {}, std.sort.asc(u64));
+        const last = turns.items[n - 1];
+        return .{ last, n - std.sort.lowerBound(u64, turns.items, last, struct {
+            fn order(a: u64, b: u64) std.math.Order {
+                return std.math.order(a, b);
+            }
+        }.order) };
+    }
+    /// Ein neues Bild beginnt
+    pub fn renew(w: *World) void {
+        w.spare_ms = w.beside_ms;
+        w.tiles_fresh = true;
+    }
     fn buildField(w: *World, later: bool, partly: bool) Error!void {
         const f = if (w.field) |*f| f else return;
         if (!f.changed) return;
         var rest = false;
         var list: std.ArrayList(*fieldm.Tile) = .empty;
         defer list.deinit(w.gpa);
+        const last, var ties = try w.lastTurn(partly);
+        var kept: u64 = std.math.maxInt(u64);
+        var done = f.turn;
         var ends: std.ArrayList(usize) = .empty; // bis wohin die Kacheln jedes Rasters gehen
         defer ends.deinit(w.gpa);
         for (0..f.rings.items.len + 1) |k| {
             const g = if (k == 0) &f.base else &f.rings.items[k - 1];
-            for (g.tiles, 0..) |*t, i| {
-                if (!t.dirty) continue;
-                if (partly and k != 0 or later and t.near and t.slots.len != 0) { // nicht zu sehen: das hat Zeit
+            for (g.waits.items) |i| {
+                const t = &g.tiles[i];
+                const unseen = later and t.near and t.slots.len != 0; // nicht zu sehen: das hat Zeit
+                if (partly and k != 0 or unseen or !t.hasty and (t.since > last or t.since == last and ties == 0)) {
+                    if (!unseen) kept = @min(kept, t.first);
+                    if (!unseen) done = @min(done, t.since - 1);
                     if (k != 0 and w.ring_waits == 0) w.ring_waits = now();
                     rest = true;
                     continue;
                 }
+                if (!t.hasty and t.since == last) ties -|= 1;
                 try list.append(w.gpa, t);
                 if (t.slots.len != 0) continue;
                 t.slots = try w.takeSlots(2, f.tileAt(g, i));
@@ -1809,7 +1924,21 @@ pub const World = struct {
             }
             try ends.append(w.gpa, list.items.len);
         }
+        if (w.g.drawing) w.g.startTiles(list.items.len);
         try f.build(list.items);
+        for (0..f.rings.items.len + 1) |k| {
+            const g = if (k == 0) &f.base else &f.rings.items[k - 1];
+            var n: usize = 0;
+            for (g.waits.items) |i| if (g.tiles[i].dirty) {
+                g.waits.items[n] = i;
+                n += 1;
+            };
+            g.waits.shrinkRetainingCapacity(n);
+        }
+        if (w.g.drawing) try w.g.endTiles();
+        w.spare_ms -= @as(f64, @floatFromInt(list.items.len)) * w.tile_ms;
+        f.kept = kept;
+        f.done = done;
         var k: usize = 0;
         for (list.items, 0..) |t, n| {
             while (ends.items[k] <= n) k += 1;
@@ -1926,12 +2055,12 @@ pub const World = struct {
         if (direct) {
             // Wenige Abschnitte lohnen es sofort, sonst fiele die ganze Kachel auf das Feld zurück
             var n: usize = w.dirty.items.len; // Eiliges nach hinten: dort fängt `rebuild` an
-            for (0..w.dirty.items.len) |i| {
+            if (w.edits != 0 and w.edits <= most_direct) for (0..w.dirty.items.len) |i| {
                 const k = w.dirty.items.len - 1 - i;
                 if (!w.sections[w.dirty.items[k]].edited) continue;
                 n -= 1;
                 std.mem.swap(u32, &w.dirty.items[k], &w.dirty.items[n]);
-            }
+            };
             const edited = w.dirty.items.len - n;
             const until = now() + 2;
             if (edited <= most_direct) while (w.dirty.items.len > n and now() < until) try w.rebuild(until, n);
@@ -1944,7 +2073,7 @@ pub const World = struct {
         out.stats.sections -= @intCast(w.dirty.items.len);
         if (w.dirty.items.len == 0 or direct) try w.buildDistant(end);
         out.stats.waiting = @intCast(w.dirty.items.len + w.near_queue.items.len + w.restless.items.len + w.distant_queue.items.len - w.distant_done);
-        w.settle(end);
+        w.settle(if (direct and w.g.drawing) now() + 0.5 else end); // neben einem Bild eilt es nicht
         // Was um die Kamera schon als Dreiecke da ist, hilft gleich, nicht erst, wenn alles da ist
         const part = w.following and ms != null and now() - w.near_shown > @max(50, show_share * w.g.scene_ms);
         if (part) try w.hideOld();
@@ -1964,7 +2093,7 @@ pub const World = struct {
             (w.ring_waits == 0 or now() - w.ring_waits < @max(150, show_share * w.g.scene_ms));
         if (!partly) {
             try w.takeLater();
-            w.ring_waits = 0;
+            w.ring_waits = 0; // `buildField` setzt es neu, wenn etwas übrig bleibt
         }
         if (w.following) w.near_shown = now();
         try w.coverField(partly);
@@ -1994,7 +2123,7 @@ pub const World = struct {
             for (w.later_nodes.items) |k| if (k > w.sections.len) try w.uploadNode(k);
             w.nodes_dirty.clearRetainingCapacity();
             // wartet ein Ring, zeigt er noch, was darin schon abgelöst ist
-            if (w.field) |*f| if (!f.changed) try f.forget();
+            if (w.field) |*f| try f.forget();
             w.tally(&out);
             return out;
         }
@@ -2350,6 +2479,7 @@ pub const World = struct {
         const beside = w.g.drawing and !whole;
         if (w.g.choreTime()) |x| w.pace_gpu.learn(x.meshes, x.triangles, x.ms);
         var left = end - now();
+        if (beside) left = @min(left, @max(0.5, w.spare_ms));
         var first = true; // ein Abschnitt je Aufruf ist immer dabei
         while (w.dirty.items.len > keep and (first or now() + w.pace.cost(4, 0) < end and (!beside or w.pace_gpu.cost(2, 0) < left))) {
             first = false;
@@ -2364,7 +2494,7 @@ pub const World = struct {
                 i -= 1;
                 try w.collectSection(w.dirty.items[i]);
                 for (b.counts.items[b.counts.items.len - 2 ..]) |c| meshes += @intFromBool(c != 0);
-                if (!whole and now() + w.pace.cost(meshes + b.cells.items.len, b.flat.len()) > end) break;
+                if (!whole and (w.hurry.load(.monotonic) or now() + w.pace.cost(meshes + b.cells.items.len, b.flat.len()) > end)) break;
                 if (beside and w.pace_gpu.cost(meshes + b.cells.items.len + 2, b.flat.len()) > left) break;
             }
             const start = now();
@@ -2373,7 +2503,9 @@ pub const World = struct {
             try w.buildBatch();
             if (beside) {
                 try w.g.endChore();
-                left -= w.pace_gpu.cost(meshes + b.cells.items.len, triangles);
+                const cost = w.pace_gpu.cost(meshes + b.cells.items.len, triangles);
+                left -= cost;
+                w.spare_ms -= cost;
             }
             if (!whole) w.pace.learn(meshes + b.cells.items.len, triangles, now() - start);
             for (b.sections.items) |s| {

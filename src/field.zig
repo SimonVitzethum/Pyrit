@@ -8,6 +8,7 @@
 //! unterscheiden. Alles darin zählt ab dem Abschnitt, er lässt sich also an jede Stelle legen.
 
 const std = @import("std");
+const system = @import("system.zig");
 const gpu = @import("gpu.zig");
 const mesher = @import("mesher.zig");
 const Ranges = @import("ranges.zig").Ranges;
@@ -35,63 +36,78 @@ pub const most_bytes = 3 * (@sizeOf(Head) + 64 * 10 + 4096 * 2 + 16) + 65 * 16;
 /// Packt einen Abschnitt; `parts` sagt je Art von Zelle, ob sie Undurchsichtiges (1) und
 /// Durchsichtiges (2) enthält. Ergebnis: Länge in Bytes, 0 wenn nichts zu sehen ist.
 pub fn pack(parts: []const u8, cells: *const Section, out: []align(8) u8) usize {
-    var at: usize = 0;
-    var any = false;
-    for (0..3) |side| { // zuletzt das Verborgene
-        var h = Head{};
-        var masks: [64]u64 = undefined;
-        var refs: [64]u16 = undefined;
-        var list: [4096]u16 = undefined;
-        for (0..64) |b| {
-            const from = corner(b);
-            var mask: u64 = 0;
-            const start = h.list;
-            var same = true;
-            for (0..64) |i| {
-                const q = [3]usize{ from[0] * 4 + (i & 3), from[1] * 4 + (i >> 2 & 3), from[2] * 4 + (i >> 4) };
-                const v = cells[q[0] + 16 * (q[1] + 16 * q[2])];
-                const k = v & ~@as(u16, inner);
-                if (k == 0 or v == unseen or (v >= inner) != (side == 2)) continue;
-                if (side < 2 and parts[k] >> @intCast(side) & 1 == 0) continue;
-                mask |= @as(u64, 1) << @intCast(i);
-                list[h.list] = k;
-                same = same and k == list[start];
-                h.list += 1;
-            }
-            if (mask == 0) continue;
-            masks[h.bricks] = mask;
-            refs[h.bricks] = @intCast(if (same) list[start] else 0x8000 | start);
-            if (same) h.list = start;
-            h.bricks += 1;
-            h.mask |= @as(u64, 1) << @intCast(b);
-        }
-        any = any or (side < 2 and h.bricks != 0);
-        put(out, &at, std.mem.asBytes(&h));
-        put(out, &at, std.mem.sliceAsBytes(masks[0..h.bricks]));
-        put(out, &at, std.mem.sliceAsBytes(refs[0..h.bricks]));
-        put(out, &at, std.mem.sliceAsBytes(list[0..h.list]));
-        at = std.mem.alignForward(usize, at, 8);
-    }
-    if (!any) return 0;
-    // Verborgenes: Bausteine, die ganz daraus bestehen, solche mit etwas davon und deren Masken
-    var hidden = [2]u64{ 0, 0 };
-    var masks: [64]u64 = undefined;
+    const V = @Vector(64, u16);
+    const zero: V = @splat(0);
+    var heads: [3]Head = @splat(.{}); // Undurchsichtiges, Durchsichtiges, Verborgenes
+    var masks: [3][64]u64 = undefined;
+    var refs: [3][64]u16 = undefined;
+    var lists: [3][4096]u16 = undefined;
+    var hidden = [2]u64{ 0, 0 }; // Bausteine ganz aus `unseen`, solche mit etwas davon und deren Masken
+    var veils: [64]u64 = undefined;
     var n: usize = 0;
     for (0..64) |b| {
         const from = corner(b);
-        var mask: u64 = 0;
-        for (0..64) |i| {
-            if (cells[from[0] * 4 + (i & 3) + 16 * (from[1] * 4 + (i >> 2 & 3) + 16 * (from[2] * 4 + (i >> 4)))] == unseen) mask |= @as(u64, 1) << @intCast(i);
+        const start = 4 * (from[0] + 16 * (from[1] + 16 * from[2]));
+        var brick: [16]u64 = undefined; // je vier Zellen am Stück
+        for (&brick, 0..) |*o, i| o.* = @bitCast(cells[start + 16 * (i & 3) + 256 * (i >> 2) ..][0..4].*);
+        const v: V = @bitCast(brick);
+        const veil: u64 = @bitCast(v == @as(V, @splat(unseen)));
+        const bit = @as(u64, 1) << @intCast(b);
+        if (veil == ~@as(u64, 0)) {
+            hidden[0] |= bit;
+            continue;
         }
-        if (mask == 0) continue;
-        const all = mask == std.math.maxInt(u64);
-        hidden[@intFromBool(!all)] |= @as(u64, 1) << @intCast(b);
-        if (all) continue;
-        masks[n] = mask;
-        n += 1;
+        if (veil != 0) {
+            hidden[1] |= bit;
+            veils[n] = veil;
+            n += 1;
+        }
+        const k = v & @as(V, @splat(~@as(u16, inner)));
+        const kinds: [64]u16 = k;
+        const deep: u64 = @bitCast(v >= @as(V, @splat(inner)));
+        const solid = @as(u64, @bitCast(k != zero)) & ~veil;
+        // Ein Baustein hat nur wenige Arten: je Art einmal nachsehen statt je Zelle
+        var part = [3]u64{ 0, 0, solid & deep };
+        var several = [3]bool{ false, false, false };
+        var left = solid;
+        while (left != 0) {
+            const kind = kinds[@ctz(left)];
+            const all = @as(u64, @bitCast(k == @as(V, @splat(kind)))) & solid;
+            left &= ~all;
+            const has = [3]u64{ if (parts[kind] & 1 != 0) all & ~deep else 0, if (parts[kind] & 2 != 0) all & ~deep else 0, 0 };
+            for (0..2) |side| {
+                several[side] = several[side] or has[side] != 0 and part[side] != 0;
+                part[side] |= has[side];
+            }
+            if (all & deep != 0 and all & deep != part[2]) several[2] = true;
+        }
+        for (part, several, &heads, &masks, &refs, &lists) |mask, many, *h, *m, *r, *list| {
+            if (mask == 0) continue;
+            m[h.bricks] = mask;
+            r[h.bricks] = @intCast(if (many) 0x8000 | h.list else kinds[@ctz(mask)]);
+            h.bricks += 1;
+            h.mask |= bit;
+            if (!many) continue;
+            var rest = mask;
+            while (rest != 0) : (rest &= rest - 1) {
+                list[h.list] = kinds[@ctz(rest)];
+                h.list += 1;
+            }
+        }
+    }
+    if (heads[0].bricks == 0 and heads[1].bricks == 0) return 0;
+    var at: usize = 0;
+    for (&heads, &masks, &refs, &lists) |*h, *m, *r, *list| {
+        put(out, &at, std.mem.asBytes(h));
+        put(out, &at, std.mem.sliceAsBytes(m[0..h.bricks]));
+        put(out, &at, std.mem.sliceAsBytes(r[0..h.bricks]));
+        put(out, &at, std.mem.sliceAsBytes(list[0..h.list]));
+        const end = std.mem.alignForward(usize, at, 8);
+        @memset(out[at..end], 0);
+        at = end;
     }
     put(out, &at, std.mem.asBytes(&hidden));
-    put(out, &at, std.mem.sliceAsBytes(masks[0..n]));
+    put(out, &at, std.mem.sliceAsBytes(veils[0..n]));
     return at;
 }
 /// Umkehrung von `pack`
@@ -257,6 +273,9 @@ pub const Tile = struct {
     rows: [2]Rows = .{ .empty, .empty },
     packs: std.AutoHashMapUnmanaged(u32, [*]const u8) = .empty, // je Abschnitt, gehören dem Aufrufer
     dirty: bool = false,
+    first: u64 = 0, // `turn`, als sie veraltete
+    since: u64 = 0, // danach geht es der Reihe nach; wo etwas verschwindet, zählt das letzte Mal
+    hasty: bool = false, // was sich ändert, ist gerade zu sehen
     near: bool = false, // zu sehen sind statt der Quader die Netze des Ausschnitts
     accel: [2]gpu.Accel = .{ .{}, .{} },
     records: [2]Ranges.Range = .{ .{}, .{} },
@@ -273,6 +292,7 @@ pub const Grid = struct {
     wide: [3]u32 = wide, // Abschnitte je Kachel, höchstens 64 und zusammen `most_sections`
     cell: u32 = 1,
     ring: bool = false,
+    waits: std.ArrayList(u32) = .empty, // Kacheln mit `dirty`
 
     pub fn tileOf(g: *const Grid, q: [3]i32) usize {
         var i: usize = 0;
@@ -311,6 +331,7 @@ pub const Field = struct {
     size: [3]u32, // in Abschnitten
     base: Grid = .{},
     rings: std.ArrayList(Grid) = .empty,
+    frame: [3]i32 = @splat(0), // von der Szene zu den Stellen im Raster: die bleiben, wenn das Feld wandert
     shift: [3]i64 = @splat(0), // wo in der Szene der Punkt liegt, ab dem Ringe zählen
     handles: []u32 = &.{}, // Zellen nach ihrer Nummer im Feld
     filler: u32 = 0, // steht im Ausschnitt für Verborgenes
@@ -329,14 +350,29 @@ pub const Field = struct {
     exact_end: gpu.Ptr = 0,
     exact_left: usize = 0, // Platz am Ende des letzten Blocks
     /// Abgelöst, aber bis zum Umschalten noch zu sehen
-    old: std.ArrayList(struct { of: Sort, range: Ranges.Range }) = .empty,
+    old: std.ArrayList(struct { of: Sort, range: Ranges.Range, turn: u64 }) = .empty,
+    counts: [][2]u32 = &.{}, // Hilfsmittel von `set`
+    touched: std.ArrayList(u32) = .empty,
+    turn: u64 = 0, // zählt die Aufrufe von `set`
+    done: u64 = 0, // bis hierher ist alles auch gebaut
+    kept: u64 = std.math.maxInt(u64), // ab hier zeigen veraltete Kacheln noch auf Abgelöstes
+    hasty: bool = false, // gilt für den nächsten `set`
+    old_from: usize = 0, // davor ist alles schon zurückgegeben; `turn` wächst
+    old_at: f64 = 0,
+    old_records: std.ArrayList(Ranges.Range) = .empty,
     old_accels: std.ArrayList(gpu.Accel) = .empty,
     sections: usize = 0,
     changed: bool = false,
 
     pub fn deinit(f: *Field) void {
+        f.gpa.free(f.counts);
+        f.touched.deinit(f.gpa);
         f.freeTiles(f.base.tiles);
-        for (f.rings.items) |g| f.freeTiles(g.tiles);
+        f.base.waits.deinit(f.gpa);
+        for (f.rings.items) |*g| {
+            f.freeTiles(g.tiles);
+            g.waits.deinit(f.gpa);
+        }
         f.rings.deinit(f.gpa);
         f.gpa.free(f.handles);
         for (f.old_accels.items) |*a| f.g.freeAccel(a);
@@ -349,6 +385,7 @@ pub const Field = struct {
         for ([_]*Ranges{ &f.records, &f.bricks, &f.lists }) |r| r.free.deinit(f.gpa);
         f.numbers.deinit(f.gpa);
         f.old.deinit(f.gpa);
+        f.old_records.deinit(f.gpa);
         f.old_accels.deinit(f.gpa);
         f.* = undefined;
     }
@@ -398,10 +435,6 @@ pub const Field = struct {
         const gpa = f.gpa;
         var sum = [2]u32{ 0, 0 };
         for (at, packs) |q, x| {
-            for (q, f.size) |a, b| if (!g.ring and (a < 0 or a >= b)) {
-                gpu.setMessage("Abschnitt {any} liegt außerhalb des Felds", .{q});
-                return error.Invalid;
-            };
             if (g.ring) {
                 const t = &g.tiles[g.tileOf(q)];
                 const here = g.placeOf(q);
@@ -434,38 +467,53 @@ pub const Field = struct {
         try f.refs_gpu.grow(f.g, @as(usize, f.bricks.end) * 2);
         try f.lists_gpu.grow(f.g, @as(usize, f.lists.end) * 2);
         try f.old.ensureUnusedCapacity(gpa, 32 * at.len);
-        const counts = try gpa.alloc(u32, g.tiles.len);
-        defer gpa.free(counts);
-        @memset(counts, 0);
-        for (at) |q| counts[g.tileOf(q)] += 1;
-        for (g.tiles, counts) |*t, n| if (n != 0) {
+        // Angefasst werden nur die Kacheln, um die es geht: `counts` ist sonst überall 0
+        if (f.counts.len < g.tiles.len) {
+            const more = try gpa.alloc([2]u32, g.tiles.len);
+            @memset(more, .{ 0, 0 });
+            gpa.free(f.counts);
+            f.counts = more;
+        }
+        const counts = f.counts;
+        f.touched.clearRetainingCapacity();
+        try f.touched.ensureTotalCapacity(gpa, at.len);
+        defer for (f.touched.items) |i| {
+            counts[i] = .{ 0, 0 };
+        };
+        for (at) |q| {
+            const i = g.tileOf(q);
+            if (counts[i][0] == 0) f.touched.appendAssumeCapacity(@intCast(i));
+            counts[i][0] += 1;
+        }
+        try g.waits.ensureUnusedCapacity(gpa, f.touched.items.len);
+        // nach Kacheln geordnet: `order[counts[i][1]..][0..counts[i][0]]` gehört zu Kachel i
+        var sum_: u32 = 0;
+        for (f.touched.items) |i| {
+            const t = &g.tiles[i];
+            const n = counts[i][0];
             try t.packs.ensureUnusedCapacity(gpa, n);
             for (&t.rows) |*r| try r.ensureUnusedCapacity(gpa, 8 * n);
-        };
-        // nach Kacheln geordnet: `order[starts[i]..][0..counts[i]]` gehört zu Kachel i
-        const starts = try gpa.alloc(u32, g.tiles.len);
-        defer gpa.free(starts);
-        var sum_: u32 = 0;
-        for (starts, counts) |*a, n| {
-            a.* = sum_;
+            counts[i][1] = sum_;
             sum_ += n;
         }
+        f.turn += 1;
         const order = try gpa.alloc(u32, at.len);
         defer gpa.free(order);
         for (at, 0..) |q, k| {
             const i = g.tileOf(q);
-            order[starts[i]] = @intCast(k);
-            starts[i] += 1;
+            order[counts[i][1]] = @intCast(k);
+            counts[i][1] += 1;
         }
         const before = try gpa.alloc(Before, at.len);
         defer gpa.free(before);
         @memset(before, .later);
         // Das Alte räumt ein einziger Gang je Kachel ab: so kostet eine große Änderung kaum mehr als eine kleine
-        for (g.tiles, counts, 0..) |*t, n, i| {
-            if (n == 0) continue;
+        for (f.touched.items) |i| {
+            const t = &g.tiles[i];
+            const n = counts[i][0];
             var gone = std.StaticBitSet(most_sections).empty;
             var had = std.StaticBitSet(most_sections).empty;
-            const mine = order[starts[i] - n ..][0..n];
+            const mine = order[counts[i][1] - n ..][0..n];
             for (mine) |k| {
                 const q = at[k];
                 // eine andere Kachel des Rings an demselben Platz geht das nichts an
@@ -500,7 +548,11 @@ pub const Field = struct {
             if (g.ring and !std.mem.eql(i32, &t.place, &g.placeOf(q))) continue; // schon längst nicht mehr da
             const key = g.keyOf(q);
             const spot = g.within(q);
+            if (!t.dirty) t.first = f.turn;
+            if (!t.dirty or x == null and was != .empty) t.since = f.turn;
+            if (!t.dirty) g.waits.appendAssumeCapacity(@intCast(g.tileOf(q)));
             t.dirty = true;
+            t.hasty = t.hasty or f.hasty and was != .empty;
             var p: usize = 0;
             var there = [2]bool{ was == .shown, false };
             const again = was == .later and t.packs.contains(key);
@@ -567,8 +619,8 @@ pub const Field = struct {
     const Before = enum { empty, shown, later };
     fn discard(f: *Field, rows: anytype, i: usize) void {
         const r = rows.items(.record)[i];
-        f.old.appendAssumeCapacity(.{ .of = .bricks, .range = .{ .start = r.first, .len = rows.items(.bricks)[i] } });
-        f.old.appendAssumeCapacity(.{ .of = .lists, .range = .{ .start = r.list, .len = rows.items(.len)[i] } });
+        f.old.appendAssumeCapacity(.{ .of = .bricks, .range = .{ .start = r.first, .len = rows.items(.bricks)[i] }, .turn = f.turn });
+        f.old.appendAssumeCapacity(.{ .of = .lists, .range = .{ .start = r.list, .len = rows.items(.len)[i] }, .turn = f.turn });
         rows.swapRemove(i);
     }
     /// Gepackter Abschnitt an einer Stelle der Welt (in Abschnitten)
@@ -578,13 +630,44 @@ pub const Field = struct {
             a.* = b - @divExact(o, 16);
             if (a.* < 0 or a.* >= n) return null;
         }
+        q = f.seatOf(q);
         return f.base.tiles[f.base.tileOf(q)].packs.get(f.base.keyOf(q));
+    }
+    /// Stelle im Raster zu einer, die ab dem Anfang des Felds zählt
+    pub fn seatOf(f: *const Field, q: [3]i32) [3]i32 {
+        var out: [3]i32 = undefined;
+        for (&out, q, f.origin, f.frame) |*a, b, o, x| a.* = b + @divExact(o + x, 16);
+        return out;
+    }
+    /// Welche Kachel, ab dem Anfang des Felds gezählt, auf diesem Platz liegt
+    pub fn tileIn(f: *const Field, i: usize) [3]i32 {
+        const n = f.base.count;
+        const k = [3]i32{ @intCast(i % n[0]), @intCast(i / n[0] % n[1]), @intCast(i / n[0] / n[1]) };
+        var out: [3]i32 = undefined;
+        for (&out, k, n, f.base.wide, f.origin, f.frame) |*a, b, m, w, o, x| a.* = @mod(b - @divExact(o + x, @as(i32, @intCast(w)) * 16), @as(i32, @intCast(m)));
+        return out;
+    }
+    /// Das Feld beginnt woanders. Was in ihm bleibt, rührt sich nicht; was es verlässt, muss leer sein
+    pub fn slide(f: *Field, to: [3]i32) Error!void {
+        for (to, f.origin, f.base.wide, f.size) |a, o, w, n| if (a != o and (@mod(a - o, @as(i32, @intCast(w)) * 16) != 0 or n % w != 0 or @abs(a) > 1 << 22)) {
+            gpu.setMessage("das Feld wandert nur um ganze Kacheln", .{});
+            return error.Invalid;
+        };
+        for (f.base.tiles, 0..) |*t, i| if (t.packs.count() != 0) {
+            const k = f.tileIn(i);
+            for (k, f.origin, to, f.base.wide, f.base.count) |a, o, b, w, n| {
+                const at = a + @divExact(o - b, @as(i32, @intCast(w)) * 16);
+                if (at >= 0 and at < n) continue;
+                gpu.setMessage("Kachel {any} verlässt das Feld und ist nicht leer", .{k});
+                return error.Invalid;
+            }
+        };
+        f.origin = to;
     }
     /// Erste Ecke einer Kachel in der Szene
     pub fn tileAt(f: *const Field, g: *const Grid, i: usize) [3]f32 {
-        const n = g.count;
         var out: [3]f32 = undefined;
-        const k = if (g.ring) g.tiles[i].place else [3]i32{ @intCast(i % n[0]), @intCast(i / n[0] % n[1]), @intCast(i / n[0] / n[1]) };
+        const k = if (g.ring) g.tiles[i].place else f.tileIn(i);
         for (&out, k, f.origin, f.shift, g.wide) |*o, q, from, off, w| o.* = @floatFromInt(@as(i64, q) * w * 16 * g.cell + if (g.ring) off else from);
         return out;
     }
@@ -592,7 +675,7 @@ pub const Field = struct {
     /// Baut die Strukturen mehrerer Kacheln neu; die alten bleiben in `old_accels`.
     pub fn build(f: *Field, tiles: []const *Tile) Error!void {
         const gpa = f.gpa;
-        try f.old.ensureUnusedCapacity(gpa, 2 * tiles.len);
+        try f.old_records.ensureUnusedCapacity(gpa, 2 * tiles.len);
         try f.old_accels.ensureUnusedCapacity(gpa, 2 * tiles.len);
         const counts = try gpa.alloc(u32, 2 * tiles.len);
         defer gpa.free(counts);
@@ -625,12 +708,13 @@ pub const Field = struct {
         for (tiles, 0..) |t, k| {
             for (&t.accel, &t.records, 0..) |*a, *r, side| {
                 if (a.handle != 0) f.old_accels.appendAssumeCapacity(a.*);
-                f.old.appendAssumeCapacity(.{ .of = .records, .range = r.* });
+                f.old_records.appendAssumeCapacity(r.*);
                 a.* = accels[2 * k + side];
                 r.* = .{ .start = at, .len = counts[2 * k + side] };
                 at += counts[2 * k + side];
             }
             t.dirty = false;
+            t.hasty = false;
         }
     }
 
@@ -638,17 +722,35 @@ pub const Field = struct {
     pub fn forget(f: *Field) Error!void {
         for (f.old_accels.items) |*a| f.g.freeAccel(a);
         f.old_accels.clearRetainingCapacity();
-        // je Sorte alle in einem Gang
-        const some = try f.gpa.alloc(Ranges.Range, f.old.items.len);
+        defer f.old_records.clearRetainingCapacity(); // auch nach einem Fehler: lieber verlieren als zweimal zurückgeben
+        try f.records.giveAll(f.gpa, f.old_records.items);
+        // Jedes Zurückgeben geht einmal durch alles Freie: also selten, und dann nicht zu viel zugleich
+        const list = f.old.items[f.old_from..];
+        var n: usize = 0;
+        var end: usize = @min(list.len, 16384);
+        while (n < end) {
+            const mid = (n + end) / 2;
+            if (list[mid].turn < f.kept) n = mid + 1 else end = mid;
+        }
+        if (n == 0 or n < 4096 and system.now() - f.old_at < 200) return;
+        f.old_at = system.now();
+        const some = try f.gpa.alloc(Ranges.Range, n);
         defer f.gpa.free(some);
-        defer f.old.clearRetainingCapacity(); // lieber verlieren als zweimal zurückgeben
-        for ([_]*Ranges{ &f.records, &f.bricks, &f.lists }, [_]Sort{ .records, .bricks, .lists }) |r, of| {
-            var n: usize = 0;
-            for (f.old.items) |x| if (x.of == of and x.range.len != 0) {
-                some[n] = x.range;
-                n += 1;
+        defer {
+            f.old_from += n;
+            if (f.old_from >= f.old.items.len / 2) {
+                f.old.replaceRangeAssumeCapacity(0, f.old_from, &.{});
+                f.old_from = 0;
+            }
+        }
+        // je Sorte alle in einem Gang
+        for ([_]*Ranges{ &f.bricks, &f.lists }, [_]Sort{ .bricks, .lists }) |r, of| {
+            var k: usize = 0;
+            for (list[0..n]) |x| if (x.of == of and x.range.len != 0) {
+                some[k] = x.range;
+                k += 1;
             };
-            try r.giveAll(f.gpa, some[0..n]);
+            try r.giveAll(f.gpa, some[0..k]);
         }
     }
 };
@@ -689,4 +791,88 @@ test "gepackter Abschnitt" {
     unpack(&room, &back);
     try std.testing.expectEqualSlices(u16, &cells, &back);
     try std.testing.expectEqual(0, pack(&parts, &@splat(unseen), &room));
+}
+/// `pack` Zelle für Zelle, zum Vergleich
+fn packPlain(parts: []const u8, cells: *const Section, out: []align(8) u8) usize {
+    var at: usize = 0;
+    var any = false;
+    for (0..3) |side| { // zuletzt das Verborgene
+        var h = Head{};
+        var masks: [64]u64 = undefined;
+        var refs: [64]u16 = undefined;
+        var list: [4096]u16 = undefined;
+        for (0..64) |b| {
+            const from = corner(b);
+            var mask: u64 = 0;
+            const start = h.list;
+            var same = true;
+            for (0..64) |i| {
+                const q = [3]usize{ from[0] * 4 + (i & 3), from[1] * 4 + (i >> 2 & 3), from[2] * 4 + (i >> 4) };
+                const v = cells[q[0] + 16 * (q[1] + 16 * q[2])];
+                const k = v & ~@as(u16, inner);
+                if (k == 0 or v == unseen or (v >= inner) != (side == 2)) continue;
+                if (side < 2 and parts[k] >> @intCast(side) & 1 == 0) continue;
+                mask |= @as(u64, 1) << @intCast(i);
+                list[h.list] = k;
+                same = same and k == list[start];
+                h.list += 1;
+            }
+            if (mask == 0) continue;
+            masks[h.bricks] = mask;
+            refs[h.bricks] = @intCast(if (same) list[start] else 0x8000 | start);
+            if (same) h.list = start;
+            h.bricks += 1;
+            h.mask |= @as(u64, 1) << @intCast(b);
+        }
+        any = any or (side < 2 and h.bricks != 0);
+        put(out, &at, std.mem.asBytes(&h));
+        put(out, &at, std.mem.sliceAsBytes(masks[0..h.bricks]));
+        put(out, &at, std.mem.sliceAsBytes(refs[0..h.bricks]));
+        put(out, &at, std.mem.sliceAsBytes(list[0..h.list]));
+        const end = std.mem.alignForward(usize, at, 8);
+        @memset(out[at..end], 0);
+        at = end;
+    }
+    if (!any) return 0;
+    // Verborgenes: Bausteine, die ganz daraus bestehen, solche mit etwas davon und deren Masken
+    var hidden = [2]u64{ 0, 0 };
+    var masks: [64]u64 = undefined;
+    var n: usize = 0;
+    for (0..64) |b| {
+        const from = corner(b);
+        var mask: u64 = 0;
+        for (0..64) |i| {
+            if (cells[from[0] * 4 + (i & 3) + 16 * (from[1] * 4 + (i >> 2 & 3) + 16 * (from[2] * 4 + (i >> 4)))] == unseen) mask |= @as(u64, 1) << @intCast(i);
+        }
+        if (mask == 0) continue;
+        const all = mask == std.math.maxInt(u64);
+        hidden[@intFromBool(!all)] |= @as(u64, 1) << @intCast(b);
+        if (all) continue;
+        masks[n] = mask;
+        n += 1;
+    }
+    put(out, &at, std.mem.asBytes(&hidden));
+    put(out, &at, std.mem.sliceAsBytes(masks[0..n]));
+    return at;
+}
+test "Packen gleicht dem Vergleich" {
+    var prng = std.Random.DefaultPrng.init(11);
+    const r = prng.random();
+    var parts: [40]u8 = undefined;
+    for (&parts, 0..) |*o, i| o.* = if (i == 0) 0 else r.uintLessThan(u8, 4);
+    var a: [most_bytes]u8 align(8) = undefined;
+    var b: [most_bytes]u8 align(8) = undefined;
+    for (0..600) |round| {
+        var cells: Section = undefined;
+        const kinds: u16 = if (round & 1 == 0) 3 else 40;
+        const rough = round % 5; // von glatten Schichten bis zu reinem Zufall
+        for (&cells, 0..) |*c, i| {
+            const spot = r.uintLessThan(usize, 6) < rough;
+            const k: u16 = if (spot) r.uintLessThan(u16, kinds) else @intCast((i / 256 / 3 + round) % kinds);
+            c.* = if (round % 7 != 0 and i / 256 < round % 16) unseen else if (r.uintLessThan(u8, 30) < round % 4) k | inner else k;
+        }
+        const n = pack(&parts, &cells, &a);
+        try std.testing.expectEqual(packPlain(&parts, &cells, &b), n);
+        try std.testing.expectEqualSlices(u8, b[0..n], a[0..n]);
+    }
 }

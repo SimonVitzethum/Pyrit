@@ -82,6 +82,7 @@ pub const Renderer = struct {
     flashed: u32 = 0, // so viele Bilder ist ein Blitz noch nicht her
     settle: u32 = 0, // so viele Bilder lang lernt der Lichtcache noch schnell um
     fresh: bool = true, // keine brauchbare Historie
+    origin: [2]i64 = .{ 0, 0 }, // so weit ist der Nullpunkt der Szene gerückt, x und z
     scene_changed: bool = false,
     lights_changed: bool = false,
 
@@ -102,7 +103,9 @@ pub const Renderer = struct {
             const y = @max(0, octahedral(low_size, i)[1]);
             p.* = .{ 0.8 - 0.55 * @sqrt(y), 0.82 - 0.37 * @sqrt(y), 0.98 - 0.02 * @sqrt(y), 1 };
         }
-        try r.setSky(low_size, &plain);
+        var ready: [2 * low_size * low_size][4]f16 = undefined;
+        packSky(low_size, &plain, &ready);
+        try r.setSky(low_size, &ready);
         try r.resize(width, height);
         return r;
     }
@@ -162,29 +165,34 @@ pub const Renderer = struct {
 
     /// Umgebung als oktaedrische Karte, oben in der Mitte; Alpha = Anteil der
     /// Sonnenscheibe, der durchkommt. Streulicht liest eine gemittelte Fassung.
-    pub fn setSky(r: *Renderer, size: u32, map: []const [4]f32) !void {
+    /// Fertig umgerechnete Umgebung: erst die kleine Fassung, dann die ganze
+    pub fn skyBytes(size: u32) usize {
+        return (low_size * low_size + @as(usize, size) * size) * @sizeOf([4]f16);
+    }
+    /// Reine Rechenarbeit, in jedem Faden erlaubt
+    pub fn packSky(size: u32, map: []const [4]f32, out: []align(1) [4]f16) void {
         const k = size / low_size;
-        var low: [low_size * low_size][4]f16 = undefined;
-        for (&low, 0..) |*p, i| {
+        for (out[0 .. low_size * low_size], 0..) |*p, i| {
             var sum: @Vector(4, f32) = @splat(0);
             for (0..k) |y| for (map[(i / low_size * k + y) * size + i % low_size * k ..][0..k]) |x| {
                 sum += x;
             };
             p.* = toHalf(sum / @as(@Vector(4, f32), @splat(@floatFromInt(k * k))));
         }
-        var full = try r.g.alloc(map.len * 8);
-        errdefer r.g.free(&full);
-        var row: [256][4]f16 = undefined;
-        var at: usize = 0;
-        while (at < map.len) : (at += row.len) {
-            const n = @min(row.len, map.len - at);
-            for (row[0..n], map[at..][0..n]) |*q, x| q.* = toHalf(x);
-            try r.g.write(full + at * 8, std.mem.sliceAsBytes(row[0..n]));
+        for (out[low_size * low_size ..][0..map.len], map) |*q, x| q.* = toHalf(x);
+    }
+    pub fn setSky(r: *Renderer, size: u32, ready: []align(1) const [4]f16) !void {
+        const low = ready[0 .. low_size * low_size];
+        const map = ready[low.len..];
+        if (r.sky_low == 0) r.sky_low = try r.g.alloc(low.len * 8);
+        // Bei gleicher Größe dient der vorige Himmel wieder: anlegen und freigeben hielte das Bild auf
+        if (r.sky == 0 or r.params.sky_size != size) {
+            const full = try r.g.alloc(map.len * 8);
+            r.g.free(&r.sky);
+            r.sky = full;
         }
-        if (r.sky_low == 0) r.sky_low = try r.g.alloc(@sizeOf(@TypeOf(low)));
-        try r.g.write(r.sky_low, std.mem.sliceAsBytes(&low));
-        r.g.free(&r.sky);
-        r.sky = full;
+        try r.g.write(r.sky, std.mem.sliceAsBytes(map));
+        try r.g.write(r.sky_low, std.mem.sliceAsBytes(low));
         r.params.sky_size = size;
         r.sky_fresh = true;
         const top = low_size / 2 * low_size + low_size / 2;
@@ -208,6 +216,18 @@ pub const Renderer = struct {
         return .{ x / l, y / l, z / l };
     }
 
+    /// Der Nullpunkt der Szene ist um `by` weitergerückt (`World.moveOrigin`)
+    pub fn moveOrigin(r: *Renderer, by: [3]i32) void {
+        const p = &r.params;
+        for (0..3) |a| p.eye[a] -= @floatFromInt(by[a]);
+        r.origin[0] += by[0];
+        r.origin[1] += by[2];
+        p.moved = 0;
+        for (r.origin, &p.wave, 0..) |o, *x, k| {
+            p.moved |= @as(u32, @as(u16, @bitCast(@as(i16, @truncate(@divFloor(o, @import("world.zig").origin_step)))))) << @intCast(16 * k);
+            x.* = @floatCast(@mod(@as(f64, @floatFromInt(o)), 200 * std.math.pi));
+        }
+    }
     fn setCamera(r: *Renderer, c: *const Camera) !void {
         const p = &r.params;
         const f: V3 = c.forward;

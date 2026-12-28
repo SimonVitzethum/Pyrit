@@ -65,6 +65,7 @@ fn mismatch(cam: p.Camera) f64 {
 pub fn main() !void {
     if (std.c.getenv("NUR")) |_| { // schneller Durchlauf für die Arbeit an Glas und Teilchen
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "feld")) return fieldShapes();
+        if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "wandern")) return fieldWanders();
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "ueber")) return overlapping();
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "raeumen")) return tidying();
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "wind")) return wind();
@@ -95,6 +96,7 @@ pub fn main() !void {
 
     try field();
     try fieldShapes();
+    try fieldWanders();
     try beside();
     try wind();
     try effects();
@@ -347,6 +349,106 @@ fn field() !void {
     report("Feld wie Netz", off[1][0] < 0.003 and there > 0.3, "höchstens {d:.3} % der Pixel verschieden, {d:.0} % belegt", .{ off[1][0] * 100, there * 100 });
     report("Feld nach Änderung", off[1][2] < 0.003, "höchstens {d:.3} % der Pixel verschieden", .{off[1][2] * 100});
     report("Feld mit Dreiecken davor", off[2][1] < 0.003 and off[2][2] < 0.003 and off[2][3] < 0.003, "höchstens {d:.3} %, gleich nach großer Änderung {d:.3} %, später {d:.3} %", .{ off[2][1] * 100, off[2][2] * 100, off[2][3] * 100 });
+}
+
+fn clock() f64 {
+    var t: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &t);
+    return @as(f64, @floatFromInt(t.sec)) * 1e3 + @as(f64, @floatFromInt(t.nsec)) / 1e6;
+}
+/// Das Feld wandert mit der Kamera, und der Nullpunkt rückt nach: im Bild darf davon nichts zu sehen sein
+fn fieldWanders() !void {
+    const gpa = std.heap.c_allocator;
+    const n = w * h * 3;
+    const got = try gpa.alloc(f32, 9 * n);
+    defer gpa.free(got);
+    const wide = 32; // Abschnitte je Seite
+    var took: f64 = 0;
+    for (0..3) |mode| { // 2: noch einmal wie 0, so viel ändert allein der Zufall
+        var kept = std.heap.ArenaAllocator.init(gpa);
+        defer kept.deinit();
+        var c: ?*p.Context = null;
+        ok(p.pyr_create(&.{ .cells = .{ 128, 32, 128 }, .width = w, .height = h }, &c));
+        ctx = c.?;
+        defer p.pyr_destroy(ctx);
+        ok(p.pyr_set_sun(ctx, &.{ 0.4, 0.8, 0.3 }, &.{ 3, 3, 3 }));
+        ok(p.pyr_set_environment(ctx, 64, &@as([64 * 64][4]f32, @splat(@splat(0.5)))));
+        var kinds: [3]u32 = undefined;
+        for (1..4) |i| {
+            ok(p.pyr_set_material(ctx, @intCast(i), &.{ .color = .{ 0.9 / @as(f32, @floatFromInt(i)), 0.6, 0.2 * @as(f32, @floatFromInt(i)) }, .kind = if (i == 3) 1 else 0 }));
+        }
+        for (&kinds, 1..) |*k, i| {
+            ok(p.pyr_create_cell(ctx, &@as([4096]u16, @splat(@intCast(i))), k));
+        }
+        ok(p.pyr_open_field(ctx, &.{ -256, 0, -256 }, &.{ wide * 16, 32, wide * 16 }, &kinds, 3));
+        const parts: [4]u8 = .{ 1, 1, 1, 2 };
+        // Abschnitt der Welt (x, z) an seine Stelle im Feld; `from`: wo es beginnt
+        const put = struct {
+            fn f(room: std.mem.Allocator, list: []const u8, x: i32, z: i32, from: i32) !void {
+                var v: p.Section = @splat(0);
+                for (&v, 0..) |*m, q| {
+                    const a: i32 = x * 16 + @as(i32, @intCast(q & 15));
+                    const b: i32 = z * 16 + @as(i32, @intCast(q >> 8));
+                    const y: i32 = @intCast(q >> 4 & 15);
+                    const top = 6 + @as(i32, @intFromFloat(5 * @sin(@as(f32, @floatFromInt(a)) * 0.17) * @cos(@as(f32, @floatFromInt(b)) * 0.13)));
+                    m.* = if (y <= top) 1 + @as(u16, @intCast((a ^ b) >> 2 & 1)) else if (y < 5) 3 else 0;
+                }
+                const to = try room.alignedAlloc(u8, .@"8", p.section_bytes);
+                _ = p.pyr_pack_section(list.ptr, 4, &v, to.ptr);
+                ok(p.pyr_set_sections(ctx, &.{.{ @intCast(x - from), 0, @intCast(z + 16) }}, &.{to.ptr}, 1, 0));
+            }
+        }.f;
+        for (0..wide * wide) |i| try put(kept.allocator(), &parts, @as(i32, @intCast(i % wide)) - 16, @as(i32, @intCast(i / wide)) - 16, -16);
+        ok(p.pyr_commit(ctx, null));
+        var zero = [2]f32{ 0, 0 };
+        for (0..46) |i| {
+            if (mode != 1 and i == 20) { // dieselbe Unruhe, nur ohne zu wandern
+                for (0..8 * wide) |k| try put(kept.allocator(), &parts, 8 + @as(i32, @intCast(k % 8)), @as(i32, @intCast(k / 8)) - 16, -16);
+                ok(p.pyr_commit(ctx, null));
+            }
+            if (mode == 1 and i == 20) {
+                // hinten fallen 8 Reihen weg, vorn kommen 8 dazu
+                for (0..8 * wide) |k| ok(p.pyr_set_sections(ctx, &.{.{ @intCast(k % 8), 0, @intCast(k / 8) }}, &.{null}, 1, 0));
+                ok(p.pyr_slide_field(ctx, &.{ -128, 0, -256 }));
+                for (0..8 * wide) |k| try put(kept.allocator(), &parts, 16 + @as(i32, @intCast(k % 8)), @as(i32, @intCast(k / 8)) - 16, -8);
+                ok(p.pyr_commit(ctx, null));
+            }
+            if (mode == 1 and i == 30) {
+                const start = clock();
+                ok(p.pyr_move_origin(ctx, &.{ 1024, 0, -3072 }));
+                took = clock() - start;
+                zero = .{ 1024, -3072 };
+            }
+            if (mode == 1 and i == 40) {
+                ok(p.pyr_move_origin(ctx, &.{ -2048, 0, 1024 }));
+                zero = .{ -1024, -2048 };
+            }
+            const x = 20 + 0.2 * @as(f32, @floatFromInt(i));
+            const cam = look(.{ x - zero[0], 20, 3 - zero[1] }, .{ x + 3 - zero[0], 9, 8 - zero[1] });
+            var done: c_int = 0;
+            while (done == 0) ok(p.pyr_follow(ctx, &cam.eye, 20, &done));
+            ok(p.pyr_render(ctx, &cam, &.{ .glow = 0, .time = 3 }, null));
+            const shot: usize = switch (i) {
+                29 => 0,
+                30 => 1,
+                41 => 2,
+                else => continue,
+            };
+            ok(p.pyr_read_light(ctx, 0, got[(3 * mode + shot) * n ..].ptr, n));
+        }
+    }
+    var off: [6]f64 = @splat(0);
+    for (&off, 0..) |*o, shot| {
+        var sum: f64 = 0;
+        for (got[shot % 3 * n ..][0..n], got[(3 + shot) * n ..][0..n]) |a, b| {
+            o.* += @abs(a - b);
+            sum += a;
+        }
+        o.* /= sum;
+    }
+    // Mit dem Nullpunkt runden Koordinaten anders: auf Wänden kippt dann hier und da eine Zelle des Lichtcaches
+    const fine = off[0] < 1.15 * off[3] + 0.002 and @max(off[1], off[2]) < 0.02;
+    report("Feld wandert, Nullpunkt rückt", fine, "{d:.2}, {d:.2}, {d:.2} % verschieden, ohne {d:.2}, {d:.2}, {d:.2} %, {d:.1} ms", .{ 100 * off[0], 100 * off[1], 100 * off[2], 100 * off[3], 100 * off[4], 100 * off[5], took });
 }
 
 /// Schräges und Rundes im Feld: dasselbe Bild wie aus Dreiecken, ohne Stufen

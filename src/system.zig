@@ -17,6 +17,7 @@ const w = struct {
     extern "kernel32" fn WakeAllConditionVariable(*?*anyopaque) callconv(.winapi) void;
     extern "kernel32" fn LoadLibraryExW([*:0]const u16, ?Handle, u32) callconv(.winapi) ?Handle;
     extern "kernel32" fn GetProcAddress(Handle, [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn Sleep(c_uint) callconv(.winapi) void;
     extern "kernel32" fn FreeLibrary(Handle) callconv(.winapi) c_int;
     extern "kernel32" fn GlobalMemoryStatusEx(*Status) callconv(.winapi) c_int;
     extern "advapi32" fn RegGetValueW(usize, [*:0]const u16, [*:0]const u16, u32, ?*u32, ?*anyopaque, *u32) callconv(.winapi) c_long;
@@ -35,6 +36,12 @@ pub fn now() f64 {
     var t: c.timespec = undefined;
     _ = c.clock_gettime(.MONOTONIC, &t);
     return @as(f64, @floatFromInt(t.sec)) * 1e3 + @as(f64, @floatFromInt(t.nsec)) * 1e-6;
+}
+
+pub fn sleep(ms: f64) void {
+    if (windows) return w.Sleep(@intFromFloat(@max(1, @ceil(ms))));
+    const t = c.timespec{ .sec = @intFromFloat(@floor(ms / 1e3)), .nsec = @intFromFloat(@mod(ms, 1e3) * 1e6) };
+    _ = c.nanosleep(&t, null);
 }
 
 pub const Mutex = struct {
