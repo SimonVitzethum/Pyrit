@@ -1551,7 +1551,9 @@ pub const World = struct {
         t.near = !on;
         if (t.slots.len == 0) return;
         for (w.instances.items[t.slots.start..][0..2], t.accel, 0..) |*x, a, side| x.visibilityMask = if (!on or a.handle == 0) 0 else mask_of[side];
-        try w.instances_dirty.append(w.gpa, t.slots);
+        // erst mit dem Nächsten, das ganz zu sehen ist: eine Änderung mitten im Flug zeigt noch nicht, was
+        // an die Stelle der Kachel tritt
+        try w.later_instances.append(w.gpa, t.slots);
     }
     pub fn setField(w: *World, at: []const [3]u32, packs: []const ?[*]const u8, unseen: bool) Error!void {
         const f = if (w.field) |*f| f else return invalid("es gibt kein Feld", .{});
@@ -1780,7 +1782,8 @@ pub const World = struct {
         }
         return true;
     }
-    fn buildField(w: *World, later: bool) Error!void {
+    /// `partly`: Ringe warten, bis wieder alles zu sehen ist
+    fn buildField(w: *World, later: bool, partly: bool) Error!void {
         const f = if (w.field) |*f| f else return;
         if (!f.changed) return;
         var rest = false;
@@ -1792,7 +1795,7 @@ pub const World = struct {
             const g = if (k == 0) &f.base else &f.rings.items[k - 1];
             for (g.tiles, 0..) |*t, i| {
                 if (!t.dirty) continue;
-                if (later and t.near and t.slots.len != 0) { // nicht zu sehen: das hat Zeit
+                if (partly and k != 0 or later and t.near and t.slots.len != 0) { // nicht zu sehen: das hat Zeit
                     rest = true;
                     continue;
                 }
@@ -1957,7 +1960,7 @@ pub const World = struct {
         if (!partly) try w.takeLater();
         if (w.following) w.near_shown = now();
         try w.coverField(partly);
-        try w.buildField(direct);
+        try w.buildField(direct, partly);
         if (w.instances_dirty.items.len != 0 or w.stale or !w.ready) {
             const refit = partly or w.scene.handle != 0 and w.slots.end <= w.built and w.stray < stray_limit;
             if (ms != null and w.ready and w.live != 0 and !refit) {
@@ -1982,7 +1985,8 @@ pub const World = struct {
             // Zellen von dort kann das Geänderte schon benutzen, Abschnitte nicht
             for (w.later_nodes.items) |k| if (k > w.sections.len) try w.uploadNode(k);
             w.nodes_dirty.clearRetainingCapacity();
-            if (w.field) |*f| try f.forget();
+            // wartet ein Ring, zeigt er noch, was darin schon abgelöst ist
+            if (w.field) |*f| if (!f.changed) try f.forget();
             w.tally(&out);
             return out;
         }
