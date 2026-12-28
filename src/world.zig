@@ -1412,20 +1412,20 @@ pub const World = struct {
     pub fn openField(w: *World, origin: [3]i32, size: [3]u32, cells: []const u32) Error!void {
         if (w.field != null) return invalid("es gibt schon ein Feld", .{});
         if (cells.len > fieldm.most_kinds) return invalid("mehr als {d} Arten von Zellen im Feld", .{fieldm.most_kinds});
-        var f = fieldm.Field{ .gpa = w.gpa, .g = w.g, .origin = origin, .size = undefined, .tiles_size = undefined, .tiles = &.{} };
+        var f = fieldm.Field{ .gpa = w.gpa, .g = w.g, .origin = origin, .size = undefined };
         errdefer f.deinit();
         var n: usize = 1;
         for (origin, size, &f.size) |o, s, *a| {
             if (@mod(o, 16) != 0 or s == 0 or s % 16 != 0 or s > 1 << 18 or @abs(o) > 1 << 22) return invalid("Feld liegt nicht auf ganzen Abschnitten oder ist zu groß", .{});
             a.* = s / 16;
         }
-        for (f.size, fieldm.wide, &f.tiles_size) |a, k, *b| {
+        for (f.size, fieldm.wide, &f.base.count) |a, k, *b| {
             b.* = (a + k - 1) / k;
             n *= b.*;
         }
         if (n > 1 << 20) return invalid("Feld ist zu groß", .{});
-        f.tiles = try w.gpa.alloc(fieldm.Tile, n);
-        @memset(f.tiles, .{});
+        f.base.tiles = try w.gpa.alloc(fieldm.Tile, n);
+        @memset(f.base.tiles, .{});
         const kinds = try w.gpa.alloc(fieldm.Kind, cells.len + 1);
         defer w.gpa.free(kinds);
         kinds[0] = .{};
@@ -1511,9 +1511,56 @@ pub const World = struct {
         }
         return out;
     }
+    /// Ein weiteres Raster mit Zellen von `cell` Einheiten, das um das Feld oder über ihm liegt
+    pub fn openRing(w: *World, size: u32, tile: u32, tiles: u32) Error!u32 {
+        const f = if (w.field) |*f| f else return invalid("es gibt kein Feld", .{});
+        if (size == 0 or size > 1 << 12 or tile == 0 or tile > 16 or tiles == 0 or tiles > 512) return invalid("Ring: Zelle, Kachel oder Zahl der Kacheln geht nicht", .{});
+        const list = try w.gpa.alloc(fieldm.Tile, tiles * tiles);
+        errdefer w.gpa.free(list);
+        @memset(list, .{});
+        try f.rings.append(w.gpa, .{ .tiles = list, .count = .{ tiles, 1, tiles }, .wide = .{ tile, 32, tile }, .cell = size, .ring = true });
+        return @intCast(f.rings.items.len - 1);
+    }
+    fn ringOf(w: *World, ring: u32) Error!*fieldm.Grid {
+        const f = if (w.field) |*f| f else return invalid("es gibt kein Feld", .{});
+        return if (ring < f.rings.items.len) &f.rings.items[ring] else invalid("es gibt keinen Ring {d}", .{ring});
+    }
+    pub fn setRing(w: *World, ring: u32, at: []const [3]i32, packs: []const ?[*]const u8) Error!void {
+        const g = try w.ringOf(ring);
+        for (at) |q| if (q[1] < 0 or q[1] >= g.wide[1]) return invalid("Abschnitt {any} liegt über oder unter dem Ring", .{q});
+        try w.field.?.set(g, at, packs);
+    }
+    /// Wo in der Szene der Punkt liegt, ab dem die Stellen aller Ringe zählen
+    pub fn placeRings(w: *World, to: [3]i64) Error!void {
+        const f = if (w.field) |*f| f else return invalid("es gibt kein Feld", .{});
+        if (std.mem.eql(i64, &f.shift, &to)) return;
+        f.shift = to;
+        for (f.rings.items) |*g| for (g.tiles, 0..) |*t, i| if (t.slots.len != 0) {
+            const at = f.tileAt(g, i);
+            for (w.instances.items[t.slots.start..][0..t.slots.len]) |*x| for (0..3) |a| {
+                x.transform[4 * a + 3] = at[a];
+            };
+            try w.instances_dirty.append(w.gpa, t.slots);
+        };
+    }
+    /// Zeigt oder verbirgt eine Kachel; ihr Inhalt bleibt
+    pub fn showRing(w: *World, ring: u32, tile: [2]i32, on: bool) Error!void {
+        const g = try w.ringOf(ring);
+        const t = &g.tiles[g.tileOf(.{ tile[0] * @as(i32, @intCast(g.wide[0])), 0, tile[1] * @as(i32, @intCast(g.wide[2])) })];
+        if (t.near == !on) return;
+        t.near = !on;
+        if (t.slots.len == 0) return;
+        for (w.instances.items[t.slots.start..][0..2], t.accel, 0..) |*x, a, side| x.visibilityMask = if (!on or a.handle == 0) 0 else mask_of[side];
+        try w.instances_dirty.append(w.gpa, t.slots);
+    }
     pub fn setField(w: *World, at: []const [3]u32, packs: []const ?[*]const u8, unseen: bool) Error!void {
         const f = if (w.field) |*f| f else return invalid("es gibt kein Feld", .{});
-        try f.set(at, packs);
+        const signed = try w.gpa.alloc([3]i32, at.len);
+        defer w.gpa.free(signed);
+        for (signed, at) |*o, q| {
+            for (o, q) |*a, b| a.* = std.math.cast(i32, b) orelse return invalid("Abschnitt {any} liegt außerhalb des Felds", .{q});
+        }
+        try f.set(&f.base, signed, packs);
         // was davon im Ausschnitt liegt, auch dort
         w.quiet = unseen;
         // Wenige Abschnitte bekommen ihr Netz sofort. Bei vielen zeigt das Feld das Neue, und die
@@ -1703,8 +1750,8 @@ pub const World = struct {
         const f = if (w.field) |*f| f else return;
         if (!w.following and !w.covered) return;
         w.covered = w.following;
-        const s = f.tiles_size;
-        for (f.tiles, 0..) |*t, i| {
+        const s = f.base.count;
+        for (f.base.tiles, 0..) |*t, i| {
             const near = w.following and w.isNear(f, .{ i % s[0], i / s[0] % s[1], i / s[0] / s[1] });
             if (near == t.near or partly and near) continue;
             t.near = near;
@@ -1737,25 +1784,34 @@ pub const World = struct {
         const f = if (w.field) |*f| f else return;
         if (!f.changed) return;
         var rest = false;
-        var list: std.ArrayList(u32) = .empty;
+        var list: std.ArrayList(*fieldm.Tile) = .empty;
         defer list.deinit(w.gpa);
-        for (f.tiles, 0..) |*t, i| {
-            if (!t.dirty) continue;
-            if (later and t.near and t.slots.len != 0) { // nicht zu sehen: das hat Zeit
-                rest = true;
-                continue;
+        var ends: std.ArrayList(usize) = .empty; // bis wohin die Kacheln jedes Rasters gehen
+        defer ends.deinit(w.gpa);
+        for (0..f.rings.items.len + 1) |k| {
+            const g = if (k == 0) &f.base else &f.rings.items[k - 1];
+            for (g.tiles, 0..) |*t, i| {
+                if (!t.dirty) continue;
+                if (later and t.near and t.slots.len != 0) { // nicht zu sehen: das hat Zeit
+                    rest = true;
+                    continue;
+                }
+                try list.append(w.gpa, t);
+                if (t.slots.len != 0) continue;
+                t.slots = try w.takeSlots(2, f.tileAt(g, i));
+                w.live += 2;
             }
-            try list.append(w.gpa, @intCast(i));
-            if (t.slots.len != 0) continue;
-            t.slots = try w.takeSlots(2, f.tileAt(i));
-            w.live += 2;
+            try ends.append(w.gpa, list.items.len);
         }
         try f.build(list.items);
-        for (list.items) |i| {
-            const t = &f.tiles[i];
-            const at = f.tileAt(i);
+        var k: usize = 0;
+        for (list.items, 0..) |t, n| {
+            while (ends.items[k] <= n) k += 1;
+            const g = if (k == 0) &f.base else &f.rings.items[k - 1];
+            const at = f.tileAt(g, (@intFromPtr(t) - @intFromPtr(g.tiles.ptr)) / @sizeOf(fieldm.Tile));
             for (w.instances.items[t.slots.start..][0..2], t.accel, t.records, 0..) |*x, a, r, side| {
                 x.* = w.hidden(at);
+                for ([_]usize{ 0, 5, 10 }) |d| x.transform[d] = @floatFromInt(g.cell);
                 if (a.handle == 0) continue;
                 x.instanceId = r.start | @as(u32, @intCast(side)) << 27;
                 x.sbtOffset = gpu.hit_field;

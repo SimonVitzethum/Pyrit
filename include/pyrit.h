@@ -211,6 +211,17 @@ void pyr_unpack_section(const void *section, uint16_t cells[4096]);
  * stays yours and must stay readable until it is replaced. hidden: only what nobody can see changes,
  * so nothing is in a hurry. Visible after a commit. */
 int pyr_set_sections(PyrContext *ctx, const uint32_t (*at)[3], const void *const *packs, uint32_t count, int hidden);
+/* Rings: more grids around the field for what is further away than it reaches, with cells `cell` units
+ * wide that name the same numbers. A ring has tiles x tiles tiles of tile x 32 x tile sections of 16^3 cells.
+ * Places of sections and tiles count from a fixed point of the world, in sections or tiles of that ring, and may be
+ * negative; a tile takes the seat of the one `tiles` further on, which has to be emptied first. So a
+ * ring follows the camera while everything that stays is left alone. pyr_place_rings tells where in
+ * the scene that point lies (0 at first), pyr_show_ring_tile hides a tile without forgetting it. What
+ * overlaps is visible together. Take cells no larger than a pixel where they begin (pyr_detail_distance). */
+int pyr_open_ring(PyrContext *ctx, uint32_t cell, uint32_t tile, uint32_t tiles, uint32_t *ring);
+int pyr_set_ring_sections(PyrContext *ctx, uint32_t ring, const int32_t (*at)[3], const void *const *packs, uint32_t count);
+int pyr_show_ring_tile(PyrContext *ctx, uint32_t ring, const int32_t tile[2], int on);
+int pyr_place_rings(PyrContext *ctx, const int64_t to[3]);
 /* Keeps the window around eye, for about ms milliseconds per call: there the field exists as
  * triangles, too, which RT cores hit without a program. It changes the time a picture takes, not what
  * it shows. The window then belongs to this function. done (may be NULL): 1 when nothing is left. */

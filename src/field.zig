@@ -261,15 +261,57 @@ pub const Tile = struct {
     accel: [2]gpu.Accel = .{ .{}, .{} },
     records: [2]Ranges.Range = .{ .{}, .{} },
     slots: Ranges.Range = .{},
+    place: [3]i32 = @splat(0), // nur in Ringen: welche Kachel der Welt hier gerade liegt
 };
+
+/// Kacheln eines Rasters. In einem Ring sind die Zellen `cell` Einheiten breit und die Stellen zählen
+/// ab einem festen Punkt der Welt; seine Kacheln belegen ihren Platz reihum, so wandert er mit der
+/// Kamera, ohne dass sich etwas bewegt, das bleibt.
+pub const Grid = struct {
+    tiles: []Tile = &.{},
+    count: [3]u32 = @splat(0), // Kacheln
+    wide: [3]u32 = wide, // Abschnitte je Kachel, höchstens 64 und zusammen `most_sections`
+    cell: u32 = 1,
+    ring: bool = false,
+
+    pub fn tileOf(g: *const Grid, q: [3]i32) usize {
+        var i: usize = 0;
+        var k: usize = 1;
+        for (q, g.wide, g.count) |a, w, n| {
+            i += k * @as(usize, @intCast(@mod(@divFloor(a, @as(i32, @intCast(w))), @as(i32, @intCast(n)))));
+            k *= n;
+        }
+        return i;
+    }
+    fn keyOf(g: *const Grid, q: [3]i32) u32 {
+        const r = g.within(q);
+        return r[0] * 2 | r[1] * 2 << 7 | r[2] * 2 << 14;
+    }
+    fn within(g: *const Grid, q: [3]i32) [3]u32 {
+        var r: [3]u32 = undefined;
+        for (&r, q, g.wide) |*o, a, w| o.* = @intCast(@mod(a, @as(i32, @intCast(w))));
+        return r;
+    }
+    fn placeOf(g: *const Grid, q: [3]i32) [3]i32 {
+        var r: [3]i32 = undefined;
+        for (&r, q, g.wide) |*o, a, w| o.* = @divFloor(a, @as(i32, @intCast(w)));
+        return r;
+    }
+    /// Laufende Nummer des Abschnitts in seiner Kachel, aus `keyOf` oder dem Ort eines Eintrags
+    fn seat(g: *const Grid, key: u32) usize {
+        return (key >> 1 & 63) + g.wide[0] * ((key >> 8 & 63) + g.wide[1] * (key >> 15 & 63));
+    }
+};
+pub const most_sections = 16 * 32 * 16;
 
 pub const Field = struct {
     gpa: Allocator,
     g: *Gpu,
     origin: [3]i32, // erste Zelle, Vielfache von 16
     size: [3]u32, // in Abschnitten
-    tiles_size: [3]u32,
-    tiles: []Tile,
+    base: Grid = .{},
+    rings: std.ArrayList(Grid) = .empty,
+    shift: [3]i64 = @splat(0), // wo in der Szene der Punkt liegt, ab dem Ringe zählen
     handles: []u32 = &.{}, // Zellen nach ihrer Nummer im Feld
     filler: u32 = 0, // steht im Ausschnitt für Verborgenes
     numbers: std.ArrayList([2]u32) = .empty, // Nummern der Zellen in `World.nodes` und ihre DAG-Knoten
@@ -287,19 +329,15 @@ pub const Field = struct {
     exact_end: gpu.Ptr = 0,
     exact_left: usize = 0, // Platz am Ende des letzten Blocks
     /// Abgelöst, aber bis zum Umschalten noch zu sehen
-    old: std.ArrayList(struct { of: enum { records, bricks, lists }, range: Ranges.Range }) = .empty,
+    old: std.ArrayList(struct { of: Sort, range: Ranges.Range }) = .empty,
     old_accels: std.ArrayList(gpu.Accel) = .empty,
     sections: usize = 0,
     changed: bool = false,
 
     pub fn deinit(f: *Field) void {
-        for (f.tiles) |*t| {
-            t.packs.deinit(f.gpa);
-            for (&t.accel, &t.rows) |*a, *r| {
-                f.g.freeAccel(a);
-                r.deinit(f.gpa);
-            }
-        }
+        f.freeTiles(f.base.tiles);
+        for (f.rings.items) |g| f.freeTiles(g.tiles);
+        f.rings.deinit(f.gpa);
         f.gpa.free(f.handles);
         for (f.old_accels.items) |*a| f.g.freeAccel(a);
         for ([_]*gpu.Growing{ &f.records_gpu, &f.masks_gpu, &f.refs_gpu, &f.lists_gpu }) |b| b.deinit(f.g);
@@ -312,8 +350,17 @@ pub const Field = struct {
         f.numbers.deinit(f.gpa);
         f.old.deinit(f.gpa);
         f.old_accels.deinit(f.gpa);
-        f.gpa.free(f.tiles);
         f.* = undefined;
+    }
+    fn freeTiles(f: *Field, tiles: []Tile) void {
+        for (tiles) |*t| {
+            t.packs.deinit(f.gpa);
+            for (&t.accel, &t.rows) |*a, *r| {
+                f.g.freeAccel(a);
+                r.deinit(f.gpa);
+            }
+        }
+        f.gpa.free(tiles);
     }
 
     /// Legt die echten Flächen einer Zelle auf die GPU, jede nur einmal
@@ -347,14 +394,25 @@ pub const Field = struct {
 
     /// Ersetzt Abschnitte; `at` in Abschnitten ab dem Anfang des Felds. Was neu ist, liegt danach
     /// schon auf der GPU, zu sehen ist es erst nach `World.commit`.
-    pub fn set(f: *Field, at: []const [3]u32, packs: []const ?[*]const u8) Error!void {
+    pub fn set(f: *Field, g: *Grid, at: []const [3]i32, packs: []const ?[*]const u8) Error!void {
         const gpa = f.gpa;
         var sum = [2]u32{ 0, 0 };
         for (at, packs) |q, x| {
-            for (q, f.size) |a, b| if (a >= b) {
+            for (q, f.size) |a, b| if (!g.ring and (a < 0 or a >= b)) {
                 gpu.setMessage("Abschnitt {any} liegt außerhalb des Felds", .{q});
                 return error.Invalid;
             };
+            if (g.ring) {
+                const t = &g.tiles[g.tileOf(q)];
+                const here = g.placeOf(q);
+                if (!std.mem.eql(i32, &t.place, &here)) {
+                    if (x != null and t.packs.count() != 0) {
+                        gpu.setMessage("Abschnitt {any}: dort liegt noch eine andere Kachel des Rings", .{q});
+                        return error.Invalid;
+                    }
+                    if (x != null) t.place = here;
+                }
+            }
             var p: usize = 0;
             if (x) |d| for (0..2) |_| {
                 const h = half(d, &p);
@@ -376,27 +434,48 @@ pub const Field = struct {
         try f.refs_gpu.grow(f.g, @as(usize, f.bricks.end) * 2);
         try f.lists_gpu.grow(f.g, @as(usize, f.lists.end) * 2);
         try f.old.ensureUnusedCapacity(gpa, 32 * at.len);
-        const counts = try gpa.alloc(u32, f.tiles.len);
+        const counts = try gpa.alloc(u32, g.tiles.len);
         defer gpa.free(counts);
         @memset(counts, 0);
-        for (at) |q| counts[f.tileOf(q)] += 1;
-        for (f.tiles, counts) |*t, n| if (n != 0) {
+        for (at) |q| counts[g.tileOf(q)] += 1;
+        for (g.tiles, counts) |*t, n| if (n != 0) {
             try t.packs.ensureUnusedCapacity(gpa, n);
             for (&t.rows) |*r| try r.ensureUnusedCapacity(gpa, 8 * n);
         };
+        // nach Kacheln geordnet: `order[starts[i]..][0..counts[i]]` gehört zu Kachel i
+        const starts = try gpa.alloc(u32, g.tiles.len);
+        defer gpa.free(starts);
+        var sum_: u32 = 0;
+        for (starts, counts) |*a, n| {
+            a.* = sum_;
+            sum_ += n;
+        }
+        const order = try gpa.alloc(u32, at.len);
+        defer gpa.free(order);
+        for (at, 0..) |q, k| {
+            const i = g.tileOf(q);
+            order[starts[i]] = @intCast(k);
+            starts[i] += 1;
+        }
         const before = try gpa.alloc(Before, at.len);
         defer gpa.free(before);
         @memset(before, .later);
         // Das Alte räumt ein einziger Gang je Kachel ab: so kostet eine große Änderung kaum mehr als eine kleine
-        for (f.tiles, counts, 0..) |*t, n, i| {
+        for (g.tiles, counts, 0..) |*t, n, i| {
             if (n == 0) continue;
-            var gone = std.StaticBitSet(tile_sections).empty;
-            var had = std.StaticBitSet(tile_sections).empty;
-            for (at) |q| if (f.tileOf(q) == i and t.packs.contains(keyOf(q))) gone.set(seat(keyOf(q)));
+            var gone = std.StaticBitSet(most_sections).empty;
+            var had = std.StaticBitSet(most_sections).empty;
+            const mine = order[starts[i] - n ..][0..n];
+            for (mine) |k| {
+                const q = at[k];
+                // eine andere Kachel des Rings an demselben Platz geht das nichts an
+                if (g.ring and !std.mem.eql(i32, &t.place, &g.placeOf(q))) continue;
+                if (t.packs.contains(g.keyOf(q))) gone.set(g.seat(g.keyOf(q)));
+            }
             if (gone.count() != 0) for (&t.rows) |*rows| {
                 var k: usize = 0;
                 while (k < rows.len) {
-                    const s = seat(rows.items(.record)[k].at);
+                    const s = g.seat(rows.items(.record)[k].at);
                     if (!gone.isSet(s)) {
                         k += 1;
                         continue;
@@ -405,19 +484,22 @@ pub const Field = struct {
                     had.set(s);
                 }
             };
-            for (at, before) |q, *x| if (f.tileOf(q) == i) {
-                const s = seat(keyOf(q));
-                x.* = if (had.isSet(s)) .shown else if (gone.isSet(s) or !t.packs.contains(keyOf(q))) .empty else .later;
+            for (mine) |j| {
+                const q = at[j];
+                const s = g.seat(g.keyOf(q));
+                before[j] = if (had.isSet(s)) .shown else if (gone.isSet(s) or !t.packs.contains(g.keyOf(q))) .empty else .later;
                 had.unset(s); // kommt derselbe noch einmal, liegt er schon neu da
                 gone.unset(s);
-            };
+            }
         }
 
         var b: u32 = 0;
         var l: u32 = 0;
         for (at, packs, before) |q, x, was| {
-            const t = &f.tiles[f.tileOf(q)];
-            const key = keyOf(q);
+            const t = &g.tiles[g.tileOf(q)];
+            if (g.ring and !std.mem.eql(i32, &t.place, &g.placeOf(q))) continue; // schon längst nicht mehr da
+            const key = g.keyOf(q);
+            const spot = g.within(q);
             t.dirty = true;
             var p: usize = 0;
             var there = [2]bool{ was == .shown, false };
@@ -461,7 +543,7 @@ pub const Field = struct {
                     };
                     var box: Box = undefined;
                     for (0..3) |a| {
-                        const base: u32 = q[a] % wide[a] * 16 + @as(u32, @intCast((o >> @intCast(a) & 1) * 8));
+                        const base: u32 = spot[a] * 16 + @as(u32, @intCast((o >> @intCast(a) & 1) * 8));
                         box[a] = @floatFromInt(base + lo[a]);
                         box[3 + a] = @floatFromInt(base + hi[a]);
                     }
@@ -481,43 +563,34 @@ pub const Field = struct {
         try f.g.write(f.lists_gpu.ptr + @as(u64, lists.start) * 2, to[2]);
     }
 
-    const tile_sections = wide[0] * wide[1] * wide[2];
+    const Sort = enum { records, bricks, lists };
     const Before = enum { empty, shown, later };
-    /// Laufende Nummer des Abschnitts in seiner Kachel, aus `keyOf` oder dem Ort eines Eintrags
-    fn seat(key: u32) usize {
-        return (key >> 1 & 63) % wide[0] + wide[0] * ((key >> 8 & 63) % wide[1] + wide[1] * ((key >> 15 & 63) % wide[2]));
-    }
     fn discard(f: *Field, rows: anytype, i: usize) void {
         const r = rows.items(.record)[i];
         f.old.appendAssumeCapacity(.{ .of = .bricks, .range = .{ .start = r.first, .len = rows.items(.bricks)[i] } });
         f.old.appendAssumeCapacity(.{ .of = .lists, .range = .{ .start = r.list, .len = rows.items(.len)[i] } });
         rows.swapRemove(i);
     }
-    fn tileOf(f: *const Field, q: [3]u32) usize {
-        return q[0] / wide[0] + f.tiles_size[0] * (q[1] / wide[1] + f.tiles_size[1] * (q[2] / wide[2]));
-    }
-    fn keyOf(q: [3]u32) u32 {
-        return (q[0] % wide[0]) * 2 | (q[1] % wide[1]) * 2 << 7 | (q[2] % wide[2]) * 2 << 14;
-    }
     /// Gepackter Abschnitt an einer Stelle der Welt (in Abschnitten)
     pub fn packAt(f: *const Field, s: [3]i32) ?[*]const u8 {
-        var q: [3]u32 = undefined;
+        var q: [3]i32 = undefined;
         for (&q, s, f.origin, f.size) |*a, b, o, n| {
-            const d = b - @divExact(o, 16);
-            if (d < 0 or d >= n) return null;
-            a.* = @intCast(d);
+            a.* = b - @divExact(o, 16);
+            if (a.* < 0 or a.* >= n) return null;
         }
-        return f.tiles[f.tileOf(q)].packs.get(keyOf(q));
+        return f.base.tiles[f.base.tileOf(q)].packs.get(f.base.keyOf(q));
     }
-    pub fn tileAt(f: *const Field, i: usize) [3]f32 {
-        const s = f.tiles_size;
+    /// Erste Ecke einer Kachel in der Szene
+    pub fn tileAt(f: *const Field, g: *const Grid, i: usize) [3]f32 {
+        const n = g.count;
         var out: [3]f32 = undefined;
-        for (&out, [3]usize{ i % s[0], i / s[0] % s[1], i / s[0] / s[1] }, f.origin, wide) |*o, k, from, n| o.* = @floatFromInt(from + @as(i32, @intCast(k * n * 16)));
+        const k = if (g.ring) g.tiles[i].place else [3]i32{ @intCast(i % n[0]), @intCast(i / n[0] % n[1]), @intCast(i / n[0] / n[1]) };
+        for (&out, k, f.origin, f.shift, g.wide) |*o, q, from, off, w| o.* = @floatFromInt(@as(i64, q) * w * 16 * g.cell + if (g.ring) off else from);
         return out;
     }
 
     /// Baut die Strukturen mehrerer Kacheln neu; die alten bleiben in `old_accels`.
-    pub fn build(f: *Field, tiles: []const u32) Error!void {
+    pub fn build(f: *Field, tiles: []const *Tile) Error!void {
         const gpa = f.gpa;
         try f.old.ensureUnusedCapacity(gpa, 2 * tiles.len);
         try f.old_accels.ensureUnusedCapacity(gpa, 2 * tiles.len);
@@ -526,7 +599,7 @@ pub const Field = struct {
         const accels = try gpa.alloc(gpu.Accel, counts.len);
         defer gpa.free(accels);
         var sum: u32 = 0;
-        for (tiles, 0..) |i, k| for (&f.tiles[i].rows, 0..) |*r, side| {
+        for (tiles, 0..) |t, k| for (&t.rows, 0..) |*r, side| {
             counts[2 * k + side] = @intCast(r.len);
             sum += @intCast(r.len);
         };
@@ -535,7 +608,7 @@ pub const Field = struct {
         const boxes = try gpa.alloc(Box, sum);
         defer gpa.free(boxes);
         var n: usize = 0;
-        for (tiles) |i| for (&f.tiles[i].rows) |*r| {
+        for (tiles) |t| for (&t.rows) |*r| {
             @memcpy(records[n..][0..r.len], r.items(.record));
             @memcpy(boxes[n..][0..r.len], r.items(.box));
             n += r.len;
@@ -549,8 +622,7 @@ pub const Field = struct {
         errdefer for (accels) |*a| f.g.freeAccel(a);
         try f.g.buildBoxes(f.g.upload.ptr, counts, accels);
         var at = whole.start;
-        for (tiles, 0..) |i, k| {
-            const t = &f.tiles[i];
+        for (tiles, 0..) |t, k| {
             for (&t.accel, &t.records, 0..) |*a, *r, side| {
                 if (a.handle != 0) f.old_accels.appendAssumeCapacity(a.*);
                 f.old.appendAssumeCapacity(.{ .of = .records, .range = r.* });
@@ -566,12 +638,18 @@ pub const Field = struct {
     pub fn forget(f: *Field) Error!void {
         for (f.old_accels.items) |*a| f.g.freeAccel(a);
         f.old_accels.clearRetainingCapacity();
-        for (f.old.items) |x| try (switch (x.of) {
-            .records => &f.records,
-            .bricks => &f.bricks,
-            .lists => &f.lists,
-        }).give(f.gpa, x.range);
-        f.old.clearRetainingCapacity();
+        // je Sorte alle in einem Gang
+        const some = try f.gpa.alloc(Ranges.Range, f.old.items.len);
+        defer f.gpa.free(some);
+        defer f.old.clearRetainingCapacity(); // lieber verlieren als zweimal zurückgeben
+        for ([_]*Ranges{ &f.records, &f.bricks, &f.lists }, [_]Sort{ .records, .bricks, .lists }) |r, of| {
+            var n: usize = 0;
+            for (f.old.items) |x| if (x.of == of and x.range.len != 0) {
+                some[n] = x.range;
+                n += 1;
+            };
+            try r.giveAll(f.gpa, some[0..n]);
+        }
     }
 };
 

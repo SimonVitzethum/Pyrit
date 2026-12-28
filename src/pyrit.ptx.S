@@ -261,10 +261,10 @@
 #define SHADOW(X, Y, Z, DX, DY, DZ, TMAX) { CROWDED(cm_, 1)  .reg .u32 h_;  TRAVERSE(X, Y, Z, DX, DY, DZ, TMAX, 13, cm_) \
       call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 vis, h_, 0; }
 // the same towards the sun; STAINED: there is glass on the way. One ray where there is none
-#define SUNSHADOW(STAINED) { CROWDED(cs_, 9)  .reg .u32 h_;  .reg .u64 a_;  .reg .pred q_;  TRAVERSE(ox, oy, oz, sx, sy, sz, 1e5, 13, cs_) \
+#define SUNSHADOW(STAINED) { CROWDED(cs_, 9)  .reg .u32 h_;  .reg .u64 a_;  .reg .pred q_;  TRAVERSE(ox, oy, oz, sx, sy, sz, 1e6, 13, cs_) \
       mov.u32 STAINED, 0;  call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 vis, h_, 0;  @vis bra BLOCKED_; \
       call (h_), _optix_hitobject_get_instance_idx, ();  CP(a_, P_INST)  mad.wide.u32 a_, h_, 80, a_;  ld.global.u32 h_, [a_+56];  and.b32 STAINED, h_, 8; \
-      setp.eq.u32 q_, STAINED, 0;  @q_ bra BLOCKED_;  SHADOW(ox, oy, oz, sx, sy, sz, 1e5) \
+      setp.eq.u32 q_, STAINED, 0;  @q_ bra BLOCKED_;  SHADOW(ox, oy, oz, sx, sy, sz, 1e6) \
     BLOCKED_: }
 // unit normal <-> 2 x 8 bit octahedral (exact for axis directions); compare without decoding
 #define OCT8(dst, x, y, z) { .reg .f32 s_, u_, v_, au, av;  .reg .u32 iu, iv;  .reg .pred q_; \
@@ -319,7 +319,7 @@
 #else
 #define UNDER 1
 #endif
-#define SEEK(MASK) { CROWDED(cm_, MASK)  TRAVERSE(ox, oy, oz, dx, dy, dz, 1e5, 1, cm_) }
+#define SEEK(MASK) { CROWDED(cm_, MASK)  TRAVERSE(ox, oy, oz, dx, dy, dz, 1e6, 1, cm_) }
 #define CLOSEST(MASK) SEEK(MASK)  SURFACE
 // what the last ray has hit
 #define SURFACE { .reg .u32 h_, pr, ii, on, sg_, sm, o0, o1, o2, b0_, b1_;  .reg .u64 a_;  .reg .f32 dc, sn;  .reg .pred q_; \
@@ -569,7 +569,7 @@
 #define DUSTRAY(X, Y, Z, DX, DY, DZ, TM, CR, CG, CB, T) { .reg .u64 scene_;  .reg .f32 k_, l_;  .reg .pred p_; \
     mov.f32 CR, 0.0;  mov.f32 CG, 0.0;  mov.f32 CB, 0.0;  mov.f32 T, 1.0;  CP(scene_, P_BALLS)  setp.eq.u64 p_, scene_, 0;  @p_ bra DREND; \
     .reg .b32 g<32>;  .reg .u32 zz, one;  .reg .f32 tmin, tmx, tim;  .reg .u32 lo_, hi_, two;  .reg .u64 at_;  .local .align 16 .b8 heap[80]; \
-    mov.u32 zz, 0;  mov.u32 one, 1;  mov.u32 two, 2;  mov.f32 tmin, 0.0;  mov.f32 tmx, 1e5;  mov.f32 tim, 0.0;  mov.u64 at_, heap;  cvta.local.u64 at_, at_; \
+    mov.u32 zz, 0;  mov.u32 one, 1;  mov.u32 two, 2;  mov.f32 tmin, 0.0;  mov.f32 tmx, 1e6;  mov.f32 tim, 0.0;  mov.u64 at_, heap;  cvta.local.u64 at_, at_; \
     st.v4.u32 [at_], {zz, zz, zz, zz};  st.v4.u32 [at_+16], {zz, zz, zz, zz};  st.v4.u32 [at_+32], {zz, zz, zz, zz};  st.v4.u32 [at_+48], {zz, zz, zz, zz};  st.f32 [at_+64], TM; \
     cvt.u32.u64 lo_, at_;  shr.u64 scene_, at_, 32;  cvt.u32.u64 hi_, scene_;  CP(scene_, P_BALLS) \
     call (g0, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15, g16, \
@@ -725,7 +725,7 @@ MIRLIT: \
     @p bra MIRSHADE; \
     setp.lt.u32 p, cn1, 8;  @p bra MIRASK;  setp.lt.f32 p, c2v, 0.01;  @p bra MIRSHADE;  setp.gt.f32 p, c2v, 0.99;  @p bra MIRSUN; \
 MIRASK: \
-    SHADOW(ox, oy, oz, sx, sy, sz, 1e5) \
+    SHADOW(ox, oy, oz, sx, sy, sz, 1e6) \
     @!vis bra MIRSHADE; \
 MIRSUN: \
     { .reg .f32 k_;  CLOUDED(k_, ox, oy, oz)  mul.f32 r3, r3, k_; } \
@@ -1184,9 +1184,9 @@ CALM:
     setp.le.f32 p, foam, 0.01;  @p bra FOAMLESS;
     // foam: white, lit by sun and sky where nothing covers it; it hides what is below
     { .reg .f32 x_, y_, z_, f0_, f1_;  .reg .u32 h_;  fma.rn.f32 x_, nx, 0.02, ox;  fma.rn.f32 y_, ny, 0.02, oy;  fma.rn.f32 z_, nz, 0.02, oz;  mov.f32 f0_, 0.0;  mov.f32 f1_, 1.0;
-      { CROWDED(cm_, 11)  TRAVERSE(x_, y_, z_, f0_, f1_, f0_, 1e5, 13, cm_) }  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 p, h_, 0;  @p bra FOAMLESS;
+      { CROWDED(cm_, 11)  TRAVERSE(x_, y_, z_, f0_, f1_, f0_, 1e6, 13, cm_) }  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 p, h_, 0;  @p bra FOAMLESS;
       SKYLOW(r0, r1, r2, 0.0, 1.0, 0.0)  mov.f32 f1_, 0.0;
-      { CROWDED(cm_, 1)  TRAVERSE(x_, y_, z_, sx, sy, sz, 1e5, 13, cm_) }  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 p, h_, 0;  @p bra FOAMSHADE;
+      { CROWDED(cm_, 1)  TRAVERSE(x_, y_, z_, sx, sy, sz, 1e6, 13, cm_) }  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 p, h_, 0;  @p bra FOAMSHADE;
       DOT(f1_, nx, ny, nz, sx, sy, sz)  max.f32 f1_, f1_, 0.0;  fma.rn.f32 f1_, f1_, 0.8, 0.2;  mul.f32 f1_, f1_, r3;
     FOAMSHADE:
       fma.rn.f32 r0, scr, f1_, r0;  fma.rn.f32 r1, scg, f1_, r1;  fma.rn.f32 r2, scb, f1_, r2;  mul.f32 f0_, foam, 0.82;
@@ -1294,7 +1294,7 @@ PLAIN:
             mov.f32 up0_, 0.0;  mov.f32 up1_, 1.0;
             // a leaning blade must not count as its own roof, or the wind would switch its snow on and off
             mov.f32 x_, ox;  mov.f32 y_, oy;  mov.f32 z_, oz;  setp.lt.f32 q, trd, 0.0;  @q fma.rn.f32 x_, nx, 0.06, x_;  @q fma.rn.f32 z_, nz, 0.06, z_;  setp.ne.u32 q, side_, 0;  @q add.f32 y_, y_, 0.6;
-            { CROWDED(cm_, 11)  .reg .u32 h_;  TRAVERSE(x_, y_, z_, up0_, up1_, up0_, 1e5, 13, cm_)  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 q, h_, 0; }  @q bra DRYLAND;   // water and glass cover, too
+            { CROWDED(cm_, 11)  .reg .u32 h_;  TRAVERSE(x_, y_, z_, up0_, up1_, up0_, 1e6, 13, cm_)  call (h_), _optix_hitobject_is_hit, ();  setp.ne.u32 q, h_, 0; }  @q bra DRYLAND;   // water and glass cover, too
             setp.le.f32 q, sno_, 0.0;  MOVING(setp.ne.or.u32 q, mover, 0, q;)  @q bra THAWED;
             // snow: grows from patches to a closed blanket, evens out what it covers, and sparkles from near
             { .reg .f32 u_, v_;  fma.rn.f32 u_, oy, 0.7, ox;  fma.rn.f32 v_, oy, 0.6, oz;  DRIFT(z_, u_, v_, 0.55)  DRIFT(x_, u_, v_, 1.7)  fma.rn.f32 z_, x_, 0.5, z_;  DRIFT(x_, u_, v_, 6.3)  fma.rn.f32 z_, x_, 0.2, z_; }
@@ -1452,7 +1452,7 @@ UNBENT:
 #ifdef GLASS
     SUNSHADOW(tu)
 #else
-    SHADOW(ox, oy, oz, sx, sy, sz, 1e5)
+    SHADOW(ox, oy, oz, sx, sy, sz, 1e6)
 #endif
     selp.f32 sv0, 1.0, 0.0, vis;
 #ifdef TEXTURES
@@ -1481,12 +1481,12 @@ TRANSLUCENT:
 #ifdef GLASS
       SUNSHADOW(tu)
 #else
-      SHADOW(ox, oy, oz, sx, sy, sz, 1e5)
+      SHADOW(ox, oy, oz, sx, sy, sz, 1e6)
 #endif
       @!vis bra BACKLIT;  mov.f32 sv0, 1.0;  bra SHONE;
     BACKLIT:
       neg.f32 f, trd;  fma.rn.f32 x_, sx, f, ox;  fma.rn.f32 y_, sy, f, oy;  fma.rn.f32 z_, sz, f, oz;
-      SHADOW(x_, y_, z_, sx, sy, sz, 1e5)  @!vis bra NOSUN;
+      SHADOW(x_, y_, z_, sx, sy, sz, 1e6)  @!vis bra NOSUN;
       max.f32 f, sns, 1e-4;  div.approx.f32 sv0, r4, f;  bra SHONE;
     MASSIVE:
       // a dense body: on the bright side light spreads under the surface, on the dark side what the way through it leaves
@@ -1495,16 +1495,16 @@ TRANSLUCENT:
 #ifdef GLASS
       SUNSHADOW(tu)
 #else
-      SHADOW(ox, oy, oz, sx, sy, sz, 1e5)
+      SHADOW(ox, oy, oz, sx, sy, sz, 1e6)
 #endif
       selp.f32 sv0, 1.0, 0.0, vis;  @vis bra SHONE;  call (sdist), _optix_hitobject_get_ray_tmax, ();  bra NOSUN;
     DARKSIDE:
       mov.f32 k, trt;  mov.f32 sns, k;
       fma.rn.f32 x_, nx, -0.004, ox;  fma.rn.f32 y_, ny, -0.004, oy;  fma.rn.f32 z_, nz, -0.004, oz;  mov.f32 f, 0.0;
-      { CROWDED(cm_, 1)  TRAVERSE(x_, y_, z_, sx, sy, sz, 1e5, 1, cm_) }  call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 p, h_, 0;  @p bra THIN;  call (f), _optix_hitobject_get_ray_tmax, ();
+      { CROWDED(cm_, 1)  TRAVERSE(x_, y_, z_, sx, sy, sz, 1e6, 1, cm_) }  call (h_), _optix_hitobject_is_hit, ();  setp.eq.u32 p, h_, 0;  @p bra THIN;  call (f), _optix_hitobject_get_ray_tmax, ();
     THIN:
       div.approx.f32 r4, f, trd;  neg.f32 r4, r4;  ex2.approx.f32 r4, r4;  setp.lt.f32 p, r4, 0.01;  @p bra NOSUN;
-      add.f32 f, f, 0.003;  fma.rn.f32 x_, sx, f, x_;  fma.rn.f32 y_, sy, f, y_;  fma.rn.f32 z_, sz, f, z_;  SHADOW(x_, y_, z_, sx, sy, sz, 1e5)  @!vis bra NOSUN;
+      add.f32 f, f, 0.003;  fma.rn.f32 x_, sx, f, x_;  fma.rn.f32 y_, sy, f, y_;  fma.rn.f32 z_, sz, f, z_;  SHADOW(x_, y_, z_, sx, sy, sz, 1e6)  @!vis bra NOSUN;
       mov.f32 sv0, r4;
     SHONE:
       // coloured on the way
@@ -1805,7 +1805,7 @@ GHIT:
     mov.f32 sv, 0.0;
     setp.le.f32 p, ns1, 0.0;
     @p bra GNOSUN;
-    SHADOW(ox, oy, oz, sx, sy, sz, 1e5)
+    SHADOW(ox, oy, oz, sx, sy, sz, 1e6)
     @!vis bra GNOSUN;
     mov.f32 sv, 1.0;
 GNOSUN:
@@ -1898,7 +1898,7 @@ BHIT:
     @p bra BOUNCE;
     setp.eq.u32 p, sel, 0xffffffff;
     @!p bra BTORCH;
-    SHADOW(ox, oy, oz, sx, sy, sz, 1e5)
+    SHADOW(ox, oy, oz, sx, sy, sz, 1e6)
     @!vis bra BOUNCE;
     rcp.approx.f32 r0, scr;  mul.f32 r0, r0, wsum;
     mul.f32 r1, r0, scr;  fma.rn.f32 ir, tr, r1, ir;
@@ -2009,7 +2009,7 @@ RAY:
       fma.rn.f32 sr, gr, e_, sr;  fma.rn.f32 sg, gg, e_, sg;  fma.rn.f32 sb, gb, e_, sb;
     DARK: }
     sub.u32 left, left, 1;  setp.ne.u32 p, left, 0;  @p bra RAY;
-    { .reg .f32 v_, t_;  SHADOW(ox, oy, oz, sx, sy, sz, 1e5)  selp.f32 v_, 1.0, 0.0, vis;  VEIL(t_, x0, y0, z0)  mul.f32 v_, v_, t_;
+    { .reg .f32 v_, t_;  SHADOW(ox, oy, oz, sx, sy, sz, 1e6)  selp.f32 v_, 1.0, 0.0, vis;  VEIL(t_, x0, y0, z0)  mul.f32 v_, v_, t_;
       add.u32 n, n, 1;  min.u32 n, n, 16;  cvt.rn.f32.u32 k, n;  rcp.approx.f32 k, k;
       sub.f32 r0, sr, lr;  fma.rn.f32 lr, r0, k, lr;  sub.f32 r0, sg, lg;  fma.rn.f32 lg, r0, k, lg;  sub.f32 r0, sb, lb;  fma.rn.f32 lb, r0, k, lb;
       max.f32 k, k, 0.25;  sub.f32 r0, v_, lv;  fma.rn.f32 lv, r0, k, lv; }
@@ -2065,7 +2065,7 @@ GHIT: \
     mov.f32 sv, 0.0; \
     setp.le.f32 p, ns1, 0.0; \
     @p bra GNOSUN; \
-    SHADOW(ox, oy, oz, sx, sy, sz, 1e5) \
+    SHADOW(ox, oy, oz, sx, sy, sz, 1e6) \
     @!vis bra GNOSUN; \
     mov.f32 sv, 1.0; \
 GNOSUN: \
@@ -2171,8 +2171,8 @@ ENTRY(cast)
     fma.rn.f32 ox, ax, u, cx;  fma.rn.f32 ox, bx, v, ox;  fma.rn.f32 ox, sx, r0, ox;  fma.rn.f32 oy, ay, u, cy;  fma.rn.f32 oy, by, v, oy;  fma.rn.f32 oy, sy, r0, oy;
     fma.rn.f32 oz, az, u, cz;  fma.rn.f32 oz, bz, v, oz;  fma.rn.f32 oz, sz, r0, oz;
     // does the sun get here at all, and not through a body with a map of its own?
-    SHADOW(ox, oy, oz, sx, sy, sz, 1e5)  @!vis ret;
-    TRAVERSE(ox, oy, oz, sx, sy, sz, 1e5, 1, 8)  call (tu), _optix_hitobject_is_hit, ();  setp.eq.u32 p, tu, 0;  @p bra OPEN;
+    SHADOW(ox, oy, oz, sx, sy, sz, 1e6)  @!vis ret;
+    TRAVERSE(ox, oy, oz, sx, sy, sz, 1e6, 1, 8)  call (tu), _optix_hitobject_is_hit, ();  setp.eq.u32 p, tu, 0;  @p bra OPEN;
     call (r0), _optix_hitobject_get_ray_tmax, ();  fma.rn.f32 r1, sx, r0, ox;  fma.rn.f32 r2, sy, r0, oy;  fma.rn.f32 r3, sz, r0, oz;  INLENS(r0, r1, r2, r3)  setp.gt.f32 p, r0, 0.0;  @p ret;
 OPEN:
     neg.f32 dx, sx;  neg.f32 dy, sy;  neg.f32 dz, sz;  mov.f32 tr, 1.0;  mov.f32 tg, 1.0;  mov.f32 tb, 1.0;  mov.u32 within, 0;  mov.u32 faces, 0;  mov.u32 sig, 1;  mov.u32 look, 9;
@@ -2648,7 +2648,7 @@ SAME:
     setp.lt.f32 p, mv, 0.04;  @p mov.f32 pull, 0.3;
     CU(tu, P_CCAP)  setp.ge.and.u32 p, tu, 64, p;  CP(a, P_MOVERS)  setp.eq.and.u64 p, a, 0, p;  @p mov.f32 limit, 1e6;
     // the sky has no noise, but clouds, lightning and what flies before it: nothing may stay behind there. Nor of a flash (63) anywhere
-    CU(tu, P_CCAP)  setp.gt.f32 p, z, 1e5;  setp.eq.or.u32 p, tu, 63, p;  @p min.f32 limit, limit, 1.5;  @p mov.f32 pull, 1.0;
+    CU(tu, P_CCAP)  setp.gt.f32 p, z, 1e6;  setp.eq.or.u32 p, tu, 63, p;  @p min.f32 limit, limit, 1.5;  @p mov.f32 pull, 1.0;
     // reflections in curved metal slide over the surface: short memory
     mul.wide.u32 a, pix, 16;  add.u64 a, a, G;  ld.global.u32 tu, [a+4];
     setp.eq.u32 p, tu, 0xff000001;  shr.u32 w0, tu, 24;  and.b32 w1, w0, 16;  setp.ne.u32 q, w1, 0;  setp.ne.and.u32 q, w0, 255, q;

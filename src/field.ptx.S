@@ -56,7 +56,7 @@
 #define SCATTER(f, h) { .reg .u32 u_, v_;  shr.u32 u_, h, 15;  xor.b32 u_, u_, h;  mul.lo.u32 u_, u_, 0x2c1b3c6d;  shr.u32 v_, u_, 12;  xor.b32 u_, u_, v_; \
     mul.lo.u32 u_, u_, 0x297a2d39;  shr.u32 v_, u_, 15;  xor.b32 u_, u_, v_;  shr.u32 u_, u_, 8;  cvt.rn.f32.u32 f, u_;  mul.f32 f, f, 5.9604645e-8; }
 #define FROM_EYE(a, off, sum) { .reg .f32 f_, g_;  call (f_), _optix_get_world_ray_origin_##a, ();  ld.const.f32 g_, [params+P_EYE+off]; \
-    sub.f32 f_, f_, g_;  fma.rn.f32 f_, d##a, t, f_;  fma.rn.f32 sum, f_, f_, sum; }
+    sub.f32 f_, f_, g_;  call (g_), _optix_get_world_ray_direction_##a, ();  fma.rn.f32 f_, g_, t, f_;  fma.rn.f32 sum, f_, f_, sum; }
 // share of a part (4^3 voxels) that is covered, seen along an axis
 #define COVERED(f, m) { .reg .u64 a_, b_;  .reg .u32 s_, n_;  .reg .pred q_;  mov.u32 s_, 1;  mov.u64 b_, 0x1111111111111111; \
     setp.eq.u32 q_, axis, 1;  @q_ mov.u32 s_, 4;  @q_ mov.u64 b_, 0x000f000f000f000f;  setp.eq.u32 q_, axis, 2;  @q_ mov.u32 s_, 16;  @q_ mov.u64 b_, 0xffff; \
@@ -97,6 +97,8 @@
     min.f32 u, f0, f1;  min.f32 u, u, f2;  min.f32 tmax, u, tmax;  setp.ge.f32 p, t, tmax;  @p ret;  mov.f32 start, t;
     mov.f32 u, 0.0;  FROM_EYE(x, 0, u) FROM_EYE(y, 4, u) FROM_EYE(z, 8, u)
     sqrt.approx.f32 u, u;  ld.const.f32 pixel, [params+P_EYE+12];  mul.f32 pixel, pixel, u;
+    // in a ring cells are larger, and so is everything measured in them
+    mul.f32 u, dx, dx;  fma.rn.f32 u, dy, dy, u;  fma.rn.f32 u, dz, dz, u;  sqrt.approx.f32 u, u;  mul.f32 pixel, pixel, u;
     shr.u32 i, pos, 21;  cvt.u64.u32 ma, i;
     ENTERA
 BRICK:

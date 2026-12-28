@@ -26,6 +26,9 @@ No graphics API: Pyrit talks to CUDA and OptiX in the driver and hands back an i
 - **Fields.** Worlds of any size can lie on the GPU as a whole (`pyr_open_field`): RT cores find boxes of
   8³ cells, a handwritten intersection program walks bit masks down to the voxel. `pyr_follow` adds
   triangles around the camera, which are faster and show the same.
+- **Rings.** More grids with wider cells continue a field as far as one likes (`pyr_open_ring`). They follow
+  the camera without moving what stays. A ring that begins where its cells are no larger than a pixel
+  (`pyr_detail_distance`) looks like the full detail.
 - **HashDAG storage.** Equal parts of the world are stored once. The demo world,
   8192 x 2048 x 8192 voxels, takes 54 MB.
 - **Edits at run time**, from single voxels to large boxes, plus moving meshes.

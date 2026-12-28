@@ -339,6 +339,23 @@ pub export fn pyr_set_sections(c: *Context, at: [*]const [3]u32, packs: [*]const
     defer c.g.pop();
     return result(c.world.setField(at[0..count], packs[0..count], hidden != 0));
 }
+pub export fn pyr_open_ring(c: *Context, cell: u32, tile: u32, tiles: u32, ring: *u32) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    ring.* = c.world.openRing(cell, tile, tiles) catch |e| return code(e);
+    return 0;
+}
+pub export fn pyr_set_ring_sections(c: *Context, ring: u32, at: [*]const [3]i32, packs: [*]const ?[*]const u8, count: u32) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    return result(c.world.setRing(ring, at[0..count], packs[0..count]));
+}
+pub export fn pyr_show_ring_tile(c: *Context, ring: u32, tile: *const [2]i32, on: c_int) c_int {
+    return result(c.world.showRing(ring, tile.*, on != 0));
+}
+pub export fn pyr_place_rings(c: *Context, to: *const [3]i64) c_int {
+    return result(c.world.placeRings(to.*));
+}
 pub export fn pyr_follow(c: *Context, eye: *const [3]f32, ms: f32, done: ?*c_int) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();

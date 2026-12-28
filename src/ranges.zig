@@ -50,7 +50,79 @@ pub const Ranges = struct {
             _ = r.free.pop();
         }
     }
+
+    /// Viele auf einmal, in einem Gang statt mit einer Suche und einem Verschieben für jeden; ordnet `list` um
+    pub fn giveAll(r: *Ranges, gpa: Allocator, list: []Range) Allocator.Error!void {
+        const old = r.free.items.len;
+        if (list.len < 32) {
+            for (list) |x| try r.give(gpa, x);
+            return;
+        }
+        try r.free.ensureUnusedCapacity(gpa, list.len);
+        std.mem.sortUnstable(Range, list, {}, struct {
+            fn less(_: void, a: Range, b: Range) bool {
+                return a.start < b.start;
+            }
+        }.less);
+        // von hinten hineinmischen, danach von vorn verschmelzen
+        r.free.items.len = old + list.len;
+        const f = r.free.items;
+        var i = old;
+        var j = list.len;
+        var to = f.len;
+        while (j > 0) {
+            to -= 1;
+            if (i > 0 and f[i - 1].start > list[j - 1].start) {
+                i -= 1;
+                f[to] = f[i];
+            } else {
+                j -= 1;
+                f[to] = list[j];
+                r.used -= list[j].len;
+            }
+        }
+        var n: usize = 0;
+        for (f) |x| {
+            if (x.len == 0) continue;
+            if (n > 0 and f[n - 1].start + f[n - 1].len == x.start) f[n - 1].len += x.len else {
+                f[n] = x;
+                n += 1;
+            }
+        }
+        r.free.items.len = n;
+        if (n > 0 and f[n - 1].start + f[n - 1].len == r.end) {
+            r.end = f[n - 1].start;
+            r.free.items.len = n - 1;
+        }
+    }
 };
+
+test "viele auf einmal zurückgeben" {
+    const gpa = std.testing.allocator;
+    var rnd = std.Random.DefaultPrng.init(7);
+    var one = Ranges{};
+    defer one.free.deinit(gpa);
+    var all = Ranges{};
+    defer all.free.deinit(gpa);
+    var held: std.ArrayList(Ranges.Range) = .empty;
+    defer held.deinit(gpa);
+    for (0..60) |_| {
+        for (0..200) |_| {
+            const n = rnd.random().uintLessThan(u32, 9);
+            const x = one.take(n);
+            try std.testing.expectEqual(x, all.take(n));
+            try held.append(gpa, x);
+        }
+        rnd.random().shuffle(Ranges.Range, held.items);
+        const n = rnd.random().uintLessThan(usize, held.items.len);
+        for (held.items[n..]) |x| try one.give(gpa, x);
+        try all.giveAll(gpa, held.items[n..]);
+        held.shrinkRetainingCapacity(n);
+        try std.testing.expectEqual(one.end, all.end);
+        try std.testing.expectEqual(one.used, all.used);
+        try std.testing.expectEqualSlices(Ranges.Range, one.free.items, all.free.items);
+    }
+}
 
 test "Bereiche verschmelzen" {
     const gpa = std.testing.allocator;
