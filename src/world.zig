@@ -1441,6 +1441,10 @@ pub const World = struct {
         for (kinds, 0..) |*k, i| for (&k.what, 0..) |*q, side| {
             if (q[1] == fieldm.full) continue;
             q[1] = @intCast(2 * i + side);
+            if (i > 1 and cells[i - 1] == 0 and cells[i - 2] == 0) { // hinter den meisten Nummern steht noch nichts
+                shapes[q[1]] = shapes[q[1] - 2];
+                continue;
+            }
             var v: dagm.Voxels = @splat(0);
             if (q[0] >> 12 != 0) w.dag.readCell(w.nodes.items[q[0] >> 12], &v);
             shapes[q[1]] = fieldm.shapeOf(&v);
