@@ -16,6 +16,7 @@
 //! und die Struktur anzupassen, statt sie neu zu bauen.
 
 const std = @import("std");
+const Map = @import("map.zig").Map;
 const optix = @import("optix.zig");
 const mesher = @import("mesher.zig");
 const caustic = @import("caustic.zig");
@@ -263,7 +264,7 @@ pub const World = struct {
     scene: gpu.Accel = .{},
 
     meshes: std.ArrayList(?FreeMesh) = .empty,
-    placed: std.AutoHashMapUnmanaged(u32, u32) = .empty, // Instanzplatz -> Netz
+    placed: Map(u32, u32) = .empty, // Instanzplatz -> Netz
     lenses: std.ArrayList(caustic.Lens) = .empty, // Glas, das Licht bündelt, wo es steht
     lenses_stale: bool = false,
     shapes: std.ArrayList(Shape) = .empty,
@@ -276,7 +277,7 @@ pub const World = struct {
     grid_size: [3]u32,
     grid_gpu: gpu.Buffer = .{},
 
-    distant: std.AutoHashMapUnmanaged(DistantKey, Distant) = .empty,
+    distant: Map(DistantKey, Distant) = .empty,
     distant_queue: std.ArrayList(struct { key: DistantKey, block: *Block }) = .empty, // noch nicht auf der GPU
     sliced: bool = false, // zuletzt `commit` mit begrenzter Zeit
     sweeper: ?*Sweeper = null,

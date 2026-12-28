@@ -8,6 +8,7 @@
 //! unterscheiden. Alles darin zählt ab dem Abschnitt, er lässt sich also an jede Stelle legen.
 
 const std = @import("std");
+const Map = @import("map.zig").Map;
 const system = @import("system.zig");
 const gpu = @import("gpu.zig");
 const mesher = @import("mesher.zig");
@@ -271,7 +272,7 @@ fn bounds(mask: u64) [2][3]u32 {
 const Rows = std.MultiArrayList(struct { record: Record, box: Box, bricks: u32, len: u32 });
 pub const Tile = struct {
     rows: [2]Rows = .{ .empty, .empty },
-    packs: std.AutoHashMapUnmanaged(u32, [*]const u8) = .empty, // je Abschnitt, gehören dem Aufrufer
+    packs: Map(u32, [*]const u8) = .empty, // je Abschnitt, gehören dem Aufrufer
     dirty: bool = false,
     first: u64 = 0, // `turn`, als sie veraltete
     since: u64 = 0, // danach geht es der Reihe nach; wo etwas verschwindet, zählt das letzte Mal

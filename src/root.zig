@@ -42,7 +42,10 @@ pub const CommitStats = worldm.CommitStats;
 const gpa = vault;
 /// Für Zig: derselbe Speicher, den auch der Renderer benutzt
 pub const vault = @import("vault.zig").allocator;
+/// Ebenso, aber voller Nullen und in kleinen Seiten
+pub const empty = @import("vault.zig").empty;
 pub const system = @import("system.zig");
+pub const Map = @import("map.zig").Map;
 
 pub const Context = struct {
     g: gpu.Gpu,
@@ -789,6 +792,7 @@ test {
     _ = @import("mesher.zig");
     _ = @import("texture.zig");
     _ = @import("vault.zig");
+    _ = @import("map.zig");
     _ = worldm;
     _ = field;
     _ = @import("ranges.zig");

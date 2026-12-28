@@ -1,6 +1,7 @@
 //! CUDA-Kontext, OptiX-Pipeline, Speicher und Beschleunigungsstrukturen.
 
 const std = @import("std");
+const Map = @import("map.zig").Map;
 const cuda = @import("cuda.zig");
 const optix = @import("optix.zig");
 pub const Crew = @import("crew.zig").Crew;
@@ -248,7 +249,7 @@ pub const Gpu = struct {
     dead: std.ArrayList(struct { ptr: Ptr, picture: u32 }) = .empty,
     spare: std.ArrayList(struct { ptr: Ptr, bytes: usize }) = .empty,
     spare_bytes: usize = 0,
-    sizes: std.AutoHashMapUnmanaged(Ptr, usize) = .empty,
+    sizes: Map(Ptr, usize) = .empty,
     dead_accels: std.ArrayList(Accel) = .empty,
     scratch: Buffer = .{},
     side_scratch: Buffer = .{},
