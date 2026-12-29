@@ -3115,7 +3115,7 @@ COPY:
 // Wind. Copies the instances that sway from FROM to TO, bent: at height y in the cell by W * (low + (high - low) y), W the
 // wind at the place of the cell. It depends on nothing but place and time, so its shift since the last picture is
 // known without remembering any. What is less than a pixel away stands still, like what is only there as field.
-//   0 from, 8 to, 16 count, 20 size of a pixel, 24 eye, 36 how strongly now and before, 44 direction, 52 near box, 68 three phases now, 80 before, 92 that of the current now, 96 before
+//   0 from, 8 to, 16 count, 20 size of a pixel, 24 eye, 36 how strongly now and before, 44 direction, 52 near box, 68 three phases now, 80 before, 92 that of the current now, 96 before, 100 whether TO holds something else so far
 #define WIND(X, Z, S, PH) { .reg .f32 g_, s_, c_, p_, u_, v_; \
     mul.f32 g_, across, 0.06;  sin.approx.f32 g_, g_;  mul.f32 g_, g_, 0.9;  fma.rn.f32 g_, along, 0.13, g_;  ld.param.f32 p_, [w+PH];  sub.f32 g_, g_, p_;  sin.approx.f32 g_, g_;  fma.rn.f32 g_, g_, 0.5, 0.5; \
     fma.rn.f32 u_, along, 0.9, high_y;  fma.rn.f32 u_, chance, 2.0, u_;  ld.param.f32 p_, [w+PH+4];  sub.f32 u_, u_, p_;  sin.approx.f32 u_, u_; \
@@ -3131,6 +3131,22 @@ COPY:
     fma.rn.f32 v_, p_, -2.0, lean;  fma.rn.f32 v_, Y, 0.9, v_;  fma.rn.f32 v_, z, 0.4, v_;  sin.approx.f32 v_, v_;  fma.rn.f32 u_, v_, 0.35, u_;  mul.f32 u_, u_, fade; \
     fma.rn.f32 v_, p_, 2.0, lean;  fma.rn.f32 v_, Y, -0.7, v_;  fma.rn.f32 v_, x, 0.5, v_;  sin.approx.f32 v_, v_;  mul.f32 v_, v_, 0.5;  mul.f32 v_, v_, fade; \
     mul.f32 X, u_, wx;  fma.rn.f32 X, v_, wz, X;  mul.f32 Z, u_, wz;  neg.f32 v_, v_;  fma.rn.f32 Z, v_, wx, Z; }
+// Copies the instances the list names, one behind the other
+//   0 from, 8 list, 16 to, 24 count
+.visible .entry pick_seen(.param .align 8 .b8 w[32])
+{
+    .reg .u32 i, n, k, v0, v1, v2, v3;  .reg .u64 from, list, to, a;  .reg .pred p;
+    mov.u32 i, %ctaid.x;  mov.u32 n, %ntid.x;  mul.lo.u32 i, i, n;  mov.u32 n, %tid.x;  add.u32 i, i, n;
+    ld.param.u32 n, [w+24];  setp.ge.u32 p, i, n;  @p ret;
+    ld.param.u64 from, [w];  ld.param.u64 list, [w+8];  ld.param.u64 to, [w+16];
+    mad.wide.u32 list, i, 4, list;  ld.global.u32 k, [list];  mad.wide.u32 from, k, 80, from;  mad.wide.u32 to, i, 80, to;
+    ld.global.v4.u32 {v0, v1, v2, v3}, [from];  st.global.v4.u32 [to], {v0, v1, v2, v3};
+    ld.global.v4.u32 {v0, v1, v2, v3}, [from+16];  st.global.v4.u32 [to+16], {v0, v1, v2, v3};
+    ld.global.v4.u32 {v0, v1, v2, v3}, [from+32];  st.global.v4.u32 [to+32], {v0, v1, v2, v3};
+    ld.global.v4.u32 {v0, v1, v2, v3}, [from+48];  st.global.v4.u32 [to+48], {v0, v1, v2, v3};
+    ld.global.v4.u32 {v0, v1, v2, v3}, [from+64];  st.global.v4.u32 [to+64], {v0, v1, v2, v3};
+    ret;
+}
 .visible .entry sway(.param .align 8 .b8 w[104])
 {
     .reg .u32 i, n, h, a0, a1;  .reg .u64 from, to, a;  .reg .pred p;
@@ -3138,6 +3154,14 @@ COPY:
     mov.u32 i, %ctaid.x;  mov.u32 n, %ntid.x;  mul.lo.u32 i, i, n;  mov.u32 n, %tid.x;  add.u32 i, i, n;
     ld.param.u32 n, [w+16];  setp.ge.u32 p, i, n;  @p ret;
     ld.param.u64 from, [w];  ld.param.u64 to, [w+8];  mul.wide.u32 a, i, 80;  add.u64 from, from, a;  add.u64 to, to, a;
+    ld.param.u32 n, [w+100];  setp.eq.u32 p, n, 0;  @p bra THERE;
+    { .reg .u32 v0, v1, v2, v3;
+      ld.global.v4.u32 {v0, v1, v2, v3}, [from];  st.global.v4.u32 [to], {v0, v1, v2, v3};
+      ld.global.v4.u32 {v0, v1, v2, v3}, [from+16];  st.global.v4.u32 [to+16], {v0, v1, v2, v3};
+      ld.global.v4.u32 {v0, v1, v2, v3}, [from+32];  st.global.v4.u32 [to+32], {v0, v1, v2, v3};
+      ld.global.v4.u32 {v0, v1, v2, v3}, [from+48];  st.global.v4.u32 [to+48], {v0, v1, v2, v3};
+      ld.global.v4.u32 {v0, v1, v2, v3}, [from+64];  st.global.v4.u32 [to+64], {v0, v1, v2, v3}; }
+THERE:
     ld.global.v2.f32 {low, high}, [from+72];  setp.eq.f32 p, low, 0.0;  setp.eq.and.f32 p, high, 0.0, p;  @p ret;
     setp.gt.f32 tide, high, 2.0;  @tide sub.f32 high, high, 4.0;
     ld.global.f32 x, [from+12];  ld.global.f32 y, [from+28];  ld.global.f32 z, [from+44];

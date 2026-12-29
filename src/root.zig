@@ -55,6 +55,7 @@ pub const Context = struct {
     loose: std.ArrayList(struct { [2]u64, [3]f32 }) = .empty, // aus pyr_add_texture
     glass: std.StaticBitSet(dag.max_material + 1) = .empty,
     sets: [dag.max_material + 1]texture.Set = @splat(@splat(@splat(0))), // Texturen je Material und Seite
+    ready: ?Camera = null, // dafür hat `pyr_ready_render` die Szene schon aufgetragen
     tints: [dag.max_material + 1][3][3]f32 = @splat(@splat(@splat(0))), // mittlere Farbe je Material und Seite
 };
 
@@ -132,12 +133,8 @@ pub export fn pyr_destroy(ctx: ?*Context) void {
 }
 
 pub export fn pyr_memory(c: *Context, free: *u64, total: *u64) c_int {
-    c.g.push() catch |e| return code(e);
-    defer c.g.pop();
-    var x: [2]usize = undefined;
-    c.g.check(c.g.cu.cuMemGetInfo_v2(&x[0], &x[1])) catch |e| return code(e);
-    free.* = x[0];
-    total.* = x[1];
+    free.* = c.g.freeBytes();
+    total.* = c.g.gauge.total.load(.monotonic);
     return 0;
 }
 pub export fn pyr_set_scale(c: *Context, scale: f32) c_int {
@@ -242,6 +239,14 @@ pub export fn pyr_prepare_texture(c: *Context, data: [*]const u8, bytes: usize, 
         return code(e);
     };
     out.* = x;
+    return 0;
+}
+/// In jedem Faden: legt leere Bilder an, aus denen sich spätere bedienen, höchstens ein Zwölftel des freien Speichers
+pub export fn pyr_stock_textures(c: *Context, size: u32, count: u32) c_int {
+    if (!texture.validSize(size)) return bad("Kante ist keine Zweierpotenz von 4 bis 4096");
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    c.g.rack.fill(&c.g, size, @min(count, c.g.gauge.free() / 12 / texture.length(size, true))) catch |e| return code(e);
     return 0;
 }
 pub export fn pyr_free_prepared_texture(c: *Context, x: ?*Prepared) void {
@@ -433,6 +438,7 @@ pub export fn pyr_slide_field(c: *Context, origin: *const [3]i32) c_int {
 pub export fn pyr_move_origin(c: *Context, by: *const [3]i32) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
+    c.ready = null;
     _ = c.world.moveOrigin(by.*) catch |e| return code(e);
     c.r.moveOrigin(by.*); // im Bild ändert sich nichts: es behält alles, was es gelernt hat
     return 0;
@@ -482,6 +488,7 @@ pub export fn pyr_create_facet_mesh(c: *Context, facets: [*]const Facet, count: 
 pub export fn pyr_set_movers(c: *Context, movers: ?[*]const Mover, count: u32) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
+    c.ready = null;
     return result(c.world.setMovers(if (movers) |m| m[0..count] else &.{}));
 }
 pub export fn pyr_set_particles(c: *Context, particles: ?[*]const Particle, count: u32) c_int {
@@ -670,6 +677,7 @@ pub export fn pyr_set_current(c: *Context, cell: u32, low: f32, high: f32) c_int
 pub export fn pyr_set_wind(c: *Context, direction: *const [2]f32, strength: f32, time: f64) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
+    c.ready = null;
     return result(c.world.setWind(direction.*, strength, time));
 }
 pub export fn pyr_set_fog(c: *Context, density: f32, base_height: f32, half_height: f32) c_int {
@@ -698,6 +706,7 @@ fn commit(c: *Context, ms: ?f64, show: bool, stats: ?*CommitStats) c_int {
     const start = now();
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
+    c.ready = null;
     var x = c.world.commit(ms, show) catch |e| return code(e);
     c.r.scene_changed = c.r.scene_changed or x.scene;
     c.r.lights_changed = c.r.lights_changed or x.lights;
@@ -736,16 +745,33 @@ fn begin(c: *Context, camera: *const Camera, settings: *const Settings) !void {
     try checkCommitted(c);
     try c.g.push();
     defer c.g.pop();
+    if (c.ready == null or !std.meta.eql(c.ready.?, camera.*)) try getReady(c, camera);
+    c.ready = null;
+    try c.r.begin(&c.world, camera, settings);
+}
+fn getReady(c: *Context, camera: *const Camera) !void {
+    c.ready = null;
     c.world.renew();
     try c.world.gatherLenses();
     try joinWorld(c, camera);
-    try c.r.begin(&c.world, camera, settings);
+    c.ready = camera.*;
+}
+pub export fn pyr_ready_render(c: *Context, camera: *const Camera) c_int {
+    checkCommitted(c) catch |e| return code(e);
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    return result(getReady(c, camera));
 }
 /// stream: CUstream desselben Kontexts
 pub export fn pyr_follow_render(c: *Context, stream: ?*anyopaque) c_int {
     c.g.push() catch |e| return code(e);
     defer c.g.pop();
     return result(c.g.follow(@ptrCast(stream)));
+}
+pub export fn pyr_render_done(c: *Context) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    return @intFromBool(c.g.drawn());
 }
 pub export fn pyr_finish_render(c: *Context, stats: ?*RenderStats) c_int {
     c.g.push() catch |e| return code(e);
@@ -797,5 +823,6 @@ test {
     _ = field;
     _ = @import("ranges.zig");
     _ = @import("noise.zig");
+    _ = @import("lamps.zig");
     _ = @import("memory.zig");
 }

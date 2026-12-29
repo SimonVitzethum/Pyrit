@@ -17,12 +17,12 @@ pub const empty: Allocator = .{ .ptr = undefined, .vtable = &.{ .alloc = allocEm
 
 const area_size: usize = if (windows) 4 << 20 else 1 << 30; // Windows zählt schon, was nur bereitliegt
 const slab_size = 64 << 10;
-const small_most = 32 << 10; // darüber: Größen in Viertelschritten, darunter Zweierpotenzen
+const slab_more = 256 << 10; // für Größen über 8 KB, sonst bliebe hinten zu viel übrig
+const small_most = 32 << 10; // Größen gehen in Viertelschritten, ganz unten in 16 Bytes; wer mehr als 16 Bytes Ausrichtung will, bekommt Zweierpotenzen
 const large_most = 256 << 20; // darüber geht alles direkt ans System
 const cache_most = 128 << 20; // so viel Freigegebenes bleibt höchstens belegt, je Größe über `small_most`
 
-const small_first = 4; // 16 Bytes
-const small_count = 15 - small_first + 1;
+const small_count = 4 + (15 - 6) * 4;
 const large_count = (28 - 15) * 4;
 const boxes = 16;
 
@@ -90,7 +90,18 @@ fn take() *Box {
     }
 }
 fn smallClass(n: usize) usize {
-    return @max(small_first, std.math.log2_int_ceil(usize, @max(1, n))) - small_first;
+    if (n <= 64) return (@max(n, 1) - 1) / 16;
+    const top = std.math.log2_int(usize, n - 1);
+    return 4 + (@as(usize, top) - 6) * 4 + ((n - 1) >> @intCast(top - 2) & 3);
+}
+fn smallSize(k: usize) usize {
+    return if (k < 4) 16 * (k + 1) else (5 + k % 4) << @intCast(6 + k / 4 - 1 - 2);
+}
+/// Was zu suchen ist; null: das geht direkt ans System
+fn need(len: usize, alignment: Alignment) ?usize {
+    const a = alignment.toByteUnits();
+    if (a > page or @max(len, a) > large_most) return null;
+    return if (a > 16 and len <= small_most) std.math.ceilPowerOfTwoAssert(usize, @max(len, a)) else @max(len, a);
 }
 /// Klasse k fasst (4 + k % 4 + 1) / 4 * 2^(15 + k / 4)
 fn largeClass(n: usize) usize {
@@ -124,8 +135,7 @@ fn put(comptime which: Which, k: usize, x: *Link) void {
 }
 
 fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
-    const n = @max(len, alignment.toByteUnits());
-    if (alignment.toByteUnits() > page or n > large_most) return pages.map(len, alignment);
+    const n = need(len, alignment) orelse return pages.map(len, alignment);
     if (n > small_most) {
         const k = largeClass(n);
         if (find(.large, k)) |x| {
@@ -136,7 +146,7 @@ fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
         return @ptrFromInt(plain.take(largeSize(k)) orelse return null);
     }
     const k = smallClass(n);
-    const size = @as(usize, 1) << @intCast(k + small_first);
+    const size = smallSize(k);
     const b = take();
     defer b.lock.unlock();
     if (b.free[k]) |x| {
@@ -144,8 +154,9 @@ fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
         return @ptrCast(x);
     }
     if (b.left[k] < size) {
-        b.next[k] = plain.take(slab_size) orelse return null;
-        b.left[k] = slab_size;
+        const slab: usize = if (size > 8 << 10) slab_more else slab_size;
+        b.next[k] = plain.take(slab) orelse return null;
+        b.left[k] = slab;
     }
     defer {
         b.next[k] += size;
@@ -155,9 +166,8 @@ fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
 }
 /// So viel steckt wirklich hinter einer Anforderung; null: direkt vom System
 fn real(len: usize, alignment: Alignment) ?usize {
-    const n = @max(len, alignment.toByteUnits());
-    if (alignment.toByteUnits() > page or n > large_most) return null;
-    return if (n > small_most) largeSize(largeClass(n)) else @as(usize, 1) << @intCast(smallClass(n) + small_first);
+    const n = need(len, alignment) orelse return null;
+    return if (n > small_most) largeSize(largeClass(n)) else smallSize(smallClass(n));
 }
 fn resize(_: *anyopaque, m: []u8, alignment: Alignment, len: usize, _: usize) bool {
     const a = real(m.len, alignment);
@@ -221,6 +231,14 @@ test "Größen" {
         try t.expectEqual(k, largeClass(largeSize(k)));
     }
     try t.expectEqual(small_count - 1, smallClass(small_most));
+    for (1..small_most + 1) |n| {
+        const z = smallSize(smallClass(n));
+        try t.expect(z >= n and z <= @max(n + n / 4 + 1, n + 15) and smallClass(z) == smallClass(n) and z % 16 == 0);
+    }
+    for (0..13) |a| for ([_]usize{ 1, 40, 100, 700, 3000, 5000, 33000 }) |n| {
+        const x = allocator.rawAlloc(n, @fromBackingInt(@intCast(a)), 0).?;
+        try t.expect(std.mem.isAligned(@intFromPtr(x), @as(usize, 1) << @intCast(a)));
+    };
 }
 test "viele Fäden" {
     const L = struct {

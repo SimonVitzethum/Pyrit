@@ -56,7 +56,20 @@ pub const Mutex = struct {
 pub const Cond = struct {
     v: if (windows) ?*anyopaque else c.pthread_cond_t = if (windows) null else .{},
     pub fn wait(q: *Cond, m: *Mutex) void {
-        _ = if (windows) w.SleepConditionVariableSRW(&q.v, &m.m, 0xffff_ffff, 0) else @intFromEnum(c.pthread_cond_wait(&q.v, &m.m));
+        _ = if (windows) w.SleepConditionVariableSRW(&q.v, &m.m, 0xffff_ffff, 0) else @backingInt(c.pthread_cond_wait(&q.v, &m.m));
+    }
+    /// Wartet höchstens etwa `ms` Millisekunden
+    pub fn waitFor(q: *Cond, m: *Mutex, ms: f64) void {
+        if (windows) {
+            _ = w.SleepConditionVariableSRW(&q.v, &m.m, @intFromFloat(@ceil(std.math.clamp(ms, 0, 1e6))), 0);
+            return;
+        }
+        var t: c.timespec = undefined;
+        _ = c.clock_gettime(.REALTIME, &t);
+        const ns = @as(i64, t.nsec) + @as(i64, @intFromFloat(std.math.clamp(ms, 0, 1e6) * 1e6));
+        t.sec += @intCast(@divFloor(ns, 1_000_000_000));
+        t.nsec = @intCast(@mod(ns, 1_000_000_000));
+        _ = @backingInt(c.pthread_cond_timedwait(&q.v, &m.m, &t));
     }
     pub fn signal(q: *Cond) void {
         if (windows) w.WakeConditionVariable(&q.v) else _ = c.pthread_cond_signal(&q.v);

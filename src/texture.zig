@@ -150,17 +150,63 @@ pub fn check(data: []const u8) bool {
     return h.magic == (Head{ .size = 0, .surface = 0, .mean = undefined }).magic and validSize(h.size) and h.surface <= 1 and data.len == length(h.size, h.surface == 1);
 }
 
-fn create(g: *Gpu, out: *Image, size: u32, blocks: []const u8, color: bool, stream: cuda.CUstream) !void {
+const vault = @import("vault.zig").allocator;
+/// Leere Bilder, die schon auf der Karte liegen: ein neues anzulegen hält manchmal den ganzen Treiber auf
+pub const Rack = struct {
+    lock: @import("system.zig").Mutex = .{},
+    list: [2]std.ArrayList(Image) = @splat(.empty), // Farbe, Oberfläche
+    size: u32 = 0,
+
+    /// Hält je `count` Bilder von Farbe und Oberfläche bereit
+    pub fn fill(q: *Rack, g: *Gpu, size: u32, count: usize) !void {
+        if (size != q.size) q.empty(g);
+        for (&q.list, 0..) |*l, k| while (true) {
+            q.lock.lock();
+            q.size = size;
+            const full = l.items.len >= count;
+            q.lock.unlock();
+            if (full) break;
+            var x: Image = .{};
+            errdefer destroy(g, &x);
+            try make(g, &x, size, k == 0);
+            q.lock.lock();
+            defer q.lock.unlock();
+            try l.append(vault, x);
+        };
+    }
+    fn take(q: *Rack, size: u32, color: bool) ?Image {
+        q.lock.lock();
+        defer q.lock.unlock();
+        return if (size == q.size) q.list[@intFromBool(!color)].pop() else null;
+    }
+    pub fn empty(q: *Rack, g: *Gpu) void {
+        q.lock.lock();
+        defer q.lock.unlock();
+        for (&q.list) |*l| {
+            for (l.items) |*x| destroy(g, x);
+            l.clearAndFree(vault);
+        }
+    }
+};
+fn make(g: *Gpu, out: *Image, size: u32, color: bool) !void {
     const levels: c_uint = @ctz(size) - 1;
-    try g.room(blocks.len);
-    out.bytes = blocks.len;
+    const bytes = chain(size);
+    try g.room(bytes);
+    out.bytes = bytes;
     const shape = cuda.ArrayDescriptor{ .width = size, .height = size, .format = if (color) cuda.format_bc7_srgb else cuda.format_bc7, .channels = 4 };
     const r = g.cu.cuMipmappedArrayCreate(&out.array, &shape, levels);
     if (r == cuda.error_out_of_memory) {
         out.array = null;
-        return g.noMemory(blocks.len);
+        return g.noMemory(bytes);
     }
     try g.check(r);
+    const from = cuda.ResourceDescriptor{ .array = out.array };
+    const how = cuda.TextureDescriptor{ .flags = cuda.texture_normalized | if (color) cuda.texture_srgb else 0, .max_level = @floatFromInt(levels - 1) };
+    try g.check(g.cu.cuTexObjectCreate(&out.object, &from, &how, null));
+}
+fn create(g: *Gpu, out: *Image, size: u32, blocks: []const u8, color: bool, stream: cuda.CUstream) !void {
+    const levels: c_uint = @ctz(size) - 1;
+    if (g.rack.take(size, color)) |x| out.* = x else try make(g, out, size, color);
     var at: usize = 0;
     for (0..levels) |k| {
         const n = @as(usize, size) >> @intCast(k + 2);
@@ -170,9 +216,6 @@ fn create(g: *Gpu, out: *Image, size: u32, blocks: []const u8, color: bool, stre
         try g.check(if (stream != null) g.cu.cuMemcpy2DAsync_v2(&copy, stream) else g.cu.cuMemcpy2D_v2(&copy));
         at += n * n * 16;
     }
-    const from = cuda.ResourceDescriptor{ .array = out.array };
-    const how = cuda.TextureDescriptor{ .flags = cuda.texture_normalized | if (color) cuda.texture_srgb else 0, .max_level = @floatFromInt(levels - 1) };
-    try g.check(g.cu.cuTexObjectCreate(&out.object, &from, &how, null));
 }
 
 /// Was an Normalen beim Verkleinern verlorengeht, wird Rauheit: sonst flimmert es in der Ferne.

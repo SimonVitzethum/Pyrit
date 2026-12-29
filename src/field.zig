@@ -161,6 +161,18 @@ fn half(data: [*]const u8, at: *usize) Half {
     at.* = std.mem.alignForward(usize, at.* + @sizeOf(Head) + n * 10 + @as(usize, h.list) * 2, 8);
     return .{ .head = h.*, .masks = p[0 .. n * 8], .refs = p[n * 8 ..][0 .. n * 2], .list = p[n * 10 ..][0 .. @as(usize, h.list) * 2] };
 }
+/// Ob in zwei gepackten Abschnitten dasselbe steht
+pub fn equal(a: [*]const u8, b: [*]const u8) bool {
+    if (a == b) return true;
+    var p = [2]usize{ 0, 0 };
+    for (0..2) |_| {
+        const x = half(a, &p[0]);
+        const y = half(b, &p[1]);
+        if (!std.meta.eql(x.head, y.head)) return false;
+        inline for (.{ "masks", "refs", "list" }) |f| if (!std.mem.eql(u8, @field(x, f), @field(y, f))) return false;
+    }
+    return true;
+}
 
 /// Wie in field.ptx.S
 /// Ein Achtel eines Abschnitts: Stelle in der Kachel (3 x 7 Bit) und seine 2^3 Bausteine
@@ -351,14 +363,13 @@ pub const Field = struct {
     exact_end: gpu.Ptr = 0,
     exact_left: usize = 0, // Platz am Ende des letzten Blocks
     /// Abgelöst, aber bis zum Umschalten noch zu sehen
-    old: std.ArrayList(struct { of: Sort, range: Ranges.Range, turn: u64 }) = .empty,
-    counts: [][2]u32 = &.{}, // Hilfsmittel von `set`
+    old: Queue(struct { of: Sort, range: Ranges.Range, turn: u64 }) = .{},
+    counts: [][5]u32 = &.{}, // Hilfsmittel von `set`: Abschnitte, wo sie in `order` liegen, wie viele davon Inhalt haben, und so viele Quader je Hälfte
     touched: std.ArrayList(u32) = .empty,
     turn: u64 = 0, // zählt die Aufrufe von `set`
     done: u64 = 0, // bis hierher ist alles auch gebaut
     kept: u64 = std.math.maxInt(u64), // ab hier zeigen veraltete Kacheln noch auf Abgelöstes
     hasty: bool = false, // gilt für den nächsten `set`
-    old_from: usize = 0, // davor ist alles schon zurückgegeben; `turn` wächst
     old_at: f64 = 0,
     old_records: std.ArrayList(Ranges.Range) = .empty,
     old_accels: std.ArrayList(gpu.Accel) = .empty,
@@ -427,7 +438,9 @@ pub const Field = struct {
     }
 
     pub fn bytes(f: *const Field) usize {
-        return f.records_gpu.capacity + f.masks_gpu.capacity + f.refs_gpu.capacity + f.lists_gpu.capacity;
+        var sum: usize = 0;
+        for ([_]*const gpu.Growing{ &f.records_gpu, &f.masks_gpu, &f.refs_gpu, &f.lists_gpu }) |b| sum += b.capacity.load(.monotonic);
+        return sum;
     }
 
     /// Ersetzt Abschnitte; `at` in Abschnitten ab dem Anfang des Felds. Was neu ist, liegt danach
@@ -467,11 +480,11 @@ pub const Field = struct {
         try f.masks_gpu.grow(f.g, @as(usize, f.bricks.end) * 8);
         try f.refs_gpu.grow(f.g, @as(usize, f.bricks.end) * 2);
         try f.lists_gpu.grow(f.g, @as(usize, f.lists.end) * 2);
-        try f.old.ensureUnusedCapacity(gpa, 32 * at.len);
+        try f.old.ensure(gpa, 32 * at.len);
         // Angefasst werden nur die Kacheln, um die es geht: `counts` ist sonst überall 0
         if (f.counts.len < g.tiles.len) {
-            const more = try gpa.alloc([2]u32, g.tiles.len);
-            @memset(more, .{ 0, 0 });
+            const more = try gpa.alloc([5]u32, g.tiles.len);
+            @memset(more, @splat(0));
             gpa.free(f.counts);
             f.counts = more;
         }
@@ -479,12 +492,18 @@ pub const Field = struct {
         f.touched.clearRetainingCapacity();
         try f.touched.ensureTotalCapacity(gpa, at.len);
         defer for (f.touched.items) |i| {
-            counts[i] = .{ 0, 0 };
+            counts[i] = @splat(0);
         };
-        for (at) |q| {
+        for (at, packs) |q, x| {
             const i = g.tileOf(q);
             if (counts[i][0] == 0) f.touched.appendAssumeCapacity(@intCast(i));
             counts[i][0] += 1;
+            counts[i][2] += @intFromBool(x != null);
+            var p: usize = 0;
+            if (x) |d| for (counts[i][3..5]) |*c| {
+                const mask: @Vector(8, u8) = @bitCast(half(d, &p).head.mask);
+                c.* += @popCount(@as(u8, @bitCast(mask != @as(@Vector(8, u8), @splat(0)))));
+            };
         }
         try g.waits.ensureUnusedCapacity(gpa, f.touched.items.len);
         // nach Kacheln geordnet: `order[counts[i][1]..][0..counts[i][0]]` gehört zu Kachel i
@@ -492,8 +511,14 @@ pub const Field = struct {
         for (f.touched.items) |i| {
             const t = &g.tiles[i];
             const n = counts[i][0];
-            try t.packs.ensureUnusedCapacity(gpa, n);
-            for (&t.rows) |*r| try r.ensureUnusedCapacity(gpa, 8 * n);
+            const come = counts[i][2]; // wer nur geht, braucht keinen Platz
+            if (come != 0) {
+                try t.packs.ensureUnusedCapacity(gpa, come);
+                // genau, was kommt: es sind Hunderttausende Abschnitte, und Durchsichtiges hat kaum einer
+                for (&t.rows, counts[i][3..5]) |*r, c| if (r.len == 0) {
+                    if (r.capacity < c or r.capacity > 2 * c) try r.setCapacity(gpa, c);
+                } else try r.ensureUnusedCapacity(gpa, c);
+            }
             counts[i][1] = sum_;
             sum_ += n;
         }
@@ -620,8 +645,8 @@ pub const Field = struct {
     const Before = enum { empty, shown, later };
     fn discard(f: *Field, rows: anytype, i: usize) void {
         const r = rows.items(.record)[i];
-        f.old.appendAssumeCapacity(.{ .of = .bricks, .range = .{ .start = r.first, .len = rows.items(.bricks)[i] }, .turn = f.turn });
-        f.old.appendAssumeCapacity(.{ .of = .lists, .range = .{ .start = r.list, .len = rows.items(.len)[i] }, .turn = f.turn });
+        f.old.push(.{ .of = .bricks, .range = .{ .start = r.first, .len = rows.items(.bricks)[i] }, .turn = f.turn });
+        f.old.push(.{ .of = .lists, .range = .{ .start = r.list, .len = rows.items(.len)[i] }, .turn = f.turn });
         rows.swapRemove(i);
     }
     /// Gepackter Abschnitt an einer Stelle der Welt (in Abschnitten)
@@ -726,35 +751,88 @@ pub const Field = struct {
         defer f.old_records.clearRetainingCapacity(); // auch nach einem Fehler: lieber verlieren als zweimal zurückgeben
         try f.records.giveAll(f.gpa, f.old_records.items);
         // Jedes Zurückgeben geht einmal durch alles Freie: also selten, und dann nicht zu viel zugleich
-        const list = f.old.items[f.old_from..];
+        const list = &f.old;
         var n: usize = 0;
         var end: usize = @min(list.len, 16384);
         while (n < end) {
             const mid = (n + end) / 2;
-            if (list[mid].turn < f.kept) n = mid + 1 else end = mid;
+            if (list.at(mid).turn < f.kept) n = mid + 1 else end = mid;
         }
         if (n == 0 or n < 4096 and system.now() - f.old_at < 200) return;
         f.old_at = system.now();
         const some = try f.gpa.alloc(Ranges.Range, n);
         defer f.gpa.free(some);
-        defer {
-            f.old_from += n;
-            if (f.old_from >= f.old.items.len / 2) {
-                f.old.replaceRangeAssumeCapacity(0, f.old_from, &.{});
-                f.old_from = 0;
-            }
-        }
+        defer f.old.drop(f.gpa, n);
         // je Sorte alle in einem Gang
         for ([_]*Ranges{ &f.bricks, &f.lists }, [_]Sort{ .bricks, .lists }) |r, of| {
             var k: usize = 0;
-            for (list[0..n]) |x| if (x.of == of and x.range.len != 0) {
+            for (0..n) |i| {
+                const x = list.at(i);
+                if (x.of != of or x.range.len == 0) continue;
                 some[k] = x.range;
                 k += 1;
-            };
+            }
             try r.giveAll(f.gpa, some[0..k]);
         }
     }
 };
+
+/// Eine Schlange aus gleich großen Blöcken: wächst, ohne je etwas umzukopieren
+fn Queue(comptime T: type) type {
+    return struct {
+        blocks: std.ArrayList(*[size]T) = .empty, // die benutzten vorn, dahinter leere
+        first: usize = 0,
+        len: usize = 0,
+
+        const Self = @This();
+        const size = 4096;
+
+        fn ensure(q: *Self, gpa: Allocator, more: usize) !void {
+            const need = (q.first + q.len + more) / size + 1;
+            try q.blocks.ensureTotalCapacity(gpa, need);
+            while (q.blocks.items.len < need) q.blocks.appendAssumeCapacity(try gpa.create([size]T));
+        }
+        fn push(q: *Self, x: T) void {
+            const i = q.first + q.len;
+            q.blocks.items[i / size][i % size] = x;
+            q.len += 1;
+        }
+        fn at(q: *const Self, i: usize) *const T {
+            return &q.blocks.items[(q.first + i) / size][(q.first + i) % size];
+        }
+        fn drop(q: *Self, gpa: Allocator, n: usize) void {
+            q.first += n;
+            q.len -= n;
+            std.mem.rotate(*[size]T, q.blocks.items, q.first / size);
+            q.first %= size;
+            const used = (q.first + q.len) / size + 1;
+            while (q.blocks.items.len > 2 * used + 64) gpa.destroy(q.blocks.pop().?);
+        }
+        fn deinit(q: *Self, gpa: Allocator) void {
+            for (q.blocks.items) |b| gpa.destroy(b);
+            q.blocks.deinit(gpa);
+        }
+    };
+}
+
+test "Schlange" {
+    const gpa = std.testing.allocator;
+    var q = Queue(u32){};
+    defer q.deinit(gpa);
+    var in: u32 = 0;
+    var out: u32 = 0;
+    for ([_][2]usize{ .{ 5000, 100 }, .{ 9000, 12000 }, .{ 1, 1901 }, .{ 700_000, 690_000 }, .{ 3, 10_003 } }) |x| {
+        try q.ensure(gpa, x[0]);
+        for (0..x[0]) |_| {
+            q.push(in);
+            in += 1;
+        }
+        for (0..x[1]) |i| try std.testing.expectEqual(out + @as(u32, @intCast(i)), q.at(i).*);
+        q.drop(gpa, x[1]);
+        out += @intCast(x[1]);
+        try std.testing.expectEqual(@as(usize, in - out), q.len);
+    }
+}
 
 test "gepackter Abschnitt" {
     var cells: Section = undefined;

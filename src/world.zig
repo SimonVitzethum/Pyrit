@@ -21,6 +21,7 @@ const optix = @import("optix.zig");
 const mesher = @import("mesher.zig");
 const caustic = @import("caustic.zig");
 const detail = @import("detail.zig");
+const cuda = @import("cuda.zig");
 const gpu = @import("gpu.zig");
 const dagm = @import("dag.zig");
 const fieldm = @import("field.zig");
@@ -34,12 +35,13 @@ pub const Error = error{ OutOfMemory, OutOfVideoMemory, Full, Gpu, NoDevice, Inv
 /// Freie Plätze je Abschnitt und am Ende der Liste: solange sie reichen, wird die
 /// Szenenstruktur nur angepasst
 const spare_section = 16;
+const tidy_step = 4096; // so viele unbenutzte Zellen dürfen liegen bleiben, ehe `tidy` sie vergisst
 const spare_scene = 256;
 /// Fertige Dreiecke zeigen kostet einen Neubau der Szene: höchstens jede so vielte Millisekunde geht dafür drauf
 pub const origin_step = 1024; // so weit reichen die Stellen, die der DAG kennt, bis sie sich wiederholen
 const show_share = 60;
 /// So viele Abschnitte liegen gefüllt bereit, bevor ihre Netze entstehen: genug, dass die Nachbarn meist schon da sind
-const ahead = 1024;
+const ahead = 2048;
 /// Das Anpassen lässt Hüllen wachsen, wenn Plätze wandern; sehr viel schlechter als ein
 /// Neubau wird die Struktur, wenn sie quer durch die Welt springen. Ab dieser Summe wird
 /// neu gebaut: ein neu vergebener Platz zählt `stray_slot`, eine bewegte Instanz 1.
@@ -64,10 +66,10 @@ const Pace = struct {
 };
 const max_triangles = 1 << 28; // so viel fasst die instanceId
 
-pub const Light = extern struct { position: [3]f32, intensity: f32, color: [3]f32, flicker: f32 = 0 };
-const GpuLight = Light;
-pub const light_reach = 14.0;
-const LightCell = extern struct { count: u32 = 0, index: [31]u32 = @splat(0) };
+const lamps = @import("lamps.zig");
+pub const Light = lamps.Light;
+pub const light_reach = lamps.reach;
+const LightCell = lamps.Cell;
 
 const now = @import("system.zig").now;
 
@@ -123,8 +125,14 @@ const Cell = struct {
     state: enum { bare, queued, built } = .bare, // `shared` fehlt, ist vorgemerkt oder angelegt
 };
 
+/// So viele Abschnitte je Achse teilen sich höchstens ein Netz. Mehr spart beim Nachladen, kostet aber bei jeder Änderung
+const group = [3]u32{ 4, 2, 4 };
+const group_len = group[0] * group[1] * group[2];
+
 const Section = struct {
-    geometry: Pair = .{ .{}, .{} },
+    geometry: Pair = .{ .{}, .{} }, // hat er `mates`, die aller zusammen, beim ersten von ihnen
+    mates: u32 = 0, // welche seiner Gruppe sich mit ihm ein Netz teilen, er selbst auch
+    picked: bool = false, // steht im Stapel, der gerade entsteht
     instances: Ranges.Range = .{}, // mit Reserve
     live: u32 = 0, // davon sichtbar
     shared: []Use = &.{}, // Zellen, die nicht ganz gefüllt sind
@@ -176,21 +184,27 @@ const Movers = struct {
         motion: gpu.Buffer = .{},
         base: usize = 0,
         turn: u32 = 0, // Stand der Welt darin; 0: noch keiner
+        swung: bool = false, // sie stehen gebogen darin
+        // der Baum darüber: jeder Satz hat seinen eigenen, denn der andere wird gerade gezeichnet
+        accel: gpu.Buffer = .{},
+        tree: u64 = 0,
+        how: gpu.Building = .once,
+        total: usize = 0,
+        world: u32 = 0,
+        fits: bool = false, // seit er entstand, hat sich nur wenig verschoben
     } = @splat(.{}),
     set: u1 = 0,
     shown: bool = false, // `sets[set]` gehört schon zu einem Bild
     moved: gpu.Buffer = .{},
-    accel: gpu.Buffer = .{},
+    hauled: bool = false, // was sich bewegt, kam über `haul`
+    picture: u32 = 0, // danach wurde er vorbereitet
+    lone: bool = false, // das letzte Bild liest nur seinen Satz, nicht die Instanzen der Welt
     accel_handle: u64 = 0,
     base: u32 = 0, // so viele Instanzen der Welt stehen davor
     present: bool = false,
     /// Wie alles stand, als die Szene zuletzt neu gebaut wurde
     built: std.ArrayList(struct { handle: u64, at: [3]f32, per_size: f32 }) = .empty,
-    built_total: usize = 0,
-    built_world: u32 = 0,
     adapt: bool = false, // seither nur wenig verschoben
-    how: gpu.Building = .once,
-    tree: u64 = 0,
 };
 
 const Wind = struct {
@@ -218,8 +232,12 @@ pub const World = struct {
     cells: Cells = .empty,
     handles: std.ArrayList(u32) = .empty,
     unused: std.ArrayList(u32) = .empty,
+    unused_seen: usize = 0, // so viele davon hat `freeUnused` schon angesehen
+    tidy_at: usize = tidy_step, // so viele, dann räumt `tidy` auf
     sections: []Section,
     unready: []bool, // je Abschnitt: sein Netz fehlt oder ist auch zu sehen falsch (`note`)
+    coming: []bool, // je Abschnitt: steht in `near_queue`, sein Inhalt kommt gleich
+    early: []Early, // je Gruppe, siehe `nearestLast`
     dirty: std.ArrayList(u32) = .empty,
     dag_gpu: gpu.Buffer = .{},
     dag_uploaded: usize = 0,
@@ -262,6 +280,9 @@ pub const World = struct {
     nothing: gpu.Accel, // Netz unbenutzter Plätze; leere Verweise lassen sich nicht anpassen
     instances_gpu: gpu.Buffer = .{},
     scene: gpu.Accel = .{},
+    /// `scene` ist nur ein Platzhalter: weht Wind, entsteht der Baum für jedes Bild neu (`join`), und
+    /// einen zweiten über dasselbe sähe niemand
+    hollow: bool = false,
 
     meshes: std.ArrayList(?FreeMesh) = .empty,
     placed: Map(u32, u32) = .empty, // Instanzplatz -> Netz
@@ -270,8 +291,9 @@ pub const World = struct {
     shapes: std.ArrayList(Shape) = .empty,
 
     left: std.ArrayList(u32) = .empty, // Knoten verlassener Abschnitte, noch nicht abgezählt
-    lights: std.ArrayList(GpuLight) = .empty,
+    lights: std.ArrayList(Light) = .empty,
     lights_dirty: bool = true,
+    lamps: lamps.Lamps,
     hurry: std.atomic.Value(bool) = .init(false), // aus einem anderen Faden: `follow` soll bald enden
     lights_gpu: gpu.Buffer = .{},
     grid_size: [3]u32,
@@ -289,6 +311,9 @@ pub const World = struct {
     movers: Movers = .{},
     shown: gpu.Buffer = .{}, // Instanzen der sichtbaren Szene, und derer, die nebenher entsteht
     shown_next: gpu.Buffer = .{},
+    seen: std.ArrayList(bool) = .empty, // je Platz in `instances_gpu`: steht dort etwas Sichtbares
+    seen_list: std.ArrayList(u32) = .empty, // und welche das sind
+    seen_gpu: gpu.Buffer = .{},
     wind: Wind = .{},
     wind_before: Wind = .{}, // im vorigen Bild
     flickers: bool = false, // es gibt flackernde Lichter
@@ -306,6 +331,7 @@ pub const World = struct {
     editing: bool = false,
     edits: usize = 0, // so viele Abschnitte sind seit dem letzten Übernehmen sichtbar anders
     quiet: bool = false, // was gerade geändert wird, war und bleibt verborgen
+    mesh_pace: MeshPace = .{},
     near_eye: [3]f32 = @splat(0), // darum liegt der Ausschnitt; das Nächste entsteht zuerst
     near_shown: f64 = 0, // wann zuletzt etwas davon sichtbar wurde
     tile_ms: f64 = 0.4, // so lange baut die GPU an einer Kachel des Felds, gelernt
@@ -316,8 +342,7 @@ pub const World = struct {
     near_box: [2][2]f32 = .{ .{ 1e9, -1e9 }, .{ 1e9, -1e9 } }, // x und z: darin ist alles als Dreiecke da
 
     mesh: mesher.Mesh = .{}, // Arbeitsspeicher
-    shared_list: std.ArrayList(Use) = .empty,
-    small_list: std.ArrayList(struct { use: Use, hidden: [2]u8 }) = .empty,
+    drafts: [2 * group_len]Draft = @splat(.{}),
     batch: Batch = .{},
 
     pub fn init(gpa: Allocator, g: *Gpu, size: [3]u32) Error!World {
@@ -335,6 +360,11 @@ pub const World = struct {
         const unready = try gpa.alloc(bool, n);
         errdefer gpa.free(unready);
         @memset(unready, false);
+        const coming = try gpa.alloc(bool, n);
+        errdefer gpa.free(coming);
+        @memset(coming, false);
+        const early = try gpa.alloc(Early, n);
+        errdefer gpa.free(early);
         const sections = try gpa.alloc(Section, n);
         errdefer gpa.free(sections);
         @memset(sections, .{});
@@ -342,7 +372,7 @@ pub const World = struct {
         var nodes: std.ArrayList(u32) = .empty;
         errdefer nodes.deinit(gpa);
         try nodes.appendNTimes(gpa, 0, n + 1);
-        return .{ .unready = unready, .nodes = nodes, .gpa = gpa, .g = g, .size = size, .sections_size = s, .grid_size = grid, .dag = d, .sections = sections, .nothing = nothing };
+        return .{ .unready = unready, .coming = coming, .early = early, .nodes = nodes, .gpa = gpa, .g = g, .size = size, .sections_size = s, .grid_size = grid, .lamps = .{ .gpa = gpa }, .dag = d, .sections = sections, .nothing = nothing };
     }
 
     /// Unsichtbarer Platz; er liegt dort, wo er später gebraucht wird.
@@ -355,6 +385,7 @@ pub const World = struct {
         if (w.field) |*f| f.deinit();
         w.g.freeAccel(&w.nothing);
         w.batch.deinit(gpa);
+        for (&w.drafts) |*d| d.deinit(gpa);
         for (w.sections) |*s| {
             for (&s.geometry) |*x| w.g.freeAccel(&x.accel);
             gpa.free(s.shared);
@@ -373,17 +404,22 @@ pub const World = struct {
         while (far.next()) |d| for (&d.geometry) |*x| w.g.freeAccel(&x.accel);
         w.distant.deinit(gpa);
         w.lenses.deinit(gpa);
+        w.seen.deinit(gpa);
+        w.seen_list.deinit(gpa);
         for (w.distant_queue.items[w.distant_done..]) |q| w.freeBlock(q.block);
         for (w.retired.items) |*x| w.g.freeAccel(&x.accel);
         w.g.freeAccel(&w.next);
         w.g.freeAccel(&w.scene);
         for ([_]*gpu.Growing{ &w.attributes_gpu, &w.smooth_gpu }) |b| b.deinit(w.g);
         inline for (.{ "last", "meshes", "built" }) |f| @field(w.movers, f).deinit(gpa);
-        for ([_]*gpu.Buffer{ &w.movers.sets[0].instances, &w.movers.sets[1].instances, &w.movers.sets[0].motion, &w.movers.sets[1].motion, &w.movers.moved, &w.movers.accel, &w.shown, &w.shown_next, &w.dag_gpu, &w.nodes_gpu, &w.instances_gpu, &w.lights_gpu, &w.grid_gpu }) |b| b.deinit(w.g);
+        for ([_]*gpu.Buffer{ &w.movers.sets[0].instances, &w.movers.sets[1].instances, &w.movers.sets[0].motion, &w.movers.sets[1].motion, &w.movers.moved, &w.movers.sets[0].accel, &w.movers.sets[1].accel, &w.seen_gpu, &w.shown, &w.shown_next, &w.dag_gpu, &w.nodes_gpu, &w.instances_gpu, &w.lights_gpu, &w.grid_gpu }) |b| b.deinit(w.g);
         gpa.free(w.sections);
         gpa.free(w.unready);
+        gpa.free(w.coming);
+        gpa.free(w.early);
         w.endSweep();
         w.dag.deinit();
+        w.lamps.deinit();
         w.cells.deinit(gpa);
         w.placed.deinit(gpa);
         w.mesh.deinit(gpa);
@@ -392,7 +428,7 @@ pub const World = struct {
         w.attributes.free.deinit(gpa);
         w.slots.free.deinit(gpa);
         w.numbers.free.deinit(gpa);
-        inline for (.{ "left", "restless", "nodes", "nodes_dirty", "later_nodes", "later_instances", "handles", "unused", "dirty", "instances", "instances_dirty", "meshes", "shapes", "lights", "retired", "shared_list", "small_list", "distant_queue", "near_queue" }) |f| @field(w, f).deinit(gpa);
+        inline for (.{ "left", "restless", "nodes", "nodes_dirty", "later_nodes", "later_instances", "handles", "unused", "dirty", "instances", "instances_dirty", "meshes", "shapes", "lights", "retired", "distant_queue", "near_queue" }) |f| @field(w, f).deinit(gpa);
         w.* = undefined;
     }
 
@@ -1239,9 +1275,11 @@ pub const World = struct {
         // Verschoben um einen guten Teil der eigenen Größe: dann lohnt ein neuer Baum
         m.adapt = m.adapt and m.built.items.len == list.len and !job.other.load(.monotonic) and job.drift.load(.monotonic) < list.len * Placing.drift_unit / 2;
         if (!m.adapt) {
+            for (&m.sets) |*x| x.fits = false;
             try m.built.resize(w.gpa, list.len);
             w.g.crew.run(&job, Placing.remember, list.len, 4096);
         }
+        m.hauled = staged != null;
         if (staged != null) try w.g.launch(room, &.{ .{ .at = 0, .bytes = size, .to = set.instances.ptr + start }, .{ .at = moves, .bytes = moves_size, .to = set.motion.ptr } }) else {
             try w.g.write(set.instances.ptr + start, room[0..size]);
             try w.g.write(set.motion.ptr, room[moves..]);
@@ -1340,6 +1378,10 @@ pub const World = struct {
             return true;
         }
     };
+    /// Bewegt sich etwas in der Welt selbst?
+    fn stirs(w: *const World) bool {
+        return w.drifting or (w.swaying and w.wind.strength > 0);
+    }
     /// Welt und Bewegtes in einer Szene, für jedes Bild neu: so genügt jedem Strahl ein Durchlauf.
     /// Zwei Szenen nacheinander kosten bei jedem Strahl fast das Doppelte, der Neubau nur einmal.
     pub fn join(w: *World, eye: [3]f32, pixel: f32) Error!void {
@@ -1347,40 +1389,67 @@ pub const World = struct {
         m.accel_handle = 0;
         const count = if (m.present) m.count else 0;
         const base = if (w.scene.handle != 0) w.shown_count else 0;
-        const windy = (w.drifting or (w.swaying and w.wind.strength > 0)) and base != 0;
-        if (count == 0 and !windy) return;
+        const windy = w.stirs() and base != 0;
+        if (count == 0 and !windy and !(w.hollow and base != 0)) {
+            m.lone = false;
+            return;
+        }
         const size = @sizeOf(optix.Instance);
-        const set = &m.sets[m.set];
         const copy = w.g.cu.cuMemcpyDtoDAsync_v2;
-        try w.g.receive();
+        // Neben dem laufenden Bild, wenn es geht: dann beginnt das nächste gleich nach ihm
+        const again = m.shown and w.g.drawing and m.picture != w.g.picture; // dieser Satz gehört dem laufenden
+        const stream = if (count == 0 or m.hauled) try w.lane() else w.g.stream;
+        m.lone = false;
+        if (stream != w.g.ahead) {
+            w.g.tied = true;
+            try w.g.receive();
+        } else if (again) {
+            const from = &m.sets[m.set];
+            m.set ^= 1;
+            const to = &m.sets[m.set];
+            try to.instances.reserve(w.g, (base + count) * size);
+            try to.motion.reserve(w.g, (count + 1) * @sizeOf(Motion));
+            if (count != 0) {
+                try w.g.check(copy(to.instances.ptr + base * size, from.instances.ptr + from.base * size, count * size, stream));
+                try w.g.check(copy(to.motion.ptr, from.motion.ptr, (count + 1) * @sizeOf(Motion), stream));
+            }
+            to.base = base;
+            to.turn = 0;
+        }
+        const set = &m.sets[m.set];
         m.shown = true;
+        m.picture = w.g.picture;
         if (set.base != base) {
             // die Welt davor ist inzwischen eine andere: Platz machen
             try m.moved.reserve(w.g, count * size);
-            try w.g.check(copy(m.moved.ptr, set.instances.ptr + set.base * size, count * size, w.g.stream));
+            try w.g.check(copy(m.moved.ptr, set.instances.ptr + set.base * size, count * size, stream));
             try set.instances.reserve(w.g, (base + count) * size);
-            try w.g.check(copy(set.instances.ptr + base * size, m.moved.ptr, count * size, w.g.stream));
+            try w.g.check(copy(set.instances.ptr + base * size, m.moved.ptr, count * size, stream));
             set.base = base;
             set.turn = 0;
         }
-        if (base != 0 and set.turn != w.shown_turn) try w.g.check(copy(set.instances.ptr, w.shown.ptr, base * size, w.g.stream));
+        // im Wind schreibt der Kernel selbst alles; ist die Welt noch dieselbe, nur, was sich biegt
+        const other = set.turn != w.shown_turn;
+        if (base != 0 and !windy and (other or set.swung)) try w.g.check(copy(set.instances.ptr, w.shown.ptr, base * size, stream));
         set.turn = w.shown_turn;
+        set.swung = windy;
         if (windy) {
             const wind = &w.wind;
             const old = if (w.wind_before.strength > 0) &w.wind_before else wind;
             const b = &w.near_box;
-            try w.g.sway(&.{ .from = w.shown.ptr, .to = set.instances.ptr, .count = @intCast(base), .pixel = pixel, .eye = eye, .strength = .{ wind.strength, old.strength }, .direction = wind.direction, .box = .{ b[0][0], b[0][1], b[1][0], b[1][1] }, .phase = wind.phases(), .phase_before = old.phases(), .tide = .{ wind.tide(), if (@abs(w.wind_before.time - wind.time) < 1) w.wind_before.tide() else wind.tide() } });
-            // beim nächsten Mal ohne Wind steht alles wieder an seinem Platz
-            set.turn = 0;
+            try w.g.sway(stream, &.{ .from = w.shown.ptr, .to = set.instances.ptr, .count = @intCast(base), .pixel = pixel, .eye = eye, .strength = .{ wind.strength, old.strength }, .direction = wind.direction, .box = .{ b[0][0], b[0][1], b[1][0], b[1][1] }, .phase = wind.phases(), .phase_before = old.phases(), .tide = .{ wind.tide(), if (@abs(w.wind_before.time - wind.time) < 1) w.wind_before.tide() else wind.tide() }, .whole = @intFromBool(other) });
         }
         w.wind_before = w.wind;
         const total = base + count;
-        const how: gpu.Building = if (total < 4096) .once else if (m.adapt and m.how != .once and m.built_total == total and m.built_world == w.shown_turn) .adapt else .keep;
-        m.accel_handle = try w.g.buildFast(&m.accel, set.instances.ptr, total, how, m.tree);
-        m.tree = m.accel_handle;
-        m.how = how;
-        m.built_total = total;
-        m.built_world = w.shown_turn;
+        const how: gpu.Building = if (total < 4096) .once else if (m.adapt and set.fits and set.how != .once and set.total == total and set.world == w.shown_turn) .adapt else .keep;
+        set.tree = try w.g.buildFast(&set.accel, set.instances.ptr, total, how, set.tree, stream == w.g.ahead);
+        m.accel_handle = set.tree;
+        try w.g.arrive(stream);
+        m.lone = true;
+        set.how = how;
+        set.total = total;
+        set.world = w.shown_turn;
+        set.fits = true;
         m.adapt = true;
         m.base = @intCast(base);
     }
@@ -1406,11 +1475,40 @@ pub const World = struct {
         if (strength > 0 and w.swaying) try w.g.enable(2);
         w.wind = .{ .direction = .{ direction[0] / l, direction[1] / l }, .strength = strength, .time = time };
     }
-    /// Hält fest, woraus die Szene besteht, die gerade gebaut wird
-    fn preserve(w: *World, to: *gpu.Buffer) Error!void {
-        const bytes = w.built * @sizeOf(optix.Instance);
-        try to.reserve(w.g, bytes);
-        try w.g.check(w.g.cu.cuMemcpyDtoDAsync_v2(to.ptr, w.instances_gpu.ptr, bytes, w.g.stream));
+    /// Wo die Instanzen des nächsten Bilds entstehen: neben dem laufenden, wenn das sie nicht selbst liest und nichts
+    /// davon schon hinter ihm wartet
+    fn lane(w: *World) Error!cuda.CUstream {
+        if (w.g.drawing and !w.g.tied and w.hollow and w.stirs() and w.movers.lone) return w.g.leave();
+        w.g.tied = true;
+        return w.g.stream;
+    }
+    /// Hält fest, was in der Szene zu sehen ist, die gerade gebaut wird, dicht an dicht, und nennt
+    /// die Anzahl. Leere und verdeckte Plätze braucht nur der Baum, der sich anpassen lässt; in dem,
+    /// der jedes Bild neu entsteht (`join`), kosteten sie Bauzeit und machten ihn schlechter.
+    fn preserve(w: *World, stream: cuda.CUstream, to: *gpu.Buffer) Error!usize {
+        const list = &w.seen_list;
+        list.clearRetainingCapacity();
+        try list.ensureTotalCapacity(w.gpa, w.built);
+        for (w.seen.items[0..@min(w.built, w.seen.items.len)], 0..) |seen, i| {
+            // ohne Sprung: gut die Hälfte ist zu sehen, bunt gemischt
+            list.allocatedSlice()[list.items.len] = @intCast(i);
+            list.items.len += @intFromBool(seen);
+        }
+        if (list.items.len == 0) return 0;
+        // Auf eine runde Zahl aufgefüllt mit etwas Verdecktem: dahinter stehen die bewegten Dinge, und die
+        // müssten sonst mit jeder Änderung umziehen
+        const full = std.mem.alignForward(usize, list.items.len, 1024);
+        if (std.mem.indexOfScalar(bool, w.seen.items[0..@min(w.built, w.seen.items.len)], false)) |none| try list.appendNTimes(w.gpa, @intCast(none), full - list.items.len);
+        const count = list.items.len;
+        try to.reserve(w.g, count * @sizeOf(optix.Instance));
+        try w.seen_gpu.reserve(w.g, count * 4);
+        try w.g.send(stream, w.seen_gpu.ptr, std.mem.sliceAsBytes(list.items));
+        try w.g.pick(stream, w.instances_gpu.ptr, w.seen_gpu.ptr, to.ptr, @intCast(count));
+        return count;
+    }
+    /// Merkt sich, was auf der GPU zu sehen ist: Wartendes steht dort noch nicht.
+    fn noteSeen(w: *World, start: usize, until: usize) void {
+        for (w.seen.items[start..until], w.instances.items[start..until]) |*s, *x| s.* = x.visibilityMask != 0;
     }
 
     // ------------------------------------------------------------ Feld
@@ -1616,6 +1714,17 @@ pub const World = struct {
             }
             o.* = f.seatOf(o.*);
         }
+        // Was dasselbe noch einmal ist, etwa vorab berechnetes Gelände, das nun wirklich eintrifft, behält sein Netz
+        const same = try w.gpa.alloc(bool, at.len);
+        defer w.gpa.free(same);
+        var changed: usize = 0;
+        for (same, at, packs) |*x, q, new| {
+            var s: [3]i32 = undefined;
+            for (&s, q, f.origin) |*a, b, o| a.* = @divExact(o, 16) + @as(i32, @intCast(b));
+            const old = f.packAt(s);
+            x.* = if (old != null and new != null) fieldm.equal(old.?, new.?) else old == null and new == null;
+            changed += @intFromBool(!x.*);
+        }
         f.hasty = !unseen;
         defer f.hasty = false;
         try f.set(&f.base, signed, packs);
@@ -1623,14 +1732,15 @@ pub const World = struct {
         w.quiet = unseen;
         // Wenige Abschnitte bekommen ihr Netz sofort. Bei vielen zeigt das Feld das Neue, und die
         // Netze folgen in Scheiben: dann kostet es kaum mehr, ob ein Haus verschwindet oder ein Berg
-        if (!unseen) w.edits += at.len;
+        if (!unseen) w.edits += changed;
         const late = !unseen and w.edits > most_direct;
         w.editing = true;
         defer {
             w.quiet = false;
             w.editing = false;
         }
-        for (at) |q| {
+        for (at, same) |q, kept| {
+            if (kept) continue;
             var s: [3]i32 = undefined;
             for (&s, q, f.origin) |*a, b, o| a.* = @divExact(o, 16) + @as(i32, @intCast(b));
             if (!w.following or !w.holds(s)) continue;
@@ -1656,6 +1766,11 @@ pub const World = struct {
         }
     }
     fn conceal(w: *World, s: *Section) Error!void {
+        const index: u32 = @intCast((@intFromPtr(s) - @intFromPtr(w.sections.ptr)) / @sizeOf(Section));
+        if (s.mates != 0) try w.concealOne(&w.sections[w.mate(index, @ctz(s.mates)).?]); // dort hängt das Netz
+        try w.concealOne(s);
+    }
+    fn concealOne(w: *World, s: *Section) Error!void {
         if (s.hidden or s.instances.len == 0) return;
         for (w.instances.items[s.instances.start..][0..s.instances.len]) |*x| x.visibilityMask = 0;
         try w.instances_dirty.append(w.gpa, s.instances);
@@ -1664,6 +1779,7 @@ pub const World = struct {
     fn enqueue(w: *World, s: [3]i32) Error!void {
         try w.near_queue.append(w.gpa, s);
         w.sections[w.indexOf(s)].queued = true;
+        w.coming[w.indexOf(s)] = true;
         w.note(w.indexOf(s));
     }
     fn holds(w: *const World, s: [3]i32) bool {
@@ -1710,6 +1826,7 @@ pub const World = struct {
     pub fn follow(w: *World, eye: [3]f32, ms: f64, out: *Changed) Error!bool {
         const f = if (w.field) |*f| f else return invalid("es gibt kein Feld", .{});
         const end = now() + ms;
+        w.mesh_pace.travel(w.near_eye, eye, @floatFromInt(@min(w.size[0], w.size[2]) / 2));
         w.near_eye = eye;
         const before = .{ w.instances_dirty.items.len, w.nodes_dirty.items.len };
         defer w.setAside(before[0], before[1]) catch {
@@ -1725,50 +1842,37 @@ pub const World = struct {
             try w.enqueue(s);
             _ = w.restless.swapRemove(k_);
         }
-        if (w.near_queue.items.len == 0 and w.dirty.items.len == 0 and w.restless.items.len == 0) {
-            var to = w.origin;
-            var far = !w.following;
-            for (&to, eye, w.size, fieldm.wide, f.origin, f.size) |*o, e, n, k, from, whole| {
-                const step = @as(i32, @intCast(k)) * 16;
-                if (n >= whole * 16) {
-                    o.* = from; // passt ganz hinein
-                    continue;
-                }
-                const half: i32 = @intCast(n / 2);
-                const want = from + @divFloor(@as(i32, @intFromFloat(@floor(e))) - half - from + @divExact(step, 2), step) * step;
-                const off = @as(i32, @intFromFloat(@floor(e))) - half - o.*;
-                if (@abs(off) > @divExact(step, 2) + 16) far = true else if (w.following) continue;
-                o.* = want;
+        // Der Ausschnitt zieht mit, auch wenn noch nicht alles darin fertig ist: sonst entstünden bei einem langen Flug
+        // Netze weit hinten, und zu sehen wäre nur das Feld
+        if (w.whereTo(eye)) |to| {
+            const old = w.origin;
+            const all = !w.following;
+            try w.letGo(to);
+            try w.move(to);
+            w.following = true;
+            for (0..2) |k| {
+                const q = 2 * k;
+                const lo: f32 = @floatFromInt(to[q]);
+                const hi = lo + @as(f32, @floatFromInt(w.size[q]));
+                w.near_box[k] = if (all) .{ 1e9, -1e9 } else .{ @max(w.near_box[k][0], lo), @min(w.near_box[k][1], hi) };
             }
-            if (far and !(w.following and std.mem.eql(i32, &to, &w.origin))) {
-                const old = w.origin;
-                const all = !w.following;
-                try w.move(to);
-                w.following = true;
-                for (0..2) |k| {
-                    const q = 2 * k;
-                    const lo: f32 = @floatFromInt(to[q]);
-                    const hi = lo + @as(f32, @floatFromInt(w.size[q]));
-                    w.near_box[k] = if (all) .{ 1e9, -1e9 } else .{ @max(w.near_box[k][0], lo), @min(w.near_box[k][1], hi) };
+            var s: [3]i32 = undefined;
+            for (0..w.sections_size[0]) |x| for (0..w.sections_size[2]) |z| for (0..w.sections_size[1]) |y| {
+                for (&s, to, [3]usize{ x, y, z }) |*a, o, q| a.* = @divExact(o, 16) + @as(i32, @intCast(q));
+                const had = !all and for (s, old, w.size) |a, o, n| {
+                    if (a * 16 < o or a * 16 + 16 > o + @as(i32, @intCast(n))) break false;
+                } else true;
+                if (!had and w.holds(s) and f.packAt(s) != null) try w.enqueue(s);
+            };
+            // das Nächste zuletzt: von hinten geht es los
+            const Order = struct {
+                w: *const World,
+                fn more(q: @This(), a: [3]i32, b: [3]i32) bool {
+                    return q.w.tileDistance(a) > q.w.tileDistance(b);
                 }
-                var s: [3]i32 = undefined;
-                for (0..w.sections_size[0]) |x| for (0..w.sections_size[2]) |z| for (0..w.sections_size[1]) |y| {
-                    for (&s, to, [3]usize{ x, y, z }) |*a, o, q| a.* = @divExact(o, 16) + @as(i32, @intCast(q));
-                    const had = !all and for (s, old, w.size) |a, o, n| {
-                        if (a * 16 < o or a * 16 + 16 > o + @as(i32, @intCast(n))) break false;
-                    } else true;
-                    if (!had and w.holds(s) and f.packAt(s) != null) try w.enqueue(s);
-                };
-                // das Nächste zuletzt: von hinten geht es los
-                const Order = struct {
-                    w: *const World,
-                    fn more(q: @This(), a: [3]i32, b: [3]i32) bool {
-                        return q.w.tileDistance(a) > q.w.tileDistance(b);
-                    }
-                };
-                std.mem.sort([3]i32, w.near_queue.items, Order{ .w = w }, Order.more);
-                w.near_pending = true;
-            }
+            };
+            std.mem.sort([3]i32, w.near_queue.items, Order{ .w = w }, Order.more);
+            w.near_pending = true;
         }
         while (w.near_queue.items.len != 0 and w.dirty.items.len < ahead and !w.over(end)) {
             const s = w.near_queue.items[w.near_queue.items.len - 1];
@@ -1776,6 +1880,7 @@ pub const World = struct {
             w.near_queue.items.len -= 1;
             const x = &w.sections[w.indexOf(s)];
             x.queued = false;
+            w.coming[w.indexOf(s)] = false;
             w.note(w.indexOf(s));
             if (x.hidden and !x.dirty) try w.mark(w.indexOf(s)); // am Ende doch wie vorher
         }
@@ -1791,6 +1896,45 @@ pub const World = struct {
             }
         }
         return !w.near_pending;
+    }
+    /// Wohin der Ausschnitt rücken muss, damit das Auge in seiner Mitte bleibt; null: er liegt noch gut
+    fn whereTo(w: *const World, eye: [3]f32) ?[3]i32 {
+        const f = &w.field.?;
+        var to = w.origin;
+        var far = !w.following;
+        for (&to, eye, w.size, fieldm.wide, f.origin, f.size) |*o, e, n, k, from, whole| {
+            const step = @as(i32, @intCast(k)) * 16;
+            if (n >= whole * 16) {
+                o.* = from; // passt ganz hinein
+                continue;
+            }
+            const half: i32 = @intCast(n / 2);
+            const want = from + @divFloor(@as(i32, @intFromFloat(@floor(e))) - half - from + @divExact(step, 2), step) * step;
+            const off = @as(i32, @intFromFloat(@floor(e))) - half - o.*;
+            if (@abs(off) > @divExact(step, 2) + 16) far = true else if (w.following) continue;
+            o.* = want;
+        }
+        return if (far and !(w.following and std.mem.eql(i32, &to, &w.origin))) to else null;
+    }
+    /// Streicht vorgemerkte Abschnitte, die nicht mehr im Ausschnitt liegen, sobald er bei `to` steht
+    fn letGo(w: *World, to: [3]i32) Error!void {
+        for ([_]*std.ArrayList([3]i32){ &w.near_queue, &w.restless }) |list| {
+            var n: usize = 0;
+            for (list.items) |s| {
+                const stays = for (s, to, w.size) |a, o, l| {
+                    if (a * 16 < o or a * 16 + 16 > o + @as(i32, @intCast(l))) break false;
+                } else true;
+                if (stays) {
+                    list.items[n] = s;
+                    n += 1;
+                    continue;
+                }
+                w.sections[w.indexOf(s)].queued = false;
+                w.coming[w.indexOf(s)] = false;
+                w.note(w.indexOf(s));
+            }
+            list.items.len = n;
+        }
     }
     /// Hält getrennt, was in diesem Aufruf dazukam und noch nicht zu sehen ist.
     fn setAside(w: *World, instances: usize, nodes: usize) Error!void {
@@ -1813,9 +1957,15 @@ pub const World = struct {
         const f = if (w.field) |*f| f else return;
         if (!w.following and !w.covered) return;
         w.covered = w.following;
+        var any = false;
+        defer if (any) {
+            w.mesh_pace.way = 0;
+            w.mesh_pace.futile = std.math.inf(f32);
+        };
         for (f.base.tiles, 0..) |*t, i| {
             if (!t.near and !w.reaches(f, i)) continue; // weitaus die meisten
             const near = w.following and w.isNear(f, f.tileIn(i));
+            any = any or near;
             if (near == t.near or partly and near) continue;
             t.near = near;
             if (!near) t.hasty = true; // jetzt ist sie selbst zu sehen
@@ -1825,7 +1975,7 @@ pub const World = struct {
         }
     }
     /// Ob die Kachel in dem Ausschnitt liegen kann, der Netze hat: sie steht irgendwo im Raster, das im Kreis weiterläuft
-    fn reaches(w: *const World, f: *const fieldm.Field, i: usize) bool {
+    pub fn reaches(w: *const World, f: *const fieldm.Field, i: usize) bool {
         if (!w.following) return false;
         const n = f.base.count;
         const seat = [3]usize{ i % n[0], 0, i / n[0] / n[1] };
@@ -1891,7 +2041,7 @@ pub const World = struct {
     }
     /// Ein neues Bild beginnt
     pub fn renew(w: *World) void {
-        w.spare_ms = w.beside_ms;
+        w.spare_ms = @min(@max(w.spare_ms, 0) + w.beside_ms, 2 * w.beside_ms); // nicht jedes übernimmt etwas
         w.tiles_fresh = true;
     }
     fn buildField(w: *World, later: bool, partly: bool) Error!void {
@@ -1972,43 +2122,42 @@ pub const World = struct {
     }
 
     fn uploadLights(w: *World) Error!void {
-        const n = w.grid_size;
-        const grid = try w.gpa.alloc(LightCell, @as(usize, n[0]) * n[1] * n[2]);
-        defer w.gpa.free(grid);
-        @memset(grid, .{});
-        for (w.lights.items, 0..) |l, i| {
-            var lo: [3]i32 = undefined;
-            var len: [3]usize = undefined;
-            for (0..3) |a| {
-                const low: f32 = @floatFromInt(w.origin[a] >> 4);
-                const top = low + @as(f32, @floatFromInt(w.sections_size[a] - 1));
-                lo[a] = @intFromFloat(std.math.clamp(@floor((l.position[a] - light_reach) / 16), low, top));
-                len[a] = @intCast(@as(i32, @intFromFloat(std.math.clamp(@floor((l.position[a] + light_reach) / 16), low, top))) - lo[a] + 1);
-            }
-            for (0..len[2]) |k| for (0..len[1]) |j| for (0..len[0]) |i_| {
-                const at = [3]i32{ lo[0] + @as(i32, @intCast(i_)), lo[1] + @as(i32, @intCast(j)), lo[2] + @as(i32, @intCast(k)) };
-                var d2: f32 = 0;
-                for (at, l.position) |c, p| {
-                    const a: f32 = @floatFromInt(c * 16);
-                    const d = @max(0, @max(a - p, p - a - 16));
-                    d2 += d * d;
-                }
-                var q: [3]usize = undefined;
-                for (&q, at, n) |*a, c, m| a.* = @intCast(c & @as(i32, @intCast(m - 1)));
-                const g = &grid[q[0] + n[0] * (q[2] + n[2] * q[1])];
-                if (d2 < light_reach * light_reach and g.count < g.index.len) {
-                    g.index[g.count] = @intCast(i);
-                    g.count += 1;
-                }
-            };
-        }
+        const l = &w.lamps;
+        var low: [3]i32 = undefined;
+        for (&low, w.origin) |*a, b| a.* = b >> 4;
+        const cells = @as(usize, w.grid_size[0]) * w.grid_size[1] * w.grid_size[2];
+        const size = @sizeOf(LightCell);
+        errdefer l.window.n = @splat(0); // beim nächsten Mal ganz von vorn
+        if (w.grid_gpu.capacity < cells * size) l.window.n = @splat(0);
+        l.crew = &w.g.crew;
+        try l.set(w.lights.items, .{ .low = low, .size = w.sections_size, .n = w.grid_size });
         // was flackert, lesen auch die späten Durchläufe des Bildes davor
         if (w.flickers) try w.g.settle();
-        try w.grid_gpu.reserve(w.g, grid.len * @sizeOf(LightCell));
-        try w.g.write(w.grid_gpu.ptr, std.mem.sliceAsBytes(grid));
-        try w.lights_gpu.reserve(w.g, @max(1, w.lights.items.len) * @sizeOf(GpuLight));
-        try w.g.write(w.lights_gpu.ptr, std.mem.sliceAsBytes(w.lights.items));
+        if (l.whole) {
+            try w.grid_gpu.reserve(w.g, cells * size);
+            try w.g.clear(w.grid_gpu.ptr, cells * size);
+        }
+        try w.writeSpots(w.grid_gpu.ptr, LightCell, l.grid, l.cells.items);
+        const count = l.lights.items.len;
+        if (@max(1, count) * @sizeOf(Light) > w.lights_gpu.capacity) {
+            try w.lights_gpu.reserve(w.g, (count + count / 4 + 1) * @sizeOf(Light));
+            try w.g.write(w.lights_gpu.ptr, std.mem.sliceAsBytes(l.lights.items));
+        } else try w.writeSpots(w.lights_gpu.ptr, Light, l.lights.items, l.changed.items);
+        l.sent();
         w.lights_dirty = false;
+    }
+    /// Schreibt von `all` die Stellen `spots` (ordnet sie dabei). Kleine Lücken mitzuschreiben ist
+    /// billiger als ein weiterer Auftrag.
+    fn writeSpots(w: *World, to: gpu.Ptr, comptime T: type, all: []const T, spots: []u32) Error!void {
+        std.mem.sortUnstable(u32, spots, {}, std.sort.asc(u32));
+        var from: usize = 0;
+        while (from < spots.len) {
+            var until = from + 1;
+            while (until < spots.len and spots[until] - spots[until - 1] <= 16) until += 1;
+            const first = spots[from];
+            try w.g.write(to + @as(u64, first) * @sizeOf(T), std.mem.sliceAsBytes(all[first .. spots[until - 1] + 1]));
+            from = until;
+        }
     }
 
     // ------------------------------------------------------------ Übernehmen
@@ -2043,6 +2192,7 @@ pub const World = struct {
             try w.g.awaitScene();
             w.g.freeAccel(&w.scene);
             w.scene = w.next;
+            w.hollow = false;
             w.next = .{};
             std.mem.swap(gpu.Buffer, &w.shown, &w.shown_next);
             w.shown_count = w.shown_next_count;
@@ -2053,6 +2203,9 @@ pub const World = struct {
         out.stats.sections = @intCast(w.dirty.items.len);
         // Mit einem Feld eilt kein Netz: solange es fehlt, ist dort das Feld selbst zu sehen
         const direct = w.following and ms == null;
+        // Was um die Kamera schon als Dreiecke da ist, hilft gleich, nicht erst, wenn alles da ist. Dann aber ohne neue
+        // Netze: auf die müsste das nächste Bild warten
+        const part = w.following and ms != null and now() - w.near_shown > @max(50, show_share * w.g.scene_ms);
         if (direct) {
             // Wenige Abschnitte lohnen es sofort, sonst fiele die ganze Kachel auf das Feld zurück
             var n: usize = w.dirty.items.len; // Eiliges nach hinten: dort fängt `rebuild` an
@@ -2067,21 +2220,27 @@ pub const World = struct {
             if (edited <= most_direct) while (w.dirty.items.len > n and now() < until) try w.rebuild(until, n);
             try w.hideOld();
             w.edits = 0;
-        } else {
-            if (w.following and ms != null) w.nearestLast();
-            try w.rebuild(end, 0);
+        } else if (!part and !(w.following and w.vain())) {
+            const many = w.dirty.items.len;
+            const from = now();
+            const keep = if (w.following and ms != null) w.nearestLast() else 0;
+            try w.rebuild(end, keep);
+            w.mesh_pace.note(from, many - w.dirty.items.len, w.dirty.items.len > keep + w.drafts.len);
         }
         out.stats.sections -= @intCast(w.dirty.items.len);
         if (w.dirty.items.len == 0 or direct) try w.buildDistant(end);
         out.stats.waiting = @intCast(w.dirty.items.len + w.near_queue.items.len + w.restless.items.len + w.distant_queue.items.len - w.distant_done);
         w.settle(if (direct and w.g.drawing) now() + 0.5 else end); // neben einem Bild eilt es nicht
-        // Was um die Kamera schon als Dreiecke da ist, hilft gleich, nicht erst, wenn alles da ist
-        const part = w.following and ms != null and now() - w.near_shown > @max(50, show_share * w.g.scene_ms);
         if (part) try w.hideOld();
         if (out.stats.waiting != 0 and !show and !part) {
             w.sweep(end) catch w.endSweep(); // kein Platz für die Kopie: später
             // Was schon feststeht, gleich hinüber: dann bleibt fürs Umschalten wenig
-            if (!w.following) try w.uploadInstances();
+            if (!w.following) {
+                w.g.require();
+                const stream = try w.lane();
+                try w.uploadInstances(stream);
+                try w.g.arrive(stream);
+            }
             const n = @min(w.dag.words.items.len, w.dag_gpu.capacity / 4);
             if (n > w.dag_uploaded and !w.dag_moved) try w.uploadWords(@min(n, w.dag_uploaded + (1 << 18)));
             return out;
@@ -2101,13 +2260,14 @@ pub const World = struct {
         try w.buildField(direct, partly);
         if (w.instances_dirty.items.len != 0 or w.stale or !w.ready) {
             const refit = partly or w.scene.handle != 0 and w.slots.end <= w.built and w.stray < stray_limit;
-            if (ms != null and w.ready and w.live != 0 and !refit) {
+            if (ms != null and w.ready and w.live != 0 and !refit and !w.stirs()) {
                 // Der Neubau dauert länger als eine Scheibe: nebenher, die alte bleibt solange
                 try w.spread();
-                try w.uploadInstances();
+                w.g.require();
+                const stream = try w.lane();
+                try w.uploadInstances(stream);
                 if (w.g.buildInstances(&w.next, w.instances_gpu.ptr, w.built, false, true)) {
-                    try w.preserve(&w.shown_next);
-                    w.shown_next_count = w.built;
+                    w.shown_next_count = try w.preserve(stream, &w.shown_next);
                     w.stale = false;
                     w.retired_next = w.retired.items.len;
                     out.stats.waiting += 1;
@@ -2146,17 +2306,27 @@ pub const World = struct {
         if (w.lights_dirty) try w.uploadLights();
         for (w.retired.items[0..retired]) |*x| try w.drop(x);
         w.retired.replaceRangeAssumeCapacity(0, retired, &.{});
-        for (w.unused.items) |id| if (w.cells.getPtr(id)) |c| if (c.uses == 0 and c.refs == 0) {
-            for (&c.shared) |*x| try w.drop(x);
-            if (c.state == .built) try w.giveNumber(c);
-        };
+        try w.freeUnused();
         try w.finishSweep();
         try w.tidy();
         try w.uploadDag();
         try w.uploadNodes();
-        w.light_count = @intCast(w.lights.items.len);
+        w.light_count = @intCast(w.lamps.lights.items.len);
         w.ready = true;
         w.tally(out);
+    }
+    /// Gibt die Netze der Zellen frei, die niemand mehr benutzt. Angesehen wird nur, was seit dem
+    /// letzten Mal dazukam: wer erst später frei wird, meldet sich dann noch einmal (`mayFree`).
+    fn freeUnused(w: *World) Error!void {
+        const until = w.unused.items.len;
+        while (w.unused_seen < until) : (w.unused_seen += 1) {
+            const id = w.unused.items[w.unused_seen];
+            const c = w.cells.getPtr(id) orelse continue;
+            if (c.uses != 0 or c.refs != 0) continue;
+            for (&c.shared) |*x| try w.drop(x);
+            if (c.state == .built) try w.giveNumber(c);
+            if (c.state == .queued) w.mayFree(id); // entsteht gerade noch
+        }
     }
     fn tally(w: *const World, out: *Changed) void {
         out.stats.instances = w.live;
@@ -2208,14 +2378,19 @@ pub const World = struct {
             w.stale = false;
             return;
         }
-        if (!refit) {
+        const fresh = !refit or w.scene.handle == 0;
+        w.g.require();
+        const hollow = w.stirs();
+        if (fresh or hollow != w.hollow) {
             w.g.freeAccel(&w.scene);
-            try w.spread();
         }
-        try w.uploadInstances();
-        try w.g.buildInstances(&w.scene, w.instances_gpu.ptr, w.built, refit, false);
-        try w.preserve(&w.shown);
-        w.shown_count = w.built;
+        if (fresh) try w.spread();
+        const stream = try w.lane();
+        try w.uploadInstances(stream);
+        if (hollow) w.scene = .{ .handle = w.nothing.handle } else try w.g.buildInstances(&w.scene, w.instances_gpu.ptr, w.built, w.scene.handle != 0, false);
+        w.hollow = hollow;
+        w.shown_count = try w.preserve(stream, &w.shown);
+        try w.g.arrive(stream);
         w.shown_turn +%= 1;
         w.stale = false;
     }
@@ -2232,15 +2407,17 @@ pub const World = struct {
         w.stray = 0;
     }
     /// Bringt geänderte Instanzen auf die GPU; die fertige Szene liest sie nicht mehr.
-    fn uploadInstances(w: *World) Error!void {
+    fn uploadInstances(w: *World, stream: cuda.CUstream) Error!void {
         const list = w.instances_dirty.items;
         if (list.len == 0) return;
         w.stale = true;
         const size = @sizeOf(optix.Instance);
         const n = w.instances.items.len;
+        if (w.seen.items.len < n) try w.seen.appendNTimes(w.gpa, false, n - w.seen.items.len);
         if (n * size > w.instances_gpu.capacity) {
             try w.instances_gpu.reserve(w.g, (n + n / 4) * size);
-            try w.g.write(w.instances_gpu.ptr, std.mem.sliceAsBytes(w.instances.items));
+            try w.g.send(stream, w.instances_gpu.ptr, std.mem.sliceAsBytes(w.instances.items));
+            w.noteSeen(0, n);
         } else {
             std.mem.sort(Ranges.Range, list, {}, struct {
                 fn less(_: void, a: Ranges.Range, b: Ranges.Range) bool {
@@ -2256,7 +2433,9 @@ pub const World = struct {
                 i += 1;
                 while (i < list.len and list[i].start <= until + gap) : (i += 1) until = @max(until, list[i].start + list[i].len);
                 until = @min(until, @as(u32, @intCast(n)));
-                if (start < until) try w.g.write(w.instances_gpu.ptr + @as(u64, start) * size, std.mem.sliceAsBytes(w.instances.items[start..until]));
+                if (start >= until) continue;
+                try w.g.send(stream, w.instances_gpu.ptr + @as(u64, start) * size, std.mem.sliceAsBytes(w.instances.items[start..until]));
+                w.noteSeen(start, until);
             }
         }
         w.instances_dirty.clearRetainingCapacity();
@@ -2264,7 +2443,8 @@ pub const World = struct {
 
     /// Vergisst unbenutzte Zellen und räumt den DAG auf, wenn er stark gewachsen ist.
     fn tidy(w: *World) Error!void {
-        if (w.dag.words.items.len <= w.dag_limit and w.unused.items.len < 1 << 16) return;
+        const large = w.dag.words.items.len > w.dag_limit and !w.sliced;
+        if (!large and w.unused.items.len < w.tidy_at) return;
         var kept: usize = 0;
         for (w.unused.items) |id| {
             const c = w.cells.getPtr(id) orelse continue;
@@ -2278,7 +2458,9 @@ pub const World = struct {
             }
         }
         w.unused.shrinkRetainingCapacity(kept);
-        if (w.dag.words.items.len > w.dag_limit and !w.sliced) w.collect() catch {
+        w.unused_seen = 0;
+        w.tidy_at = kept + tidy_step;
+        if (large) w.collect() catch {
             // kein Platz für die Kopie: später erneut versuchen
             w.dag_limit = w.dag.words.items.len + w.dag.words.items.len / 4;
         };
@@ -2455,6 +2637,7 @@ pub const World = struct {
     /// (je zwei), dann die der Zellen (je zwei).
     const Batch = struct {
         sections: std.ArrayList(u32) = .empty,
+        leads: std.ArrayList(u32) = .empty, // je zwei `counts` einer: der erste einer Gruppe
         cells: std.ArrayList(u32) = .empty,
         flat: mesher.Mesh = .{}, // Flächen voller Zellen
         counts: std.ArrayList(u32) = .empty,
@@ -2462,11 +2645,11 @@ pub const World = struct {
 
         fn clear(b: *Batch) void {
             b.flat.clear();
-            inline for (.{ "sections", "cells", "counts", "accels" }) |f| @field(b, f).clearRetainingCapacity();
+            inline for (.{ "sections", "leads", "cells", "counts", "accels" }) |f| @field(b, f).clearRetainingCapacity();
         }
         fn deinit(b: *Batch, gpa: Allocator) void {
             b.flat.deinit(gpa);
-            inline for (.{ "sections", "cells", "counts", "accels" }) |f| @field(b, f).deinit(gpa);
+            inline for (.{ "sections", "leads", "cells", "counts", "accels" }) |f| @field(b, f).deinit(gpa);
         }
     };
 
@@ -2476,11 +2659,14 @@ pub const World = struct {
     fn rebuild(w: *World, end: f64, keep: usize) Error!void {
         const b = &w.batch;
         const whole = end == std.math.inf(f64);
-        // Neben einem Bild trägt die CPU nur auf; bezahlt wird auf der GPU, vor dem nächsten Bild
+        w.g.later = !whole; // `buildScene` braucht sie dann
+        defer w.g.later = false;
+        // Neben einem Bild trägt die CPU nur auf. Kleine Netze lasten die Karte nicht aus und bremsen das Bild kaum, sie
+        // müssen nur vor ihm fertig sein: dahinter wartet das nächste auf sie
         const beside = w.g.drawing and !whole;
         if (w.g.choreTime()) |x| w.pace_gpu.learn(x.meshes, x.triangles, x.ms);
         var left = end - now();
-        if (beside) left = @min(left, @max(0.5, w.spare_ms));
+        if (beside) left = @min(left, @max(0.5, w.spare_ms, 0.5 * w.g.picture_ms));
         var first = true; // ein Abschnitt je Aufruf ist immer dabei
         while (w.dirty.items.len > keep and (first or now() + w.pace.cost(4, 0) < end and (!beside or w.pace_gpu.cost(2, 0) < left))) {
             first = false;
@@ -2489,12 +2675,25 @@ pub const World = struct {
                 const c = w.cells.getPtr(id).?;
                 if (c.state == .queued) w.giveNumber(c) catch {};
             };
+            errdefer for (b.sections.items) |k| { // auch wer nur mitgenommen wurde, hat sein Netz jetzt verloren
+                w.sections[k].picked = false;
+                if (!w.sections[k].dirty) w.mark(k) catch {};
+            };
             var i = w.dirty.items.len;
             var meshes: usize = 0;
             while (i > keep and b.cells.items.len < 4096 and b.flat.len() < batch_triangles) {
-                i -= 1;
-                try w.collectSection(w.dirty.items[i]);
-                for (b.counts.items[b.counts.items.len - 2 ..]) |c| meshes += @intFromBool(c != 0);
+                const from = b.sections.items.len;
+                while (i > keep) : (i -= 1) if (!try w.pick(w.dirty.items[i - 1], from)) break;
+                const list = b.sections.items[from..];
+                for (w.drafts[0..list.len], list) |*d, index| d.index = index;
+                w.g.crew.run(w, Draft.some, list.len, 1);
+                var k: usize = 0;
+                while (k < list.len) {
+                    const n = w.together(list[k..]);
+                    try w.collectGroup(list[k..][0..n], w.drafts[k..][0..n]);
+                    k += n;
+                    for (b.counts.items[b.counts.items.len - 2 ..]) |c| meshes += @intFromBool(c != 0);
+                }
                 if (!whole and (w.hurry.load(.monotonic) or now() + w.pace.cost(meshes + b.cells.items.len, b.flat.len()) > end)) break;
                 if (beside and w.pace_gpu.cost(meshes + b.cells.items.len + 2, b.flat.len()) > left) break;
             }
@@ -2511,6 +2710,7 @@ pub const World = struct {
             if (!whole) w.pace.learn(meshes + b.cells.items.len, triangles, now() - start);
             for (b.sections.items) |s| {
                 try w.placeSection(s);
+                w.sections[s].picked = false;
                 w.sections[s].dirty = false;
                 w.sections[s].urgent = false;
                 w.sections[s].edited = false;
@@ -2520,9 +2720,76 @@ pub const World = struct {
         }
     }
 
-    /// Holt das Geänderte und dann das Nächste ans Ende von `dirty`: dort fängt `rebuild` an.
-    fn nearestLast(w: *World) void {
-        const list = w.dirty.items;
+    const Early = enum(u8) { unknown, no, yes };
+    /// Ob neben der Gruppe eines Abschnitts noch Inhalt erwartet wird: dann entstünde sein Netz gleich noch einmal
+    fn isEarly(w: *World, index: u32) bool {
+        if (w.sections[index].edited) return false;
+        const n = w.sections_size;
+        const at = w.groupAt(index);
+        const memo = &w.early[at[0] + n[0] * (at[1] + n[1] * at[2])];
+        if (memo.* == .unknown) memo.* = search: {
+            // über den Rand des Ausschnitts hinweg gezählt: das hält höchstens eine Gruppe unnötig auf
+            for (0..group[2] + 2) |z| for (0..group[1] + 2) |y| for (0..group[0] + 2) |x| {
+                const q = [3]usize{ (at[0] + n[0] - 1 + x) % n[0], (at[1] + n[1] - 1 + y) % n[1], (at[2] + n[2] - 1 + z) % n[2] };
+                if (w.coming[q[0] + n[0] * (q[1] + n[1] * q[2])]) break :search .yes;
+            };
+            break :search .no;
+        };
+        return memo.* == .yes;
+    }
+    /// Zieht der Ausschnitt schneller weiter, als er voll wird? Dann ist keine Kachel darin je fertig, zu sehen bleibt
+    /// überall das Feld, und jedes Netz wäre umsonst
+    fn vain(w: *const World) bool {
+        const left: f32 = @floatFromInt(w.dirty.items.len + w.near_queue.items.len);
+        const half: f32 = @floatFromInt(@min(w.size[0], w.size[2]) / 2);
+        const q = &w.mesh_pace;
+        return left * q.speed > half * q.rate or q.speed > 0.7 * q.futile;
+    }
+    /// Wie schnell Netze um die Kamera entstehen und wie schnell sie unterwegs ist
+    const MeshPace = struct {
+        rate: f32 = 1, // Abschnitte je ms, solange welche warten
+        speed: f32 = 0, // Voxelzellen je ms, waagerecht
+        built: f64 = std.math.inf(f64),
+        moved: f64 = 0,
+        way: f32 = 0, // so weit ging es, seit zuletzt eine Kachel fertig war
+        futile: f32 = std.math.inf(f32), // bei dieser Geschwindigkeit wurde keine fertig
+
+        fn note(q: *MeshPace, at: f64, count: usize, more: bool) void {
+            const ms: f32 = @floatCast(at - q.built);
+            q.built = at;
+            // nur, was ohne Pause aufeinander folgt
+            if (more and ms > 0 and ms < 100) q.rate = @max(0.01, q.rate + (@as(f32, @floatFromInt(count)) - q.rate * ms) * 0.002);
+        }
+        fn travel(q: *MeshPace, from: [3]f32, to: [3]f32, half: f32) void {
+            const at = now();
+            const ms: f32 = @floatCast(at - q.moved);
+            q.moved = at;
+            const d = @sqrt((to[0] - from[0]) * (to[0] - from[0]) + (to[2] - from[2]) * (to[2] - from[2]));
+            if (!(ms > 0) or d > 64) return; // ein Sprung ist keine Geschwindigkeit
+            // lange nicht versucht: das Maß gilt immer weniger
+            if (at - q.built > 1000) q.rate = @min(4, q.rate * @exp(ms / 5000));
+            q.speed += (d / ms - q.speed) * (1 - @exp(-ms / 300));
+            q.way += d;
+            if (q.way < half) return;
+            q.way = 0;
+            q.futile = @min(q.futile, q.speed);
+        }
+    };
+    /// Holt das Geänderte und dann das Nächste ans Ende von `dirty`: dort fängt `rebuild` an. Ergebnis: so viele am Anfang
+    /// sollen noch liegen bleiben
+    fn nearestLast(w: *World) usize {
+        @memset(w.early, .unknown);
+        var keep: usize = 0;
+        for (w.dirty.items, 0..) |i, k| if (w.isEarly(i)) {
+            std.mem.swap(u32, &w.dirty.items[k], &w.dirty.items[keep]);
+            keep += 1;
+        };
+        // voll, und so käme nichts Neues mehr nach
+        if (keep == w.dirty.items.len and keep >= ahead) keep = 0;
+        w.sortNearest(w.dirty.items[keep..]);
+        return keep;
+    }
+    fn sortNearest(w: *const World, list: []u32) void {
         const chunk = 256; // mehr schafft kein Aufruf neben einem Bild
         if (list.len < 2) return;
         var count: [64]u32 = @splat(0);
@@ -2569,7 +2836,211 @@ pub const World = struct {
 
     /// Räumt den alten Stand eines Abschnitts ab, vernetzt seine vollen Zellen und merkt
     /// neue Zelleninhalte vor.
-    fn collectSection(w: *World, index: u32) Error!void {
+    /// Was ein Abschnitt an Dreiecken braucht. Das zu rechnen ändert nichts an der Welt: mehrere entstehen nebeneinander.
+    const Draft = struct {
+        const SmallUse = struct { use: Use, hidden: [2]u8 };
+        index: u32 = 0,
+        mesh: mesher.Mesh = .{}, // Flächen voller und kleiner Zellen, erst die deckenden
+        middle: u32 = 0, // so viele davon
+        shared: std.ArrayList(Use) = .empty, // Zellen mit eigenem Netz
+        small: std.ArrayList(SmallUse) = .empty,
+        unsized: std.ArrayList(u32) = .empty, // noch ungemessene Zellen: ohne ihr Maß steht das Netz nicht fest
+        glass: bool = false,
+        failed: bool = false,
+
+        fn deinit(d: *Draft, gpa: Allocator) void {
+            d.mesh.deinit(gpa);
+            inline for (.{ "shared", "small", "unsized" }) |f| @field(d, f).deinit(gpa);
+        }
+        fn run(d: *Draft, w: *const World, index: u32) void {
+            d.index = index;
+            d.mesh.clear();
+            d.middle = 0;
+            inline for (.{ "shared", "small", "unsized" }) |f| @field(d, f).clearRetainingCapacity();
+            d.glass = false;
+            d.failed = false;
+            d.make(w, index) catch {
+                d.failed = true;
+            };
+        }
+        fn some(w: *World, from: usize, to: usize) void {
+            for (w.drafts[from..to]) |*d| d.run(w, d.index);
+        }
+        fn make(d: *Draft, w: *const World, index: u32) Error!void {
+            const gpa = w.gpa;
+            var ids: [18 * 18 * 18]u32 = undefined;
+            if (!w.gather(w.originOf(index), &ids)) return;
+            var solid: mesher.Grid = undefined;
+            var clear: mesher.Grid = undefined;
+            var filled: mesher.Grid = undefined;
+            var cover: mesher.Cover = undefined; // was undurchsichtige Flächen verdeckt
+            var wet: mesher.Cover = undefined; // und was durchsichtige
+            var last: u32 = 0;
+            var kind: ?@FieldType(Cell, "kind") = null;
+            var mixed = false;
+            var water = false;
+            var sides: u8 = 0;
+            var wets: u8 = 0;
+            for (&solid, &clear, &filled, &cover, &wet, ids) |*a, *c, *f, *q, *o, id| {
+                if (id != last) {
+                    last = id;
+                    const cell_: ?Cell = if (id == 0) null else w.cells.get(id).?;
+                    kind = if (cell_) |x| x.kind else null;
+                    sides = if (cell_) |x| x.sides else 0;
+                    wets = if (cell_) |x| x.wet else 0;
+                    if (cell_) |x| d.glass = d.glass or x.glass;
+                }
+                a.* = kind == .solid;
+                c.* = kind == .clear;
+                f.* = a.* or c.*;
+                q.* = sides;
+                o.* = wets;
+                mixed = mixed or kind == .mixed;
+                water = water or c.*;
+            }
+            if (mixed) for (0..16) |z| for (0..16) |y| for (0..16) |x| {
+                const at = mesher.gridIndex(x + 1, y + 1, z + 1);
+                const id = ids[at];
+                if (id == 0 or filled[at]) continue;
+                var hides = [2]u8{ 0, 0 }; // für Deckendes und Durchsichtiges
+                for (&hides, [2]*const mesher.Cover{ &cover, &wet }) |*h, by| for (mesher.stride, 0..) |step, a| {
+                    h.* |= (by[at - step] >> @intCast(2 * a + 1) & 1) << @intCast(2 * a);
+                    h.* |= (by[at + step] >> @intCast(2 * a) & 1) << @intCast(2 * a + 1);
+                };
+                if (hides[0] == mesher.covered) continue; // rundum verdeckt: kein Strahl kommt hierher
+                const use = Use{ .id = id, .at = @intCast(x + 16 * (y + 16 * z)) };
+                const c = w.cells.getPtr(id).?;
+                if (!c.sized) {
+                    try d.unsized.append(gpa, id);
+                    continue;
+                }
+                if (c.small) |list| if (c.solid < list.len) for (mesher.stride, 0..) |step, a| for ([2]usize{ at - step, at + step }, 0..) |n, up| {
+                    const k = 2 * a + up;
+                    if (c.rims[k] == 0 or ids[n] == 0 or hides[1] >> @intCast(k) & 1 != 0) continue;
+                    if (w.cells.getPtr(ids[n]).?.rims[k ^ 1] == c.rims[k]) hides[1] |= @as(u8, 1) << @intCast(k);
+                };
+                if (c.small == null) try d.shared.append(gpa, use) else try d.small.append(gpa, .{ .use = use, .hidden = hides });
+            };
+            if (d.unsized.items.len != 0) return;
+            try mesher.surface(&d.mesh, gpa, &solid, &cover, 1, .{ 0, 0, 0 }, std.math.maxInt(usize));
+            try d.addSmall(w, 0);
+            d.middle = @intCast(d.mesh.len());
+            if (water) try mesher.surface(&d.mesh, gpa, &clear, &wet, 1, .{ 0, 0, 0 }, std.math.maxInt(usize));
+            try d.addSmall(w, 1);
+        }
+
+        /// Hängt die deckenden (0) oder durchsichtigen (1) Dreiecke der kleinen Zellen an.
+        fn addSmall(d: *Draft, w: *const World, part: usize) Error!void {
+            const m = &d.mesh;
+            for (d.small.items) |q| {
+                const c = w.cells.getPtr(q.use.id).?;
+                const list = if (part == 0) c.small.?[0..c.solid] else c.small.?[c.solid..];
+                const o = [3]f32{ @floatFromInt(q.use.at & 15), @floatFromInt(q.use.at >> 4 & 15), @floatFromInt(q.use.at >> 8) };
+                for (list) |x| {
+                    if (@as(u32, q.hidden[part]) >> @intCast(x.side) & 1 != 0) continue;
+                    var t = x.triangle;
+                    for (&t) |*corner| for (corner, o) |*v, by| {
+                        v.* += by;
+                    };
+                    try m.triangles.append(w.gpa, t);
+                    try m.attributes.append(w.gpa, x.attribute);
+                }
+            }
+        }
+    };
+
+    /// Wo im Ausschnitt die Gruppe beginnt, in der `index` liegt
+    fn groupAt(w: *const World, index: u32) [3]u32 {
+        const n = w.sections_size;
+        var at = [3]u32{ index % n[0], index / n[0] % n[1], index / (n[0] * n[1]) };
+        for (&at, group) |*a, g| a.* -= a.* % g;
+        return at;
+    }
+    /// Ihr `k`ter Abschnitt; null: so weit reicht der Ausschnitt nicht
+    fn mate(w: *const World, index: u32, k: usize) ?u32 {
+        const n = w.sections_size;
+        const q: u32 = @intCast(k);
+        var at = w.groupAt(index);
+        for (&at, [3]u32{ q % group[0], q / group[0] % group[1], q / (group[0] * group[1]) }, n) |*a, o, l| {
+            a.* += o;
+            if (a.* >= l) return null;
+        }
+        return at[0] + n[0] * (at[1] + n[1] * at[2]);
+    }
+    /// Nimmt einen Abschnitt in den Stapel auf, mit allen vorgemerkten seiner Gruppe und denen, die sich mit einem davon ein Netz
+    /// teilen: viele kleine Netze kosten die Karte ein Vielfaches von wenigen größeren. `false`: das passt nicht mehr hinein
+    fn pick(w: *World, index: u32, from: usize) Error!bool {
+        const first = &w.sections[index];
+        if (!first.dirty or first.picked) return true; // war schon mit einem anderen dran
+        var want: u32 = first.mates;
+        for (0..group_len) |k| if (w.mate(index, k)) |i| {
+            if (w.sections[i].dirty) want |= @as(u32, 1) << @intCast(k);
+        };
+        // jeder gehört zu höchstens einer Gruppe, und wer eine andere mitbringt, war selbst gemeint
+        for (0..group_len) |k| if (want >> @intCast(k) & 1 != 0) {
+            want |= w.sections[w.mate(index, k).?].mates;
+        };
+        const list = &w.batch.sections;
+        if (list.items.len - from + @popCount(want) > w.drafts.len) return false;
+        try list.ensureUnusedCapacity(w.gpa, group_len);
+        for (0..group_len) |k| if (want >> @intCast(k) & 1 != 0) {
+            const i = w.mate(index, k).?;
+            w.sections[i].picked = true;
+            list.appendAssumeCapacity(i);
+        };
+        return true;
+    }
+    /// So viele am Anfang der Liste liegen in einer Gruppe und noch nebeneinander: der Ausschnitt kann mitten durch sie gehen
+    fn together(w: *const World, list: []const u32) usize {
+        const org = w.originOf(list[0]);
+        for (list[1..], 1..) |i, n| {
+            // der Ring kann eine Gruppe zerschneiden, und zwei Hälften können sich hier treffen
+            if (!std.meta.eql(w.groupAt(i), w.groupAt(list[0]))) return n;
+            const at = w.originOf(i);
+            for (at, org, group) |a, b, g| if (@divFloor(a, @as(i32, @intCast(16 * g))) != @divFloor(b, @as(i32, @intCast(16 * g)))) return n;
+        }
+        return list.len;
+    }
+    /// Holt neue Netze einer Gruppe in den Stapel, erst das Deckende aller, dann das Durchsichtige
+    fn collectGroup(w: *World, list: []const u32, drafts: []Draft) Error!void {
+        const b = &w.batch;
+        var glass = false;
+        for (list, drafts) |i, *d| {
+            try w.collectSection(i, d);
+            glass = glass or d.glass;
+        }
+        var mates: u32 = 0;
+        for (list) |i| for (0..group_len) |k| if (w.mate(i, k) == i) {
+            mates |= @as(u32, 1) << @intCast(k);
+        };
+        const base = w.originOf(list[0]);
+        for (0..2) |side| {
+            const before = b.flat.len();
+            for (list, drafts) |i, *d| {
+                const from: usize = if (side == 0) 0 else d.middle;
+                const to: usize = if (side == 0) d.middle else d.mesh.len();
+                var off: [3]f32 = undefined;
+                for (&off, w.originOf(i), base) |*o, a, c| o.* = @floatFromInt(a - c);
+                try b.flat.triangles.ensureUnusedCapacity(w.gpa, to - from);
+                try b.flat.attributes.ensureUnusedCapacity(w.gpa, to - from);
+                for (d.mesh.triangles.items[from..to], d.mesh.attributes.items[from..to]) |t, x| {
+                    var moved = t;
+                    for (&moved) |*v| for (v, off) |*a, o| {
+                        a.* += o;
+                    };
+                    b.flat.triangles.appendAssumeCapacity(moved);
+                    var y = x;
+                    if (x.material == 0) y.index = @intCast(node_section | (i + 1));
+                    b.flat.attributes.appendAssumeCapacity(y);
+                }
+            }
+            try b.counts.append(w.gpa, @intCast(b.flat.len() - before));
+        }
+        try b.leads.append(w.gpa, list[0]);
+        for (list) |i| w.sections[i].mates = mates;
+        w.sections[list[0]].glass = glass;
+    }
+    fn collectSection(w: *World, index: u32, d: *Draft) Error!void {
         const gpa = w.gpa;
         const s = &w.sections[index];
         for (&s.geometry) |*x| {
@@ -2585,77 +3056,23 @@ pub const World = struct {
         s.shared = &.{};
 
         const b = &w.batch;
-        try b.sections.append(gpa, index);
         const org = w.originOf(index);
         const node = wrap(org);
         try w.setNode(index + 1, w.dag.nodeAt(node[0], node[1], node[2], 2));
-        var ids: [18 * 18 * 18]u32 = undefined;
-        if (!w.gather(org, &ids)) return b.counts.appendNTimes(gpa, 0, 2);
-        var solid: mesher.Grid = undefined;
-        var clear: mesher.Grid = undefined;
-        var filled: mesher.Grid = undefined;
-        var cover: mesher.Cover = undefined; // was undurchsichtige Flächen verdeckt
-        var wet: mesher.Cover = undefined; // und was durchsichtige
-        var last: u32 = 0;
-        var kind: ?@FieldType(Cell, "kind") = null;
-        var mixed = false;
-        var water = false;
-        var sides: u8 = 0;
-        var wets: u8 = 0;
-        s.glass = false;
-        for (&solid, &clear, &filled, &cover, &wet, ids) |*a, *c, *f, *q, *o, id| {
-            if (id != last) {
-                last = id;
-                const cell_: ?Cell = if (id == 0) null else w.cells.get(id).?;
-                kind = if (cell_) |x| x.kind else null;
-                sides = if (cell_) |x| x.sides else 0;
-                wets = if (cell_) |x| x.wet else 0;
-                if (cell_) |x| s.glass = s.glass or x.glass;
+        while (true) {
+            if (d.failed) return error.OutOfMemory;
+            if (d.unsized.items.len == 0) break;
+            // Zellen, die hier zum ersten Mal vorkommen: das Maß bleibt, gerechnet wird noch einmal
+            for (d.unsized.items) |id| {
+                const c = w.cells.getPtr(id).?;
+                if (!c.sized) try w.measure(c, id);
             }
-            a.* = kind == .solid;
-            c.* = kind == .clear;
-            f.* = a.* or c.*;
-            q.* = sides;
-            o.* = wets;
-            mixed = mixed or kind == .mixed;
-            water = water or c.*;
+            d.run(w, index);
         }
-        w.shared_list.clearRetainingCapacity();
-        w.small_list.clearRetainingCapacity();
-        if (mixed) for (0..16) |z| for (0..16) |y| for (0..16) |x| {
-            const at = mesher.gridIndex(x + 1, y + 1, z + 1);
-            const id = ids[at];
-            if (id == 0 or filled[at]) continue;
-            var hides = [2]u8{ 0, 0 }; // für Deckendes und Durchsichtiges
-            for (&hides, [2]*const mesher.Cover{ &cover, &wet }) |*h, by| for (mesher.stride, 0..) |d, a| {
-                h.* |= (by[at - d] >> @intCast(2 * a + 1) & 1) << @intCast(2 * a);
-                h.* |= (by[at + d] >> @intCast(2 * a) & 1) << @intCast(2 * a + 1);
-            };
-            if (hides[0] == mesher.covered) continue; // rundum verdeckt: kein Strahl kommt hierher
-            const use = Use{ .id = id, .at = @intCast(x + 16 * (y + 16 * z)) };
-            const c = w.cells.getPtr(id).?;
-            if (!c.sized) try w.measure(c, id);
-            if (c.small) |list| if (c.solid < list.len) for (mesher.stride, 0..) |d, a| for ([2]usize{ at - d, at + d }, 0..) |n, up| {
-                const k = 2 * a + up;
-                if (c.rims[k] == 0 or ids[n] == 0 or hides[1] >> @intCast(k) & 1 != 0) continue;
-                if (w.cells.getPtr(ids[n]).?.rims[k ^ 1] == c.rims[k]) hides[1] |= @as(u8, 1) << @intCast(k);
-            };
-            if (c.small == null) try w.shared_list.append(gpa, use) else try w.small_list.append(gpa, .{ .use = use, .hidden = hides });
-        };
-        const start = b.flat.len();
-        try mesher.surface(&b.flat, gpa, &solid, &cover, 1, .{ 0, 0, 0 }, std.math.maxInt(usize));
-        try w.addSmall(0);
-        const middle = b.flat.len();
-        if (water) try mesher.surface(&b.flat, gpa, &clear, &wet, 1, .{ 0, 0, 0 }, std.math.maxInt(usize));
-        try w.addSmall(1);
-        try b.counts.append(gpa, @intCast(middle - start));
-        try b.counts.append(gpa, @intCast(b.flat.len() - middle));
-        for (b.flat.attributes.items[start..]) |*x| if (x.material == 0) {
-            x.index = @intCast(node_section | (index + 1));
-        };
-        if (w.shared_list.items.len == 0) return;
-        try b.cells.ensureUnusedCapacity(gpa, w.shared_list.items.len);
-        s.shared = try gpa.dupe(Use, w.shared_list.items);
+        s.glass = d.glass;
+        if (d.shared.items.len == 0) return;
+        try b.cells.ensureUnusedCapacity(gpa, d.shared.items.len);
+        s.shared = try gpa.dupe(Use, d.shared.items);
         for (s.shared) |u| {
             const c = w.cells.getPtr(u.id).?;
             c.refs += 1;
@@ -2663,25 +3080,6 @@ pub const World = struct {
                 try w.takeNumber(c, u.id);
                 c.state = .queued;
                 b.cells.appendAssumeCapacity(u.id);
-            }
-        }
-    }
-
-    /// Hängt die deckenden (0) oder durchsichtigen (1) Dreiecke der kleinen Zellen an.
-    fn addSmall(w: *World, part: usize) Error!void {
-        const m = &w.batch.flat;
-        for (w.small_list.items) |q| {
-            const c = w.cells.getPtr(q.use.id).?;
-            const list = if (part == 0) c.small.?[0..c.solid] else c.small.?[c.solid..];
-            const o = [3]f32{ @floatFromInt(q.use.at & 15), @floatFromInt(q.use.at >> 4 & 15), @floatFromInt(q.use.at >> 8) };
-            for (list) |x| {
-                if (@as(u32, q.hidden[part]) >> @intCast(x.side) & 1 != 0) continue;
-                var t = x.triangle;
-                for (&t) |*corner| for (corner, o) |*v, d| {
-                    v.* += d;
-                };
-                try m.triangles.append(w.gpa, t);
-                try m.attributes.append(w.gpa, x.attribute);
             }
         }
     }
@@ -2780,7 +3178,7 @@ pub const World = struct {
         for (out, 0..) |x, i| {
             if (x.accel.handle == 0) continue;
             if (i < flat_counts) {
-                w.sections[b.sections.items[i / 2]].geometry[i % 2] = x;
+                w.sections[b.leads.items[i / 2]].geometry[i % 2] = x;
             } else w.cells.getPtr(cells[(i - flat_counts) / 2]).?.shared[i % 2] = x;
         }
         for (cells) |id| w.cells.getPtr(id).?.state = .built;

@@ -12,6 +12,8 @@
 const std = @import("std");
 const memory = @import("memory.zig");
 const Allocator = std.mem.Allocator;
+/// Hier kommt alles voller Nullen, und belegt ist nur, was jemand anfasst
+const pages = @import("vault.zig").empty;
 
 pub const Voxels = [4096]u16;
 pub const max_material = 4095;
@@ -29,7 +31,12 @@ pub const Dag = struct {
     /// Reichweite der Verweise: 2^32 Wörter = 16 GB. Davor entscheidet der freie
     /// Arbeitsspeicher, siehe `reserve`.
     max_words: usize = std.math.maxInt(u32),
+    /// So viele darf `words` füllen, ohne noch einmal nach dem Arbeitsspeicher zu sehen; Adressen hat es meist für mehr
+    granted: usize = 0,
     table: []Slot = &.{},
+    /// Die Tabelle davor: ihre Einträge ziehen nach und nach um, ab `moved` stehen sie nur dort
+    older: []Slot = &.{},
+    moved: usize = 0,
     used: usize = 0,
     root: u32 = 0,
     /// Bis zu diesem Zeichen liest nebenher jemand `words`: zieht der Speicher solange um,
@@ -42,23 +49,23 @@ pub const Dag = struct {
 
     pub fn init(gpa: Allocator) Error!Dag {
         var d = Dag{ .gpa = gpa };
-        try d.words.appendSlice(gpa, &.{ 0, 0 }); // Verweis 0 bleibt leer (Maske 0)
-        d.table = try gpa.alloc(Slot, 1 << 16);
-        @memset(d.table, .{ .offset = 0, .hash = 0 });
+        try d.words.appendSlice(pages, &.{ 0, 0 }); // Verweis 0 bleibt leer (Maske 0)
+        d.table = try pages.alloc(Slot, 1 << 16);
         return d;
     }
 
     pub fn deinit(d: *Dag) void {
         d.unread();
         d.kept.deinit(d.gpa);
-        d.words.deinit(d.gpa);
-        d.gpa.free(d.table);
+        d.words.deinit(pages);
+        pages.free(d.table);
+        pages.free(d.older);
         d.* = undefined;
     }
 
     /// Niemand liest mehr nebenher.
     pub fn unread(d: *Dag) void {
-        for (d.kept.items) |*x| x.deinit(d.gpa);
+        for (d.kept.items) |*x| x.deinit(pages);
         d.kept.clearRetainingCapacity();
         d.reader = null;
     }
@@ -87,17 +94,17 @@ pub const Dag = struct {
     fn intern(d: *Dag, data: []const u32) Error!u32 {
         const hash = hashOf(data);
         if (d.used * 2 >= d.table.len) try d.grow();
-        const mask = d.table.len - 1;
-        var i = hash & mask;
-        while (d.table[i].offset != 0) : (i = (i + 1) & mask) {
-            const s = d.table[i];
-            if (s.hash == hash and s.offset + data.len <= d.words.items.len and
-                std.mem.eql(u32, d.words.items[s.offset..][0..data.len], data)) return s.offset;
+        d.migrate(16);
+        const i = d.find(d.table, hash, data);
+        if (d.table[i].offset != 0) return d.table[i].offset;
+        if (d.older.len != 0) {
+            const x = d.older[d.find(d.older, hash, data)];
+            if (x.offset != 0) return x.offset;
         }
         const off = d.words.items.len;
-        if (off + data.len + 1 > d.words.capacity) try d.reserve(off + data.len + 1);
-        try d.words.appendSlice(d.gpa, data);
-        if (data.len & 1 != 0) try d.words.append(d.gpa, 0); // Masken liegen auf 8 Byte
+        if (off + data.len + 1 > d.granted) try d.reserve(off + data.len + 1);
+        d.words.appendSliceAssumeCapacity(data);
+        if (data.len & 1 != 0) d.words.appendAssumeCapacity(0); // Masken liegen auf 8 Byte
         d.table[i] = .{ .offset = @intCast(off), .hash = hash };
         d.used += 1;
         return @intCast(off);
@@ -107,31 +114,56 @@ pub const Dag = struct {
     fn reserve(d: *Dag, words: usize) Error!void {
         if (words > d.max_words) return error.Full;
         const cap = @min(d.max_words, words + @max(words / 4, 1 << 16));
-        const more = (cap - d.words.capacity) * 4;
+        if (cap <= d.granted) return;
+        const more = (cap - d.granted) * 4;
         if (more >= 16 << 20 and !memory.fits(more)) return error.Full;
-        if (d.reader) |r| if (!r.load(.acquire)) {
-            try d.kept.ensureUnusedCapacity(d.gpa, 1);
-            var new = try std.ArrayList(u32).initCapacity(d.gpa, cap);
-            new.appendSliceAssumeCapacity(d.words.items);
-            d.kept.appendAssumeCapacity(d.words);
-            d.words = new;
-            return;
-        };
-        try d.words.ensureTotalCapacityPrecise(d.gpa, cap);
+        if (cap > d.words.capacity) {
+            // Adressen kosten nichts, umziehen schon; nur Windows zählt sie mit
+            const room = if (@import("builtin").os.tag == .windows) cap else @min(d.max_words, cap * 4);
+            if (d.reader != null and !d.reader.?.load(.acquire)) {
+                try d.kept.ensureUnusedCapacity(d.gpa, 1);
+                var new = try std.ArrayList(u32).initCapacity(pages, room);
+                new.appendSliceAssumeCapacity(d.words.items);
+                d.kept.appendAssumeCapacity(d.words);
+                d.words = new;
+            } else try d.words.ensureTotalCapacityPrecise(pages, room);
+        }
+        d.granted = cap;
     }
 
+    /// Doppelt so groß, voller Nullen vom System. Umgezogen wird mit den nächsten Einträgen, nicht auf einmal
     fn grow(d: *Dag) Error!void {
+        d.migrate(d.older.len);
         const old = d.table;
         if (old.len * 16 >= 16 << 20 and !memory.fits(old.len * 16)) return error.Full;
-        const new = try d.gpa.alloc(Slot, old.len * 2);
-        @memset(new, .{ .offset = 0, .hash = 0 });
-        for (old) |s| if (s.offset != 0) {
-            var i = s.hash & (new.len - 1);
-            while (new[i].offset != 0) i = (i + 1) & (new.len - 1);
-            new[i] = s;
+        d.table = try pages.alloc(Slot, old.len * 2);
+        d.older = old;
+        d.moved = 0;
+    }
+    fn migrate(d: *Dag, most: usize) void {
+        if (d.older.len == 0) return;
+        const until = @min(d.older.len, d.moved + most);
+        const mask = d.table.len - 1;
+        for (d.older[d.moved..until]) |s| if (s.offset != 0) {
+            var i = s.hash & mask;
+            while (d.table[i].offset != 0) i = (i + 1) & mask;
+            d.table[i] = s;
         };
-        d.gpa.free(old);
-        d.table = new;
+        d.moved = until;
+        if (until != d.older.len) return;
+        pages.free(d.older);
+        d.older = &.{};
+    }
+    /// Wo ein solcher Eintrag steht oder hingehört
+    fn find(d: *const Dag, table: []const Slot, hash: u32, data: []const u32) usize {
+        const mask = table.len - 1;
+        var i = hash & mask;
+        while (table[i].offset != 0) : (i = (i + 1) & mask) {
+            const s = table[i];
+            if (s.hash == hash and s.offset + data.len <= d.words.items.len and
+                std.mem.eql(u32, d.words.items[s.offset..][0..data.len], data)) break;
+        }
+        return i;
     }
 
     /// Knoten mit `tag` != 0 tragen ihn als Wort hinter den Kindern; ein solcher Knoten ist
@@ -286,7 +318,7 @@ pub const Dag = struct {
     /// Platz bis zu `words` Wörtern, damit beim Wachsen dorthin nichts stockt
     pub fn prepare(d: *Dag, words: usize) void {
         // erst wenn es knapper wird, sonst zieht der Speicher bei jeder Änderung um
-        if (words - words / 4 > d.words.capacity) d.reserve(words - words / 5) catch return;
+        if (words - words / 4 > d.granted) d.reserve(words - words / 5) catch return;
         const nodes = d.used * (words / @max(1, d.words.items.len / 16)) / 16;
         while (nodes * 2 >= d.table.len) d.grow() catch return;
     }
@@ -508,7 +540,7 @@ test "verstreute Zellen in einem Durchgang; Obergrenze lässt die Welt unveränd
         try std.testing.expectEqual(cell, d.getCell(p[0], p[1], p[2]));
     }
     d.max_words = d.words.items.len;
-    d.words.shrinkAndFree(gpa, d.words.items.len);
+    d.granted = d.words.items.len;
     const root = d.root;
     try std.testing.expectError(error.Full, d.setCells(.{ .min = .{ 1, 2, 3 }, .size = .{ 1, 1, 1 } }, &.{cell}));
     try std.testing.expectEqual(root, d.root);

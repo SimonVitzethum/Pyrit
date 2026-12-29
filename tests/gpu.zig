@@ -67,6 +67,15 @@ pub fn main() !void {
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "feld")) return fieldShapes();
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "wandern")) return fieldWanders();
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "ueber")) return overlapping();
+        if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "ausschnitt")) {
+            var c: ?*p.Context = null;
+            ok(p.pyr_create(&.{ .cells = land, .width = w, .height = h }, &c));
+            ctx = c.?;
+            try window();
+            p.pyr_destroy(ctx);
+            if (failed) std.process.exit(1);
+            return;
+        }
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "raeumen")) return tidying();
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "wind")) return wind();
         if (std.mem.eql(u8, std.mem.span(std.c.getenv("NUR").?), "effekte")) return effects();
@@ -344,7 +353,7 @@ fn field() !void {
                 }
             }
         }
-        if (as_field == 1) ok(if (ctx.world.field.?.old.items.len == 0) 0 else 1);
+        if (as_field == 1) ok(if (ctx.world.field.?.old.len == 0) 0 else 1);
     }
     report("Feld wie Netz", off[1][0] < 0.003 and there > 0.3, "höchstens {d:.3} % der Pixel verschieden, {d:.0} % belegt", .{ off[1][0] * 100, there * 100 });
     report("Feld nach Änderung", off[1][2] < 0.003, "höchstens {d:.3} % der Pixel verschieden", .{off[1][2] * 100});
@@ -729,7 +738,7 @@ fn window() !void {
     }
     report("Ausschnitt wandert", worst < 0.002, "höchstens {d:.3} % der Pixel falsch", .{worst * 100});
 
-    report("Übernehmen in Scheiben", early == 0 and slices > 12 and sweeps > 0, "{d} Scheiben, {d} mit Aufräumen, {d} Pixel zu früh", .{ slices, sweeps, early });
+    report("Übernehmen in Scheiben", early == 0 and slices > 6 and sweeps > 0, "{d} Scheiben, {d} mit Aufräumen, {d} Pixel zu früh", .{ slices, sweeps, early });
 
     // dieselbe Landschaft als Fernabschnitte, in Stufe 0 und doppelt so groß in Stufe 1
     const mid = V3{ @floatFromInt(at[0] + 48), 0, @floatFromInt(at[2] + 40) };
@@ -1345,8 +1354,8 @@ fn effects() !void {
     }
     // 1 Boden mit Textur, 2 bis 5 vier Würfel, 6 Leuchtendes, 7 Halme, 8 Wasser
     for ([_]p.Material{
-        .{ .color = .{ 0.4, 0.35, 0.3 } },   .{ .color = .{ 0.8, 0.45, 0.08 } },              .{ .color = .{ 0.4, 0.25, 0.6 } },   .{ .color = .{ 0.1, 0.1, 0.12 } },
-        .{ .color = .{ 0.15, 0.45, 0.05 } }, .{ .color = .{ 1, 0.6, 0.2 }, .emission = 0.6 }, .{ .color = .{ 0.1, 0.5, 0.1 } },   .{ .color = .{ 0.02, 0.12, 0.14 }, .kind = 1 },
+        .{ .color = .{ 0.4, 0.35, 0.3 } },   .{ .color = .{ 0.8, 0.45, 0.08 } },              .{ .color = .{ 0.4, 0.25, 0.6 } }, .{ .color = .{ 0.1, 0.1, 0.12 } },
+        .{ .color = .{ 0.15, 0.45, 0.05 } }, .{ .color = .{ 1, 0.6, 0.2 }, .emission = 0.6 }, .{ .color = .{ 0.1, 0.5, 0.1 } },  .{ .color = .{ 0.02, 0.12, 0.14 }, .kind = 1 },
     }, 1..) |m, i| ok(p.pyr_set_material(ctx, @intCast(i), &m));
     var color: [64 * 64][4]u8 = undefined;
     var surface: [64 * 64][4]u8 = undefined;

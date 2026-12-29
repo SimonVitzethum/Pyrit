@@ -465,7 +465,10 @@ pub const Renderer = struct {
     }
     pub fn finish(r: *Renderer) !RenderStats {
         const t = try r.g.finish();
-        if (t[0] > 0) r.took = t[0] + t[1];
+        if (t[0] > 0) {
+            r.took = t[0] + t[1];
+            r.g.picture_ms = r.took;
+        }
         return .{ .trace_ms = t[0], .filter_ms = t[1] };
     }
 

@@ -1,7 +1,6 @@
 //! CUDA-Kontext, OptiX-Pipeline, Speicher und Beschleunigungsstrukturen.
 
 const std = @import("std");
-const Map = @import("map.zig").Map;
 const cuda = @import("cuda.zig");
 const optix = @import("optix.zig");
 pub const Crew = @import("crew.zig").Crew;
@@ -16,6 +15,9 @@ pub const Error = error{ Gpu, NoDevice, OutOfVideoMemory };
 /// So viel Grafikspeicher bleibt immer frei: Desktop und andere Programme
 /// teilen sich die Karte, und der Treiber braucht selbst etwas.
 const headroom = 256 << 20;
+const Store = @import("store.zig").Store;
+const Gauge = @import("store.zig").Gauge;
+const Supply = @import("store.zig").Supply;
 
 pub threadlocal var message: [2048:0]u8 = @splat(0);
 pub fn setMessage(comptime fmt: []const u8, args: anytype) void {
@@ -144,7 +146,7 @@ pub const Params = extern struct {
 };
 pub const most_rings = 32;
 /// Was der Kernel `sway` bekommt
-pub const Sway = extern struct { from: Ptr, to: Ptr, count: u32, pixel: f32, eye: [3]f32, strength: [2]f32, direction: [2]f32, box: [4]f32, phase: [3]f32, phase_before: [3]f32, tide: [2]f32, pad: u32 = 0 };
+pub const Sway = extern struct { from: Ptr, to: Ptr, count: u32, pixel: f32, eye: [3]f32, strength: [2]f32, direction: [2]f32, box: [4]f32, phase: [3]f32, phase_before: [3]f32, tide: [2]f32, whole: u32 };
 comptime {
     std.debug.assert(@sizeOf(Sway) == 104 and @offsetOf(Sway, "eye") == 24 and @offsetOf(Sway, "box") == 52 and @offsetOf(Sway, "phase_before") == 80);
 }
@@ -212,9 +214,11 @@ pub const Gpu = struct {
     image_module: cuda.CUmodule = null,
     kernels: [program_count]cuda.CUfunction = @splat(null), // Bildfilter; [0] und [1] bleiben leer
     sway_kernel: cuda.CUfunction = null,
+    pick_kernel: cuda.CUfunction = null,
     sky_kernels: [4]cuda.CUfunction = @splat(null), // clouds.Kernel
     params: Ptr = 0,
     /// Was das nächste Bild nicht braucht, rechnet hier neben dessen Strahlen (`submit` mit `overlap`)
+    picture_ms: f64 = 0, // so lange zeichnet die Karte gerade an einem Bild
     late: cuda.CUstream = null,
     late_events: [2]cuda.CUevent = @splat(null), // Ende je Bild, abwechselnd
     pending: ?u1 = null, // Bild, dessen Rest vielleicht noch in `late` läuft
@@ -227,6 +231,13 @@ pub const Gpu = struct {
     bench: @import("texture.zig").Bench = .{},
     haul: cuda.CUstream = null, // bringt Daten fürs nächste Bild, während die Karte noch zeichnet
     hauled: cuda.CUevent = null,
+    ahead: cuda.CUstream = null, // bereitet das nächste Bild vor, während das laufende noch entsteht
+    prepared: cuda.CUevent = null,
+    woven: [16]cuda.CUevent = @splat(null), // je ein Schub Netze, die in `side` neben einem Bild entstehen, im Kreis
+    sewn: u32 = 0, // so viele Schübe sind aufgetragen
+    needed: u32 = 0, // so viele davon braucht das nächste Bild
+    held: u32 = 0, // auf so viele hat `stream` schon gewartet
+    later: bool = false, // was gerade entsteht, zeigt erst ein späteres Bild: `require` sagt, wann
     queued: cuda.CUevent = null, // was in `stream` vor Nebenarbeit steht
     hauling: bool = false,
     out: cuda.CUstream = null, // holt fertige Bilder ab
@@ -238,6 +249,7 @@ pub const Gpu = struct {
     tiles_count: usize = 0,
     chore_events: [2]cuda.CUevent = @splat(null),
     chore_state: enum { free, open, running } = .free,
+    tied: bool = false, // im nächsten Bild steckt schon etwas, das in `stream` hinter dem laufenden entsteht
     drawing: bool = false, // zwischen `submit` und `finish`
     busy: bool = false, // in `stream` könnte noch etwas laufen
     picture: u32 = 0,
@@ -247,18 +259,19 @@ pub const Gpu = struct {
     ring_tail: usize = 0,
     ring_mark: usize = 0, // Stand bei `submit`
     dead: std.ArrayList(struct { ptr: Ptr, picture: u32 }) = .empty,
-    spare: std.ArrayList(struct { ptr: Ptr, bytes: usize }) = .empty,
-    spare_bytes: usize = 0,
-    sizes: Map(Ptr, usize) = .empty,
+    store: Store = .{},
+    gauge: Gauge = .{},
+    supply: Supply = .{},
+    rack: @import("texture.zig").Rack = .{},
     dead_accels: std.ArrayList(Accel) = .empty,
     scratch: Buffer = .{},
     side_scratch: Buffer = .{},
     scene_scratch: Buffer = .{},
+    ahead_scratch: Buffer = .{},
     upload: Buffer = .{},
     compacted: Ptr = 0,
     slabs: std.ArrayList(Slab) = .empty,
     accel_bytes: usize = 0,
-    unchecked: usize = headroom, // seit der letzten Abfrage belegte Bytes
     /// nur für Tests: so viele Belegungen gelingen noch
     fail_in: ?u32 = null,
     /// nur für Tests: hält `late` auf, damit das nächste Bild sicher schon schreibt; so viele Bytes dort
@@ -297,14 +310,18 @@ pub const Gpu = struct {
         defer g.pop();
         try g.check(g.cu.cuStreamCreate(&g.stream, 0));
         // 1: hält sich nicht mit den Aufträgen auf, die sonst alles abwarten
-        for ([_]*cuda.CUstream{ &g.side, &g.out, &g.haul, &g.late }) |x| try g.check(g.cu.cuStreamCreate(x, 1));
+        for ([_]*cuda.CUstream{ &g.side, &g.out, &g.haul, &g.late, &g.ahead }) |x| try g.check(g.cu.cuStreamCreate(x, 1));
         for (&g.late_events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         for (&g.events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         for (&g.order) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         try g.check(g.cu.cuEventCreate(&g.hauled, 0));
+        for (&g.woven) |*e| try g.check(g.cu.cuEventCreate(e, 0));
+        try g.check(g.cu.cuEventCreate(&g.prepared, 0));
         try g.check(g.cu.cuEventCreate(&g.queued, 0));
         for (&g.chore_events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         for (&g.tiles_events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
+        try g.gauge.ask(g);
+        g.supply.start(g);
         var ring: ?*anyopaque = null;
         try g.check(g.cu.cuMemHostAlloc(&ring, ring_size, 0));
         g.ring = @ptrCast(ring);
@@ -323,8 +340,9 @@ pub const Gpu = struct {
     }
 
     pub fn deinit(g: *Gpu) void {
+        g.supply.stop();
         g.push() catch return;
-        for ([_]cuda.CUstream{ g.stream, g.side, g.out, g.haul, g.late }) |x| if (x != null) {
+        for ([_]cuda.CUstream{ g.stream, g.side, g.out, g.haul, g.late, g.ahead }) |x| if (x != null) {
             _ = g.cu.cuStreamSynchronize(x);
         };
         g.busy = false;
@@ -345,18 +363,17 @@ pub const Gpu = struct {
             x.ranges.free.deinit(gpa);
         }
         g.slabs.deinit(gpa);
-        for ([_]*Buffer{ &g.scratch, &g.side_scratch, &g.scene_scratch, &g.upload }) |b| b.deinit(g);
-        g.release(0);
-        g.spare.deinit(gpa);
-        g.sizes.deinit(gpa);
+        for ([_]*Buffer{ &g.scratch, &g.side_scratch, &g.scene_scratch, &g.ahead_scratch, &g.upload }) |b| b.deinit(g);
+        g.store.deinit(g);
         g.crew.stop();
         g.bench.close(g);
+        g.rack.empty(g);
         if (g.ring) |r| _ = g.cu.cuMemFreeHost(r);
         if (g.image_module != null) _ = g.cu.cuModuleUnload(g.image_module);
-        for (g.events ++ g.order ++ g.chore_events ++ g.tiles_events ++ g.late_events ++ [2]cuda.CUevent{ g.hauled, g.queued }) |e| if (e != null) {
+        for (g.events ++ g.order ++ g.chore_events ++ g.tiles_events ++ g.late_events ++ g.woven ++ [3]cuda.CUevent{ g.prepared, g.hauled, g.queued }) |e| if (e != null) {
             _ = g.cu.cuEventDestroy_v2(e);
         };
-        for ([_]cuda.CUstream{ g.stream, g.side, g.out, g.haul, g.late }) |x| if (x != null) {
+        for ([_]cuda.CUstream{ g.stream, g.side, g.out, g.haul, g.late, g.ahead }) |x| if (x != null) {
             _ = g.cu.cuStreamDestroy_v2(x);
         };
         g.pop();
@@ -364,12 +381,18 @@ pub const Gpu = struct {
         g.context = null;
     }
 
-    /// Prüft, ob etwas Platz hat, das nicht durch `alloc` geht.
+    /// Prüft, ob der Treiber noch so viel hat; fehlt es, geben die Puffer her, was sie voraushalten
     pub fn room(g: *Gpu, bytes: usize) Error!void {
-        var free_bytes: usize = 0;
-        var total: usize = 0;
-        try g.check(g.cu.cuMemGetInfo_v2(&free_bytes, &total));
-        if (free_bytes < bytes +| headroom) return g.noMemory(bytes);
+        const need = bytes +| headroom;
+        if (g.gauge.free() >= need) return;
+        try g.gauge.ask(g); // vor einem Nein lieber genau
+        if (g.gauge.free() >= need) return;
+        g.supply.shed(g);
+        if (g.gauge.free() < need) return g.noMemory(bytes);
+    }
+    /// Frei beim Treiber oder vorausgehalten; fragt niemanden
+    pub fn freeBytes(g: *Gpu) usize {
+        return g.gauge.free() + g.supply.slack.load(.monotonic);
     }
 
     pub fn alloc(g: *Gpu, bytes: usize) Error!Ptr {
@@ -377,78 +400,27 @@ pub const Gpu = struct {
             if (n.* == 0) return g.noMemory(bytes);
             n.* -= 1;
         }
-        const size = roundUp(bytes);
-        if (g.reuse(size)) |p| return p;
-        return g.allocNow(size) catch |e| {
-            if (g.dead.items.len + g.dead_accels.items.len + g.spare.items.len == 0) return e;
+        return g.store.take(g, roundUp(bytes)) catch |e| {
+            if (g.dead.items.len + g.dead_accels.items.len == 0) return e;
             try g.sync(); // was nur noch das laufende Bild braucht, ist gleich frei
-            g.release(0);
-            g.unchecked = headroom;
-            return g.allocNow(bytes);
+            return g.store.take(g, bytes);
         };
     }
-    /// Dem Treiber Speicher zurückzugeben kostet bis zu 8 ms, darum bleibt einiges davon hier.
-    fn reuse(g: *Gpu, size: usize) ?Ptr {
-        if (size < worth_keeping) return null;
-        for (g.spare.items, 0..) |x, i| if (x.bytes >= size and x.bytes <= size + size / 4) {
-            _ = g.spare.orderedRemove(i);
-            g.spare_bytes -= x.bytes;
-            return x.ptr;
-        };
-        return null;
-    }
-    fn release(g: *Gpu, most: usize) void {
-        while (g.spare_bytes > most) {
-            const x = g.spare.orderedRemove(0);
-            g.spare_bytes -= x.bytes;
-            _ = g.sizes.remove(x.ptr);
-            _ = g.cu.cuMemFree_v2(x.ptr);
-        }
-    }
-    fn giveBack(g: *Gpu, p: Ptr) void {
-        if (g.sizes.get(p)) |bytes| if (bytes <= most_spare) if (g.spare.append(gpa, .{ .ptr = p, .bytes = bytes })) {
-            g.spare_bytes += bytes;
-            if (g.drawing or g.busy) return; // gibt `finish` frei
-            return g.release(most_spare);
-        } else |_| {};
-        _ = g.sizes.remove(p);
-        _ = g.cu.cuMemFree_v2(p);
-    }
-    const worth_keeping = 256 << 10;
-    const most_spare = 256 << 20;
     /// Ähnliche Größen werden gleich, damit sie füreinander taugen
     fn roundUp(bytes: usize) usize {
-        if (bytes < worth_keeping) return bytes;
+        if (bytes < 256 << 10) return bytes;
         return std.mem.alignForward(usize, bytes, @as(usize, 1) << @intCast(std.math.log2_int(usize, bytes) - 4));
     }
-    fn allocNow(g: *Gpu, bytes: usize) Error!Ptr {
-        // Abfragen kostet etwas, darum nur alle 16 MB
-        g.unchecked +|= bytes;
-        if (g.unchecked >= 16 << 20) {
-            var free_bytes: usize = 0;
-            var total: usize = 0;
-            try g.check(g.cu.cuMemGetInfo_v2(&free_bytes, &total));
-            if (free_bytes < bytes +| headroom) return g.noMemory(bytes);
-            g.unchecked = 0;
-        }
-        var p: Ptr = 0;
-        const r = g.cu.cuMemAlloc_v2(&p, @max(bytes, 16));
-        if (r == cuda.error_out_of_memory) return g.noMemory(bytes);
-        try g.check(r);
-        if (bytes >= worth_keeping) g.sizes.put(gpa, p, bytes) catch {};
-        return p;
-    }
     pub fn noMemory(g: *Gpu, bytes: usize) Error {
-        var free_bytes: usize = 0;
-        var total: usize = 0;
-        _ = g.cu.cuMemGetInfo_v2(&free_bytes, &total);
+        const free_bytes = g.gauge.free();
+        const total = g.gauge.total.load(.monotonic);
         setMessage("Grafikspeicher reicht nicht: {d} MB gebraucht, {d} von {d} MB frei, {d} MB bleiben reserviert", .{ (bytes + (1 << 20) - 1) >> 20, free_bytes >> 20, total >> 20, headroom >> 20 });
         return error.OutOfVideoMemory;
     }
 
     /// Gibt große Arbeitspuffer nach einem Aufbau zurück.
     pub fn trim(g: *Gpu) void {
-        for ([_]*Buffer{ &g.scratch, &g.side_scratch, &g.scene_scratch, &g.upload }) |b| if (b.capacity > 64 << 20) b.deinit(g);
+        for ([_]*Buffer{ &g.scratch, &g.side_scratch, &g.scene_scratch, &g.ahead_scratch, &g.upload }) |b| if (b.capacity > 64 << 20) b.deinit(g);
     }
 
     pub fn allocZero(g: *Gpu, bytes: usize) Error!Ptr {
@@ -459,9 +431,9 @@ pub const Gpu = struct {
     }
     pub fn free(g: *Gpu, p: *Ptr) void {
         if (p.* != 0) {
-            if (!g.busy) g.giveBack(p.*) else g.dead.append(gpa, .{ .ptr = p.*, .picture = g.picture }) catch {
+            if (!g.busy) g.store.give(p.*) else g.dead.append(gpa, .{ .ptr = p.*, .picture = g.picture }) catch {
                 g.sync() catch {};
-                g.giveBack(p.*);
+                g.store.give(p.*);
             };
         }
         p.* = 0;
@@ -470,7 +442,7 @@ pub const Gpu = struct {
     fn bury(g: *Gpu, all: bool) void {
         var kept: usize = 0;
         for (g.dead.items) |x| if (all or x.picture != g.picture) {
-            g.giveBack(x.ptr);
+            g.store.give(x.ptr);
         } else { // könnte noch in einem Auftrag nach dem Bild stehen
             g.dead.items[kept] = x;
             kept += 1;
@@ -480,7 +452,6 @@ pub const Gpu = struct {
         for (g.dead_accels.items) |*x| g.returnAccel(x);
         g.busy = busy;
         g.dead_accels.clearRetainingCapacity();
-        g.release(most_spare);
     }
     /// Schreibt, sobald alles fertig ist, was bis jetzt aufgetragen ist; `bytes` ist danach frei.
     pub fn write(g: *Gpu, dst: Ptr, bytes: []const u8) Error!void {
@@ -493,10 +464,10 @@ pub const Gpu = struct {
     pub fn fill(g: *Gpu, dst: Ptr, value: u8, bytes: usize) Error!void {
         return g.check(g.cu.cuMemsetD8Async(dst, value, bytes, g.stream));
     }
-    /// Schreibt gleich: nur für Speicher, den kein laufendes Bild liest (`upload`).
+    /// Schreibt gleich, auch neben einem Bild: nur für Speicher, den es nicht liest (`upload`).
     pub fn writeSide(g: *Gpu, dst: Ptr, bytes: []const u8) Error!void {
         try g.lineUp();
-        return g.send(if (g.drawing) g.stream else g.side, dst, bytes);
+        return g.send(g.side, dst, bytes);
     }
     /// Zwischen zwei Bildern kommt Nebenarbeit erst nach dem, was schon in `stream` steht: dort warten
     /// vielleicht noch Netze, die neben dem vorigen Bild aufgetragen wurden und aus `upload` lesen.
@@ -505,7 +476,7 @@ pub const Gpu = struct {
         try g.check(g.cu.cuEventRecord(g.queued, g.stream));
         try g.check(g.cu.cuStreamWaitEvent(g.side, g.queued, 0));
     }
-    fn send(g: *Gpu, stream: cuda.CUstream, dst: Ptr, all: []const u8) Error!void {
+    pub fn send(g: *Gpu, stream: cuda.CUstream, dst: Ptr, all: []const u8) Error!void {
         var to = dst;
         var bytes = all;
         while (bytes.len != 0) {
@@ -545,6 +516,40 @@ pub const Gpu = struct {
         for (parts) |x| try g.check(g.cu.cuMemcpyHtoDAsync_v2(x.to, staged.ptr + x.at, x.bytes, g.haul));
         try g.check(g.cu.cuEventRecord(g.hauled, g.haul));
         g.hauling = true;
+    }
+    /// Der letzte Schub, den das nächste Bild braucht. Ist sein Platz schon neu vergeben, wartet man nur etwas länger
+    fn wovenLast(g: *const Gpu) cuda.CUevent {
+        return g.woven[g.needed % g.woven.len];
+    }
+    /// Das nächste Bild zeigt alles, was aufgetragen ist
+    pub fn require(g: *Gpu) void {
+        g.needed = g.sewn;
+    }
+    /// Sind alle aufgetragenen Netze fertig? Fragt nur
+    pub fn sewnAll(g: *Gpu) bool {
+        return g.cu.cuEventQuery(g.woven[g.sewn % g.woven.len]) == 0;
+    }
+    /// Was danach in `stream` kommt, darf die Netze benutzen, die `buildLoose` aufgetragen hat
+    fn weave(g: *Gpu) Error!void {
+        if (g.held == g.needed) return;
+        g.held = g.needed;
+        try g.check(g.cu.cuStreamWaitEvent(g.stream, g.wovenLast(), 0));
+    }
+    /// Strom für die Vorbereitung des nächsten Bilds neben dem laufenden. Sie darf lesen, was `haul` und `side` schon
+    /// aufgetragen haben, und beschreiben, was zuletzt das vorige Bild las: das hat höchstens noch späte Durchläufe.
+    /// Nach `arrive` wartet `stream` auf sie.
+    pub fn leave(g: *Gpu) Error!cuda.CUstream {
+        try g.check(g.cu.cuStreamWaitEvent(g.ahead, g.events[0], 0)); // was vor dem laufenden Bild noch in `stream` stand
+        // immer: `held` und `hauling` sagen nur, ob `stream` schon wartet
+        try g.check(g.cu.cuStreamWaitEvent(g.ahead, g.hauled, 0));
+        try g.check(g.cu.cuStreamWaitEvent(g.ahead, g.wovenLast(), 0));
+        if (g.earlier) |k| try g.check(g.cu.cuStreamWaitEvent(g.ahead, g.late_events[k], 0));
+        return g.ahead;
+    }
+    pub fn arrive(g: *Gpu, stream: cuda.CUstream) Error!void {
+        if (stream != g.ahead) return;
+        try g.check(g.cu.cuEventRecord(g.prepared, g.ahead));
+        try g.check(g.cu.cuStreamWaitEvent(g.stream, g.prepared, 0));
     }
     pub fn receive(g: *Gpu) Error!void {
         if (!g.hauling) return;
@@ -777,13 +782,22 @@ pub const Gpu = struct {
         }
         inline for (@typeInfo(Program).@"enum".field_names[3..], g.kernels[3..]) |name, *k| try g.check(g.cu.cuModuleGetFunction(k, g.image_module, name));
         try g.check(g.cu.cuModuleGetFunction(&g.sway_kernel, g.image_module, "sway"));
+        try g.check(g.cu.cuModuleGetFunction(&g.pick_kernel, g.image_module, "pick_seen"));
         inline for (@typeInfo(clouds.Kernel).@"enum".field_names, &g.sky_kernels) |name, *k| try g.check(g.cu.cuModuleGetFunction(k, g.image_module, name));
     }
 
+    /// Schreibt die Instanzen von `from`, die `list` nennt, dicht an dicht nach `to`
+    pub fn pick(g: *Gpu, stream: cuda.CUstream, from: Ptr, list: Ptr, to: Ptr, count: u32) Error!void {
+        const a: extern struct { from: Ptr, list: Ptr, to: Ptr, count: u32 } = .{ .from = from, .list = list, .to = to, .count = count };
+        const args = [_]*const anyopaque{&a};
+        g.busy = true;
+        try g.check(g.cu.cuLaunchKernel(g.pick_kernel, (count + 127) / 128, 1, 1, 128, 1, 1, 0, stream, &args, null));
+    }
+
     /// Biegt die Instanzen, die im Wind stehen, und schreibt sie von `from` nach `to`
-    pub fn sway(g: *Gpu, w: *const Sway) Error!void {
+    pub fn sway(g: *Gpu, stream: cuda.CUstream, w: *const Sway) Error!void {
         const args = [_]*const anyopaque{w};
-        try g.check(g.cu.cuLaunchKernel(g.sway_kernel, (w.count + 127) / 128, 1, 1, 128, 1, 1, 0, g.stream, &args, null));
+        try g.check(g.cu.cuLaunchKernel(g.sway_kernel, (w.count + 127) / 128, 1, 1, 128, 1, 1, 0, stream, &args, null));
     }
 
     pub fn heaven(g: *Gpu, kernel: clouds.Kernel, a: *const clouds.Arguments) Error!void {
@@ -798,10 +812,12 @@ pub const Gpu = struct {
     /// darf in den frühen Durchläufen nichts beschreiben, was die späten des vorigen Bildes lesen.
     pub fn submit(g: *Gpu, passes: []const Pass, overlap: bool) Error!void {
         std.debug.assert(!g.drawing);
+        try g.weave();
         g.picture +%= 1;
         g.ring_mark = g.ring_head;
         g.busy = true;
         try g.check(g.cu.cuEventRecord(g.events[0], g.stream));
+        g.tied = false;
         const before = g.pending;
         g.earlier = before;
         const k: u1 = @intCast(g.picture & 1);
@@ -870,6 +886,10 @@ pub const Gpu = struct {
     /// Was danach in `stream` kommt, darf auch beschreiben, was die späten Durchläufe lesen
     pub fn settle(g: *Gpu) Error!void {
         if (g.pending) |k| try g.check(g.cu.cuStreamWaitEvent(g.stream, g.late_events[k], 0));
+    }
+    /// Müsste `finish` nicht mehr warten? Fragt nur die Karte, auch neben anderer Arbeit am Kontext
+    pub fn drawn(g: *Gpu) bool {
+        return g.cu.cuEventQuery(g.events[2]) != cuda.error_not_ready;
     }
     /// Wartet, bis das nächste Bild anfangen kann. Zeiten: erster Durchlauf, alle weiteren bis dahin.
     pub fn finish(g: *Gpu) Error![2]f32 {
@@ -956,12 +976,15 @@ pub const Gpu = struct {
         }
     }
 
-    /// Dasselbe, ohne auf die GPU zu warten: die Netze bleiben unverdichtet, denn wie klein sie
+    /// Dasselbe, ohne auf die GPU zu warten, neben den Strahlen des laufenden Bilds: die Netze bleiben unverdichtet, denn wie klein sie
     /// werden könnten, wüsste man erst nach dem Bau.
     fn buildLoose(g: *Gpu, comptime boxes: bool, vertices: Ptr, counts: []const u32, out: []Accel) Error!void {
         const ft = &g.ox.ft;
         const opt = optix.AccelBuildOptions{ .buildFlags = optix.build_flag_prefer_fast_trace };
         const flags = [1]c_uint{optix.geometry_flag_disable_anyhit};
+        const each: u64 = if (boxes) 24 else @sizeOf(mesher.Triangle);
+        // gemessen wird die Karte, nicht wie lange die CPU vorher an den Dreiecken saß
+        if (g.chore_state == .open) try g.check(g.cu.cuEventRecord(g.chore_events[0], g.side));
         var at = vertices;
         for (counts, out) |c, *a| {
             if (c == 0) continue;
@@ -969,11 +992,14 @@ pub const Gpu = struct {
             const in = [1]optix.BuildInput{input(boxes, &v, c, &flags)};
             var size = optix.AccelBufferSizes{};
             try g.checkOx(ft.optixAccelComputeMemoryUsage(g.optix_context, &opt, &in, 1, &size), "");
-            try g.scratch.reserve(g, size.tempSizeInBytes);
+            try g.side_scratch.reserve(g, size.tempSizeInBytes);
             a.* = try g.takeAccel(size.outputSizeInBytes);
-            try g.checkOx(ft.optixAccelBuild(g.optix_context, g.stream, &opt, &in, 1, g.scratch.ptr, g.scratch.capacity, a.memory, size.outputSizeInBytes, &a.handle, null, 0), "");
-            at += @as(u64, c) * @as(u64, if (boxes) 24 else @sizeOf(mesher.Triangle));
+            try g.checkOx(ft.optixAccelBuild(g.optix_context, g.side, &opt, &in, 1, g.side_scratch.ptr, g.side_scratch.capacity, a.memory, size.outputSizeInBytes, &a.handle, null, 0), "");
+            at += c * each;
         }
+        g.sewn +%= 1;
+        try g.check(g.cu.cuEventRecord(g.woven[g.sewn % g.woven.len], g.side));
+        if (!g.later) g.needed = g.sewn;
     }
     /// Wie lange die GPU an einem Stapel Netze sitzt, der neben einem Bild entsteht: es wird
     /// immer nur einer zugleich gemessen, und gewartet wird darauf nie.
@@ -982,13 +1008,13 @@ pub const Gpu = struct {
     pub const Tiles = struct { count: usize = 0, ms: f64 = 0 };
     pub fn startTiles(g: *Gpu, count: usize) void {
         if (g.tiles_state != .free or count == 0) return;
-        if (g.cu.cuEventRecord(g.tiles_events[0], g.stream) != 0) return;
+        if (g.cu.cuEventRecord(g.tiles_events[0], g.side) != 0) return;
         g.tiles_count = count;
         g.tiles_state = .open;
     }
     pub fn endTiles(g: *Gpu) Error!void {
         if (g.tiles_state != .open) return;
-        try g.check(g.cu.cuEventRecord(g.tiles_events[1], g.stream));
+        try g.check(g.cu.cuEventRecord(g.tiles_events[1], g.side));
         g.tiles_state = .running;
     }
     pub fn tilesTime(g: *Gpu) ?Tiles {
@@ -1000,13 +1026,13 @@ pub const Gpu = struct {
     }
     pub fn startChore(g: *Gpu, meshes: usize, triangles: usize) void {
         if (g.chore_state != .free or meshes == 0) return;
-        if (g.cu.cuEventRecord(g.chore_events[0], g.stream) != 0) return;
+        if (g.cu.cuEventRecord(g.chore_events[0], g.side) != 0) return;
         g.chore = .{ .meshes = meshes, .triangles = triangles };
         g.chore_state = .open;
     }
     pub fn endChore(g: *Gpu) Error!void {
         if (g.chore_state != .open) return;
-        try g.check(g.cu.cuEventRecord(g.chore_events[1], g.stream));
+        try g.check(g.cu.cuEventRecord(g.chore_events[1], g.side));
         g.chore_state = .running;
     }
     pub fn choreTime(g: *Gpu) ?Chore {
@@ -1023,7 +1049,7 @@ pub const Gpu = struct {
         var a = [1]Accel{.{}};
         errdefer g.freeAccel(&a[0]);
         if (g.busy and triangles.len <= 4096) { // zu klein, um darauf zu warten
-            try g.write(g.upload.ptr, std.mem.sliceAsBytes(triangles));
+            try g.writeSide(g.upload.ptr, std.mem.sliceAsBytes(triangles));
             try g.buildLoose(false, g.upload.ptr, &.{@intCast(triangles.len)}, &a);
             return a[0];
         }
@@ -1056,6 +1082,7 @@ pub const Gpu = struct {
         try g.scratch.reserve(g, temp + size.outputSizeInBytes);
         var big: u64 = 0;
         const emit = [1]optix.AccelEmitDesc{.{ .result = g.compacted, .type = optix.property_type_compacted_size }};
+        g.tied = true;
         try g.checkOx(ft.optixAccelBuild(g.optix_context, g.stream, &opt, &in, 1, g.scratch.ptr, temp, g.scratch.ptr + temp, size.outputSizeInBytes, &big, &emit, 1), "");
         try g.sync();
         var small: u64 = 0;
@@ -1072,6 +1099,7 @@ pub const Gpu = struct {
     /// Nach Fehlern ist `a` leer. Mit `beside` entsteht sie neben dem Zeichnen, siehe `sceneDone`;
     /// bis dahin bleibt `memory` belegt.
     pub fn buildInstances(g: *Gpu, a: *Accel, memory: Ptr, count: usize, refit: bool, beside: bool) Error!void {
+        try g.weave();
         const ft = &g.ox.ft;
         errdefer g.freeAccel(a);
         const opt = optix.AccelBuildOptions{
@@ -1127,12 +1155,14 @@ pub const Gpu = struct {
         try g.checkOx(ft.optixAccelBuild(g.optix_context, g.stream, &opt, &in, 1, g.scratch.ptr, g.scratch.capacity, out.ptr, out.capacity, &handle, null, 0), "");
         const one = optix.Instance{ .transform = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 }, .instanceId = 0, .sbtOffset = hit_sphere, .visibilityMask = 1, .traversableHandle = handle };
         try g.write(instance, std.mem.asBytes(&one));
-        return g.buildFast(scene, instance, 1, .once, 0);
+        return g.buildFast(scene, instance, 1, .once, 0, false);
     }
     /// Szene für ein Bild; wartet nicht. `keep` lässt zu, sie beim nächsten Mal nur anzupassen
     /// (`adapt`, `old` ist die vorige): dann dürfen sich nur Lage und Nummern der Instanzen
     /// geändert haben, nicht ihre Zahl und nicht ihre Netze.
-    pub fn buildFast(g: *Gpu, out: *Buffer, memory: Ptr, count: usize, how: Building, old: u64) Error!u64 {
+    pub fn buildFast(g: *Gpu, out: *Buffer, memory: Ptr, count: usize, how: Building, old: u64, beside: bool) Error!u64 {
+        if (!beside) try g.weave();
+        const scratch = if (beside) &g.ahead_scratch else &g.scratch;
         const ft = &g.ox.ft;
         var opt = optix.AccelBuildOptions{ .buildFlags = optix.build_flag_prefer_fast_build };
         if (how != .once) opt.buildFlags |= optix.build_flag_allow_update;
@@ -1142,17 +1172,20 @@ pub const Gpu = struct {
         var handle = old;
         if (how == .adapt) {
             opt.operation = optix.build_operation_update;
-            try g.scratch.reserve(g, size.tempUpdateSizeInBytes);
+            try scratch.reserve(g, size.tempUpdateSizeInBytes);
         } else {
             try out.reserve(g, size.outputSizeInBytes);
-            try g.scratch.reserve(g, size.tempSizeInBytes);
+            try scratch.reserve(g, size.tempSizeInBytes);
         }
-        try g.checkOx(ft.optixAccelBuild(g.optix_context, g.stream, &opt, &in, 1, g.scratch.ptr, g.scratch.capacity, out.ptr, out.capacity, &handle, null, 0), "");
+        try g.checkOx(ft.optixAccelBuild(g.optix_context, if (beside) g.ahead else g.stream, &opt, &in, 1, scratch.ptr, scratch.capacity, out.ptr, out.capacity, &handle, null, 0), "");
         return handle;
     }
 
     pub fn freeAccel(g: *Gpu, a: *Accel) void {
-        if (a.memory == 0) return;
+        if (a.memory == 0) {
+            a.* = .{};
+            return;
+        }
         g.accel_bytes -= a.bytes;
         if (g.busy) if (g.dead_accels.append(gpa, a.*)) {
             a.* = .{};
@@ -1242,55 +1275,102 @@ pub const Buffer = struct {
 /// Speicher kommt hinten dazu. Nichts wird kopiert und nichts liegt vorübergehend doppelt.
 pub const Growing = struct {
     ptr: Ptr = 0,
-    capacity: usize = 0,
+    capacity: std.atomic.Value(usize) = .init(0),
     most: usize, // Größe des Adressbereichs
-    parts: [512]u16 = undefined, // Größen der angehängten Stücke in `unit`
+    parts: [1024]u16 = undefined, // Größen der angehängten Stücke in `unit`
     count: usize = 0,
+    used: std.atomic.Value(usize) = .init(0), // so viel war zuletzt verlangt
+    lock: @import("system.zig").Mutex = .{}, // wer gerade anhängt oder abnimmt
 
     const unit = 2 << 20;
 
     pub fn grow(b: *Growing, g: *Gpu, bytes: usize) Error!void {
-        if (bytes <= b.capacity) return;
-        if (bytes > b.most or b.count == b.parts.len) return g.noMemory(bytes - b.capacity);
-        if (b.ptr == 0) try g.check(g.cu.cuMemAddressReserve(&b.ptr, b.most, 0, 0, 0));
-        const need = std.mem.alignForward(usize, bytes - b.capacity, unit);
-        const roomy = std.mem.alignForward(usize, need + std.math.clamp(b.capacity / 2, 0, 32 << 20), unit);
-        const left = b.most - b.capacity;
-        if (roomy <= left) if (b.append(g, roomy)) |_| return else |_| {}; // knapp: ohne Reserve
-        try b.append(g, need);
-    }
-    fn append(b: *Growing, g: *Gpu, bytes: usize) Error!void {
-        if (g.fail_in) |*n| {
+        if (bytes > b.capacity.load(.acquire)) if (g.fail_in) |*n| {
             if (n.* == 0) return g.noMemory(bytes);
             n.* -= 1;
+        };
+        return b.extend(g, bytes);
+    }
+    pub fn extend(b: *Growing, g: *Gpu, bytes: usize) Error!void {
+        b.used.store(bytes, .seq_cst); // erst sagen, dann nachsehen: `shrink` macht es umgekehrt
+        if (bytes <= b.capacity.load(.seq_cst)) return;
+        if (b.ptr == 0) {
+            b.lock.lock();
+            defer b.lock.unlock();
+            if (bytes > b.most) return g.noMemory(bytes);
+            try g.check(g.cu.cuMemAddressReserve(&b.ptr, b.most, 0, 0, 0));
         }
-        try g.room(bytes);
+        if (g.supply.join(b)) {} else |_| {} // ohne Platz in der Liste wächst es nur hier
+        try g.room(std.mem.alignForward(usize, bytes -| b.capacity.load(.monotonic), unit)); // räumt vielleicht auf, darum noch ohne `lock`
+        b.lock.lock();
+        defer b.lock.unlock();
+        const had = b.capacity.load(.monotonic);
+        if (bytes <= had) return; // inzwischen kam es von nebenan
+        if (bytes > b.most or b.count == b.parts.len) return g.noMemory(bytes - had);
+        const least = std.mem.alignForward(usize, bytes - had, unit);
+        const roomy = @min(least + b.step(g) * @as(usize, if (had == 0) 2 else 1), b.most - had);
+        if (g.gauge.free() >= roomy +| 3 * headroom) if (b.append(g, roomy)) return else |_| {};
+        try b.append(g, least); // knapp: ohne Reserve
+    }
+    /// Jedes Anhängen kann den ganzen Treiber lange aufhalten, darum selten und in großen Stücken: im
+    /// Verhältnis zur Karte und zu dem, was der Puffer höchstens werden kann
+    fn step(b: *const Growing, g: *Gpu) usize {
+        return std.mem.alignForward(usize, @min(g.gauge.total.load(.monotonic) / 32, b.most / 16), unit);
+    }
+    /// Aus dem Faden daneben: hängt an, bevor es fehlt, solange reichlich da ist
+    pub fn foresee(b: *Growing, g: *Gpu) void {
+        const more = b.step(g);
+        if (b.slack() >= more / 3 or g.gauge.free() < more +| 3 * headroom) return;
+        b.lock.lock();
+        defer b.lock.unlock();
+        if (b.ptr == 0 or b.count == b.parts.len or more > b.most - b.capacity.load(.monotonic)) return;
+        b.append(g, more) catch {};
+    }
+    pub fn slack(b: *const Growing) usize {
+        return b.capacity.load(.monotonic) -| b.used.load(.monotonic);
+    }
+    /// `lock` gehört dem Rufer
+    fn append(b: *Growing, g: *Gpu, bytes: usize) Error!void {
+        const had = b.capacity.load(.monotonic);
         const here = cuda.Location{ .id = g.device };
         var memory: u64 = 0;
         const r = g.cu.cuMemCreate(&memory, bytes, &.{ .location = here }, 0);
         if (r == cuda.error_out_of_memory) return g.noMemory(bytes);
         try g.check(r);
         defer _ = g.cu.cuMemRelease(memory); // lebt weiter, solange es eingeblendet ist
-        const at = b.ptr + b.capacity;
+        const at = b.ptr + had;
         try g.check(g.cu.cuMemMap(at, bytes, 0, memory, 0));
         errdefer _ = g.cu.cuMemUnmap(at, bytes);
         try g.check(g.cu.cuMemSetAccess(at, bytes, &.{ .location = here }, 1));
         b.parts[b.count] = @intCast(bytes / unit);
         b.count += 1;
-        b.capacity += bytes;
+        g.gauge.took(bytes);
+        b.capacity.store(had + bytes, .release);
+    }
+    /// Gibt am Ende zurück, was nicht verlangt ist, auch neben dem Besitzer her; die Karte muss damit fertig sein
+    pub fn shrink(b: *Growing, g: *Gpu) void {
+        b.lock.lock();
+        defer b.lock.unlock();
+        while (b.count != 0) {
+            const last = @as(usize, b.parts[b.count - 1]) * unit;
+            const had = b.capacity.load(.monotonic);
+            b.capacity.store(had - last, .seq_cst);
+            if (b.used.load(.seq_cst) > had - last) return b.capacity.store(had, .seq_cst);
+            b.count -= 1;
+            _ = g.cu.cuMemUnmap(b.ptr + had - last, last);
+            g.gauge.gave(last);
+        }
     }
     pub fn deinit(b: *Growing, g: *Gpu) void {
-        var at = b.ptr;
-        for (b.parts[0..b.count]) |n| {
-            _ = g.cu.cuMemUnmap(at, @as(usize, n) * unit);
-            at += @as(u64, n) * unit;
-        }
+        g.supply.leave(b);
+        b.used.store(0, .seq_cst);
+        b.shrink(g);
         if (b.ptr != 0) _ = g.cu.cuMemAddressFree(b.ptr, b.most);
         b.* = .{ .most = b.most };
     }
 };
 
-fn noRoom() Error {
+pub fn noRoom() Error {
     setMessage("Arbeitsspeicher reicht nicht", .{});
     return error.Gpu;
 }

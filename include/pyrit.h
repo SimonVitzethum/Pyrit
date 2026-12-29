@@ -152,6 +152,9 @@ int pyr_add_texture(PyrContext *ctx, const void *data, size_t bytes, uint32_t *i
 /* Creating textures waits for the driver. To keep that out of the frame, prepare them on another thread, even while
  * a frame renders; the context must outlive the call. Setting or adding takes the texture over if it succeeds. */
 typedef struct PyrPreparedTexture PyrPreparedTexture;
+/* Allocates empty textures of one size up front, on any thread, limited to a small share of the free memory. Later
+ * textures of that size take them instead of asking the driver, which can stall everything for 100 ms. */
+int pyr_stock_textures(PyrContext *ctx, uint32_t size, uint32_t count);
 int pyr_prepare_texture(PyrContext *ctx, const void *data, size_t bytes, PyrPreparedTexture **out);
 void pyr_free_prepared_texture(PyrContext *ctx, PyrPreparedTexture *texture);
 int pyr_set_prepared_texture(PyrContext *ctx, uint32_t material, uint32_t faces, PyrPreparedTexture *texture);
@@ -422,7 +425,13 @@ int pyr_render(PyrContext *ctx, const PyrCamera *camera, const PyrSettings *sett
  * pyr_begin_render, all that follows counts from the next one. pyr_begin_render finishes a picture
  * that nobody has waited for. */
 int pyr_begin_render(PyrContext *ctx, const PyrCamera *camera, const PyrSettings *settings);
+/* Optional, while the picture before is still being drawn: queues what the next one needs from the world, so
+ * that the GPU does not stand still between them. Then pyr_finish_render and pyr_begin_render with the same
+ * camera; whatever changes the world in between only makes it start over. */
+int pyr_ready_render(PyrContext *ctx, const PyrCamera *camera);
 int pyr_finish_render(PyrContext *ctx, PyrRenderStats *stats);
+/* 1: pyr_finish_render would not wait. May be asked while another thread uses the context. */
+int pyr_render_done(PyrContext *ctx);
 /* Everything that comes later in `stream` (CUstream of the same context) waits on the GPU for the picture of
  * pyr_begin_render: so it can be copied or shown without the CPU waiting. pyr_image_pointer alternates between
  * two buffers, ask for it after every pyr_begin_render; the last one is overwritten by the next picture but one. */

@@ -17,6 +17,7 @@ pub const Crew = struct {
     turn: u64 = 0,
     busy: usize = 0, // so viele Helfer sind noch dran
     quit: bool = false,
+    taken: std.atomic.Value(bool) = .init(false), // jemand hat sie gerade
 
     /// Erst beim ersten Mal gestartet; `q` darf danach nicht mehr umziehen
     fn start(q: *Crew) void {
@@ -60,6 +61,9 @@ pub const Crew = struct {
     /// Ruft `f(what, von, bis)` für lauter Stücke von höchstens `grain`, zusammen 0 .. `count`
     pub fn run(q: *Crew, what: anytype, comptime f: fn (@TypeOf(what), usize, usize) void, count: usize, grain: usize) void {
         if (count <= grain) return if (count != 0) f(what, 0, count);
+        // ein zweiter Rufer wartet nicht auf den ersten, er macht es selbst
+        if (q.taken.swap(true, .acquire)) return f(what, 0, count);
+        defer q.taken.store(false, .release);
         if (q.count == 0) q.start();
         const call = struct {
             fn call(x: *anyopaque, from: usize, to: usize) void {
